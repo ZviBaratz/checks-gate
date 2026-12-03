@@ -1,0 +1,34 @@
+# lib/needs.tsv — the seed need table of `checks` (docs/design.md, "A
+# command's need"): how many MiB a known command needs available before it may
+# start. A command matches by the basename of its first word, then of its
+# second, after a leading `env` with its options and assignments; a command
+# that matches no line needs UNKNOWN_NEED_MIB, and --needs-mib overrides both.
+#
+# One line per name: NAME<TAB>MiB. Lines starting with # are comments.
+#
+# Source: the measured table of the queue script this gate replaced on the
+# machine it was built on, copied unchanged. The values are ANONYMOUS memory,
+# page cache excluded: one and a half times the larger of a process tree's
+# summed RssAnon and its largest process's VmRSS, rounded up to 64 MiB, at
+# least 128, measured once each on 2026-11-26.
+test-resource-pulse-cost.sh	128
+test-resource-pulse-source.sh	128
+test-resource-pulse-units.sh	128
+test-resource-pulse-gjs.sh	640
+test-resource-pulse-nested.sh	128
+test-resource-pulse-nested-runs.sh	128
+test-resource-pulse-bus.sh	128
+test-resource-pulse-nested-signals.sh	128
+test-resource-pulse-status.sh	128
+test-resource-pulse-nested-check.sh	128
+test-resource-pulse-sampler.sh	1024
+test-resource-pulse-sampler-constants.sh	1024
+test-resource-pulse-sampler-bus.sh	1024
+test-resource-pulse-sampler-hash.sh	1024
+test-resource-pulse-sampler-build.sh	1024
+test-resource-pulse-sampler-release.sh	1024
+test-repo-checks.sh	128
+test-shellcheck-bounded.sh	128
+test-state-table-totals.sh	128
+check-state-table-totals.sh	128
+pre-commit	1088

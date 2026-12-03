@@ -1,0 +1,2337 @@
+#!/usr/bin/env bash
+#
+# scripts/test-checks.sh
+# ======================
+#
+# State table for bin/checks, the per-user gate for heavy check suites,
+# and its modules under lib/. Spec:
+# docs/design.md.
+#
+# HERMETIC by the command's own test seams: every row runs under a fresh
+# CHECKS_TEST_ROOT (newroot), so the runtime, state and windows directories, the
+# user manager's cgroup directory, meminfo and /proc/self/cgroup are all files
+# under the table's temp dir. A row that reached the real ones would queue
+# behind, or be counted against, whatever the machine is running at the time.
+# Every call runs with CHECKS_ADMITTED unset (outside the rows about nesting), so
+# the table gives the same result run directly or through `checks`.
+#
+# It refuses to run, exit 2, rather than report rows it cannot mean:
+#   * as root: the unreadable-file rows cannot hold for root;
+#   * under bash < 5.1: the command needs `wait -n -p`;
+#   * started with SIGINT or SIGQUIT ignored: the disposition rows compare the
+#     command's mask with the table's own, and would compare two ignored masks.
+#     Run it in the foreground for that reason, from a mutation harness too.
+# "Could not run" is exit 2, never a pass. The suite asserts its own row total.
+#
+# Requires: bash >= 5.1, awk, cut, env, flock, mktemp, paste, pgrep, stat, tail. No sudo, no
+# root, no network.
+#
+# Usage: systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks.sh
+
+# Rows print a condition's status on purpose, `$(test -e "$T/ran"; echo $?)`.
+# shellcheck disable=SC2319
+set -uo pipefail
+
+REPOSITORY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+CHECKS_COMMAND="$REPOSITORY_DIR/bin/checks"
+CHECKS_LIB_DIR="$REPOSITORY_DIR/lib"
+
+PASS=0; FAIL=0
+ok()    { printf '  \033[0;32m✓\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
+bad()   { printf '  \033[1;31m✗\033[0m %s\n' "$*"; FAIL=$((FAIL+1)); }
+# check NAME ACTUAL EXPECTED — one row: passes when ACTUAL is EXPECTED, byte for byte.
+check() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1 — expected '$3', got '$2'"; fi; }
+# cannot_run REASON — the table could not run: says why on stderr, records it in
+# $T/harness-fault once $T exists, and exits 2. Rows call the harness inside
+# $(…), where that exit ends only the substitution; the record is what carries
+# the fault to the end of the table, which then exits 2 whatever the rows said.
+cannot_run() {
+    printf '\033[1;31mCANNOT RUN\033[0m: %s\n' "$*" >&2
+    if [[ -n ${T-} && -d $T ]]; then
+        printf '%s\n' "$*" >>"$T/harness-fault"
+    fi
+    exit 2
+}
+# section TITLE — prints a section heading.
+section() { printf '\n%s\n' "$1"; }
+# stop_table REASON — ends the table at once as a failure, with the tally so
+# far: for a fault after which every later row would hang rather than fail.
+stop_table() {
+    bad "stopped: $1"
+    printf '\n=== %d passed, %d failed ===\n' "$PASS" "$FAIL"
+    exit 1
+}
+
+# --- refusals: the conditions under which no row could mean anything ----------
+readonly MINIMUM_BASH_MAJOR=5 MINIMUM_BASH_MINOR=1
+readonly SIGINT_NUMBER=2 SIGQUIT_NUMBER=3
+# /proc/PID/status' SigIgn is a hex mask in which signal N is bit N-1.
+readonly SIGINT_AND_SIGQUIT_BITS=$(( (1 << (SIGINT_NUMBER - 1)) | (1 << (SIGQUIT_NUMBER - 1)) ))
+
+(( EUID != 0 )) || cannot_run "run as root: the unreadable-file rows cannot hold for root"
+if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
+      (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
+    cannot_run "bash $BASH_VERSION is older than $MINIMUM_BASH_MAJOR.$MINIMUM_BASH_MINOR"
+fi
+for tool in awk cut env flock mktemp paste pgrep stat tail; do
+    command -v "$tool" >/dev/null || cannot_run "$tool is required"
+done
+# Read by a CHILD, from its own status: bash ignores SIGQUIT in every shell and
+# restores the disposition it was started with only in its children, so this
+# shell's own /proc/$$/status shows SIGQUIT ignored however it was started.
+ignored_signal_mask=$(awk '/^SigIgn:/ { print $2 }' /proc/self/status) ||
+    cannot_run "could not read the inherited signal dispositions from /proc/self/status"
+[[ $ignored_signal_mask =~ ^[0-9a-fA-F]+$ ]] ||
+    cannot_run "this shell's SigIgn mask is unreadable: '$ignored_signal_mask'"
+if (( 16#$ignored_signal_mask & SIGINT_AND_SIGQUIT_BITS )); then
+    cannot_run "started with SIGINT or SIGQUIT ignored: the disposition rows would compare two ignored masks (run the table in the foreground)"
+fi
+
+# --- the table's own environment ----------------------------------------------
+# unset_seams — unsets every CHECKS_TEST_* seam and every STUB_* stub switch in
+# this shell, so none steers a row that did not set it.
+unset_seams() {
+    local seam_name
+    while IFS= read -r seam_name; do
+        unset "$seam_name"
+    done < <(compgen -v CHECKS_TEST_; compgen -v STUB_)
+}
+# Nothing the caller exported may steer a row: every seam is set by the row
+# that wants it, and no inherited admission makes a call look nested.
+unset_seams
+unset CHECKS_ADMITTED
+# 022, so a runtime directory made without an explicit mode would read 755 and
+# the 0700 row could tell the difference.
+umask 022
+
+T="$(mktemp -d)" || cannot_run "mktemp"
+# Kills a job a row started and left behind, then removes the temp dir.
+cleanup_table() {
+    if [[ -n ${checks_pid-} ]] && kill -0 -- "-$checks_pid" 2>/dev/null; then
+        kill -KILL -- "-$checks_pid"
+    fi
+    rm -rf "$T"
+}
+trap cleanup_table EXIT
+
+# The modules the label and journal rows call in this shell. A missing module is
+# a wrong tree, not a table that could not run, so its rows fail as ✗ rows.
+# shellcheck source=SCRIPTDIR/../lib/config.sh
+source "$CHECKS_LIB_DIR/config.sh"
+# shellcheck source=SCRIPTDIR/../lib/journal.sh
+source "$CHECKS_LIB_DIR/journal.sh"
+# shellcheck source=SCRIPTDIR/../lib/words.sh
+source "$CHECKS_LIB_DIR/words.sh"
+# shellcheck source=SCRIPTDIR/../lib/queue.sh
+source "$CHECKS_LIB_DIR/queue.sh"
+# shellcheck source=SCRIPTDIR/../lib/windows.sh
+source "$CHECKS_LIB_DIR/windows.sh"
+# shellcheck source=SCRIPTDIR/../lib/needs.sh
+source "$CHECKS_LIB_DIR/needs.sh"
+
+# --- the harness: reused by every section -------------------------------------
+# The values the slice fixture holds are written down here, not read from the
+# command's config.sh, so that a changed setting fails a row instead of moving
+# the fixture with it. The kernel reports memory limits in bytes.
+readonly EXPECTED_SLICE_CPU_WEIGHT=20
+readonly EXPECTED_SLICE_MEMORY_HIGH_BYTES=6442450944       # MemoryHigh=6G
+readonly EXPECTED_SLICE_MEMORY_MAX_BYTES=8589934592        # MemoryMax=8G
+readonly EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES=2147483648   # MemorySwapMax=2G
+# Above the floor plus the largest need (2048 + 8192), so memory blocks no row
+# that does not set it.
+readonly DEFAULT_AVAILABLE_MIB=16384
+readonly FIXTURE_MEMORY_TOTAL_MIB=32768
+readonly KIB_PER_MIB=1024
+readonly WAIT_FOR_POLL_S=0.05
+readonly MICROSECONDS_PER_SECOND=1000000
+# A call that returns later than this waited on something it should not have
+# (a timer, an orphan holding its output); every such call returns at once.
+readonly FAST_CALL_LIMIT_S=10
+# The journal's columns, in order (docs/design.md, "Observability"), written down here for
+# the same reason as the slice values.
+readonly EXPECTED_JOURNAL_COLUMNS=(time event kind label checkout pid need_mib waited_s reason exit
+                                   contained run_s peak_mib leftovers detail)
+
+# newroot — a fresh CHECKS_TEST_ROOT, exported as ROOT and CHECKS_TEST_ROOT.
+# It holds runtime/ (the XDG_RUNTIME_DIR the command makes checks/ in, 0700 as
+# /run/user/UID is), state/ (the journal's directory) and windows.d/; cgroup/ as
+# the user manager's cgroup directory, with checks.slice/ (cgroup.events
+# `populated 0`, memory.events `oom_kill 0`, and cpu.weight, memory.high,
+# memory.max and memory.swap.max at the expected values) and app.slice/
+# (cgroup.events `populated 1`, memory.events `oom_kill 0`); meminfo, its
+# MemAvailable at DEFAULT_AVAILABLE_MIB until set_available_mib changes it; and
+# self_cgroup, naming a scope in app.slice as a session's would. It first
+# unsets every seam and stub switch an earlier row set (unset_seams), so a
+# forgotten one cannot steer this root's rows; then it exports the path seams,
+# pointing at these files, and the systemd-run and systemctl seams, pointing at
+# the stubs (which log to stub.log under the root). It also removes the table's
+# per-row markers $T/ran and $T/out.
+newroot() {
+    unset_seams
+    ROOT="$(mktemp -d "$T/root.XXXXXX")" || cannot_run "mktemp for a test root"
+    local slice_dir="$ROOT/cgroup/checks.slice"
+    local app_slice_dir="$ROOT/cgroup/app.slice"
+    mkdir -m 0700 "$ROOT/runtime" || cannot_run "making $ROOT/runtime"
+    mkdir "$ROOT/state" "$ROOT/windows.d" "$ROOT/cgroup" "$slice_dir" "$app_slice_dir" ||
+        cannot_run "making the directories of $ROOT"
+    {
+        printf 'populated 0\n' >"$slice_dir/cgroup.events" &&
+        printf 'oom_kill 0\n' >"$slice_dir/memory.events" &&
+        printf '%s\n' "$EXPECTED_SLICE_CPU_WEIGHT" >"$slice_dir/cpu.weight" &&
+        printf '%s\n' "$EXPECTED_SLICE_MEMORY_HIGH_BYTES" >"$slice_dir/memory.high" &&
+        printf '%s\n' "$EXPECTED_SLICE_MEMORY_MAX_BYTES" >"$slice_dir/memory.max" &&
+        printf '%s\n' "$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES" >"$slice_dir/memory.swap.max" &&
+        printf 'populated 1\n' >"$app_slice_dir/cgroup.events" &&
+        printf 'oom_kill 0\n' >"$app_slice_dir/memory.events"
+    } || cannot_run "writing the cgroup fixture under $ROOT"
+    local session_scope="/user.slice/user-$UID.slice/user@$UID.service/app.slice/test-checks.scope"
+    printf '0::%s\n' "$session_scope" >"$ROOT/self_cgroup" || cannot_run "writing $ROOT/self_cgroup"
+    export CHECKS_TEST_ROOT="$ROOT"
+    export CHECKS_TEST_USER_CGROUP_DIR="$ROOT/cgroup"
+    export CHECKS_TEST_MEMINFO="$ROOT/meminfo"
+    export CHECKS_TEST_SELF_CGROUP="$ROOT/self_cgroup"
+    export CHECKS_TEST_SYSTEMD_RUN="$SYSTEMD_RUN_STUB"
+    export CHECKS_TEST_SYSTEMCTL="$SYSTEMCTL_STUB"
+    set_available_mib "$DEFAULT_AVAILABLE_MIB"
+    rm -f "$T/ran" "$T/out"
+}
+
+# set_available_mib N — rewrites the root's meminfo so MemAvailable reads N MiB.
+set_available_mib() {
+    local available_mib=$1
+    {
+        printf 'MemTotal:       %d kB\n' "$(( FIXTURE_MEMORY_TOTAL_MIB * KIB_PER_MIB ))"
+        printf 'MemAvailable:   %d kB\n' "$(( available_mib * KIB_PER_MIB ))"
+    } >"$ROOT/meminfo" || cannot_run "writing $ROOT/meminfo"
+}
+
+# run_checks ARGS... — runs `checks ARGS...` under the current root with
+# CHECKS_ADMITTED unset, its stdout and stderr to $T/out; prints its exit status.
+run_checks() {
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" "$@" >"$T/out" 2>&1
+    printf '%s' "$?"
+}
+
+# journal_column_number NAME — prints the 1-based number of the journal column
+# NAME in EXPECTED_JOURNAL_COLUMNS, or 0 when there is none.
+journal_column_number() {
+    local column_name=$1 column_number=0 i
+    for i in "${!EXPECTED_JOURNAL_COLUMNS[@]}"; do
+        [[ ${EXPECTED_JOURNAL_COLUMNS[i]} == "$column_name" ]] && column_number=$(( i + 1 ))
+    done
+    printf '%d' "$column_number"
+}
+
+# journal_field NAME — prints column NAME of the journal's last line under the
+# current root; `no-journal` when there is no journal to read. An unknown NAME
+# is a harness fault: it prints `no-such-column:NAME`, which no row expects (a
+# row expecting an empty field must not pass on a misspelt column), and
+# cannot_run records it, so the table exits 2.
+journal_field() {
+    local column_name=$1 column_number
+    column_number=$(journal_column_number "$column_name")
+    if (( column_number == 0 )); then
+        printf 'no-such-column:%s' "$column_name"
+        cannot_run "journal_field: no journal column named '$column_name'"
+    fi
+    local journal_file="$ROOT/state/journal.tsv"
+    [[ -r $journal_file ]] || { printf 'no-journal'; return; }
+    tail -n 1 "$journal_file" | cut -f "$column_number"
+}
+
+# out_has [--] NEEDLE — prints 1 when $T/out contains NEEDLE as a fixed string,
+# else 0; `unreadable` when there is no $T/out to search. A leading `--` ends
+# the options, for a needle that starts with a dash.
+out_has() {
+    [[ ${1-} == -- ]] && shift
+    grep -qF -- "$1" "$T/out"
+    case $? in
+        0) printf 1 ;;
+        1) printf 0 ;;
+        *) printf unreadable ;;
+    esac
+}
+
+# count_alive FILE — prints how many of the pids listed in FILE, one per line,
+# are still alive (a zombie is not); `unreadable` when FILE cannot be read and
+# `not-a-pid` for a line that is not one, so a row whose command never wrote
+# its pids cannot read as "none left".
+count_alive() {
+    local pid_file=$1 pid alive_count=0 state_line
+    [[ -r $pid_file ]] || { printf 'unreadable'; return; }
+    while IFS= read -r pid; do
+        [[ -z $pid ]] && continue
+        [[ $pid =~ ^[0-9]+$ ]] || { printf 'not-a-pid'; return; }
+        state_line=$(cat "/proc/$pid/stat" 2>/dev/null) || continue
+        # The state is the first field after the command name's closing paren.
+        state_line=${state_line##*) }
+        [[ ${state_line%% *} == Z ]] || alive_count=$(( alive_count + 1 ))
+    done <"$pid_file"
+    printf '%s' "$alive_count"
+}
+
+# start_checks_job ARGS... — starts `checks ARGS...` itself (not run_checks) as a
+# background job, and guarantees:
+#   * the global checks_pid is both the job's pid and its process group: `set -m`
+#     is on only while the job starts, so the job leads a group of its own and
+#     the table runs every later row without job control;
+#   * CHECKS_ADMITTED is unset in it;
+#   * its stdout is a process substitution whose reader writes $T/eof when it
+#     reads end of file, that is once every writer of the pipe has closed it.
+#     Deliberately: bash also leaves that pipe open on fd 63 in the job, as it
+#     does for a real caller writing through >(…), and that is what lets a row
+#     test that a timer closes every inherited descriptor. Never swap it for a
+#     FIFO or a plain pipe. The reader is a child of the job, in its group;
+#   * $T/eof is removed first, so a stale one cannot answer for this job;
+#   * its stdin is /dev/null: a job in a background group of its own that read
+#     the terminal would be stopped by SIGTTIN;
+#   * its stderr goes to $T/job_err, so nothing it prints lands among the rows;
+#   * it is disowned, so killing it later prints no job notice into the table.
+start_checks_job() {
+    rm -f "$T/eof"
+    set -m
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" "$@" </dev/null > >(cat >/dev/null; : >"$T/eof") 2>"$T/job_err" &
+    checks_pid=$!
+    set +m
+    disown "$checks_pid"
+}
+
+# seconds_to_microseconds SECONDS — prints SECONDS (whole or decimal) in µs; a
+# malformed value is a harness fault: exit 2.
+seconds_to_microseconds() {
+    local seconds=$1
+    [[ $seconds =~ ^([0-9]+)(\.([0-9]{1,6}))?$ ]] ||
+        cannot_run "not a number of seconds: '$seconds'"
+    local whole=${BASH_REMATCH[1]} fraction=${BASH_REMATCH[3]}000000
+    printf '%d' "$(( 10#$whole * MICROSECONDS_PER_SECOND + 10#${fraction:0:6} ))"
+}
+
+# wait_for TIMEOUT_S COMMAND... — polls COMMAND, its output discarded, every
+# WAIT_FOR_POLL_S until it succeeds (returns 0); returns 1 once TIMEOUT_S passes.
+# A malformed TIMEOUT_S is a harness fault (cannot_run records it; exit 2).
+wait_for() {
+    local timeout_us now_us deadline_us
+    timeout_us=$(seconds_to_microseconds "$1") || exit 2
+    shift
+    now_us=${EPOCHREALTIME/[.,]/}
+    deadline_us=$(( now_us + timeout_us ))
+    until "$@" >/dev/null 2>&1; do
+        (( ${EPOCHREALTIME/[.,]/} >= deadline_us )) && return 1
+        sleep "$WAIT_FOR_POLL_S"
+    done
+}
+
+# sleep_children_are N — succeeds when the job checks_pid has exactly N `sleep`
+# children. pgrep -c exits 0 at one match or more, so wait_for cannot take it
+# alone: the count it prints is compared with N here.
+sleep_children_are() {
+    local expected_count=$1 sleep_child_count
+    sleep_child_count=$(pgrep -P "$checks_pid" -x sleep -c)
+    [[ $sleep_child_count == "$expected_count" ]]
+}
+
+# run_checks_stdout ARGS... — runs `checks ARGS...` under the current root with
+# CHECKS_ADMITTED unset, its stdin and stdout this function's own (a row pipes
+# into it, and captures what the command printed), its stderr to $T/out. Its
+# status is the call's.
+run_checks_stdout() {
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" "$@" 2>"$T/out"
+}
+
+# run_checks_stdin_closed ARGS... — as run_checks, but with the call's stdin
+# closed, as a wrapper's `<&-` leaves it. bash runs the command, never env or
+# the command's own #! line: uutils env is a Rust program, and Rust's runtime
+# opens /dev/null on a closed descriptor 0 before main, so through it checks
+# would never see its stdin closed. Prints the call's exit status.
+run_checks_stdin_closed() {
+    ( unset CHECKS_ADMITTED; exec bash "$CHECKS_COMMAND" "$@" <&- >"$T/out" 2>&1 )
+    printf '%s' "$?"
+}
+
+# journal_has WORD | KEY=VALUE — prints 1 when any line of the current root's
+# journal has the event WORD, or the value VALUE in its column KEY; else 0, and
+# `no-journal` when there is no journal to read. An unknown KEY is a harness
+# fault, as in journal_field.
+journal_has() {
+    local wanted=$1 column_name=event wanted_value=$1 column_number
+    if [[ $wanted == *=* ]]; then
+        column_name=${wanted%%=*}
+        wanted_value=${wanted#*=}
+    fi
+    column_number=$(journal_column_number "$column_name")
+    if (( column_number == 0 )); then
+        printf 'no-such-column:%s' "$column_name"
+        cannot_run "journal_has: no journal column named '$column_name'"
+    fi
+    local journal_file="$ROOT/state/journal.tsv"
+    [[ -r $journal_file ]] || { printf 'no-journal'; return; }
+    # -v reads backslash escapes; no value a row looks for holds a backslash.
+    awk -F'\t' -v column="$column_number" -v value="$wanted_value" \
+        '$column == value { found = 1 } END { print (found ? 1 : 0) }' "$journal_file"
+}
+
+# seconds_taken COMMAND... — runs COMMAND with its stdout read to the end
+# through a pipe, so the time counts until every writer of the output has
+# closed it, not only until COMMAND exits. Prints `fast` when that took less
+# than FAST_CALL_LIMIT_S, else `slow:<whole seconds>s`.
+seconds_taken() {
+    local start_us elapsed_us
+    start_us=${EPOCHREALTIME/[.,]/}
+    "$@" | cat >/dev/null
+    elapsed_us=$(( ${EPOCHREALTIME/[.,]/} - start_us ))
+    if (( elapsed_us < FAST_CALL_LIMIT_S * MICROSECONDS_PER_SECOND )); then
+        printf fast
+    else
+        printf 'slow:%ds' "$(( elapsed_us / MICROSECONDS_PER_SECOND ))"
+    fi
+}
+
+# spans_overlap FILE — reads the "START END" lines record-span appends to FILE
+# ($EPOCHREALTIME values). Prints `no` when there are exactly two and they do
+# not intersect, `yes` when they do; `unreadable`, `malformed` or `spans:N`
+# when FILE cannot be read, holds a line that is not two times, or holds another
+# number of spans, so a row whose calls did not both run cannot pass.
+spans_overlap() {
+    local span_file=$1 span_start span_end
+    local -a span_starts_us=() span_ends_us=()
+    [[ -r $span_file ]] || { printf unreadable; return; }
+    while read -r span_start span_end; do
+        span_start=${span_start/[.,]/} span_end=${span_end/[.,]/}
+        [[ $span_start =~ ^[0-9]+$ && $span_end =~ ^[0-9]+$ ]] || { printf malformed; return; }
+        span_starts_us+=("$span_start") span_ends_us+=("$span_end")
+    done <"$span_file"
+    (( ${#span_starts_us[@]} == 2 )) || { printf 'spans:%d' "${#span_starts_us[@]}"; return; }
+    if (( span_ends_us[0] <= span_starts_us[1] || span_ends_us[1] <= span_starts_us[0] )); then
+        printf no
+    else
+        printf yes
+    fi
+}
+
+# write_harness_command NAME — writes stdin to the executable $T/bin/NAME and
+# prints its path: a command the rows give checks to run.
+write_harness_command() {
+    local command_path="$T/bin/$1"
+    mkdir -p "$T/bin" || cannot_run "making $T/bin"
+    if ! cat >"$command_path" || ! chmod +x "$command_path"; then
+        cannot_run "writing $command_path"
+    fi
+    printf '%s' "$command_path"
+}
+
+# record-span FILE — appends one line "START END" to FILE: $EPOCHREALTIME as it
+# starts and as it ends, SPAN_HOLD_S apart, so two runs that overlap show it.
+RECORD_SPAN=$(write_harness_command record-span <<'COMMAND'
+#!/usr/bin/env bash
+readonly SPAN_HOLD_S=0.3
+span_start=$EPOCHREALTIME
+sleep "$SPAN_HOLD_S"
+printf '%s %s\n' "$span_start" "$EPOCHREALTIME" >>"$1"
+COMMAND
+)
+# note-term TERM_FILE READY_FILE — writes `yes` to TERM_FILE and exits 0 when
+# SIGTERM reaches it, touches READY_FILE once that trap is set, and meanwhile
+# waits on a sleep of its own, in its process group.
+NOTE_TERM=$(write_harness_command note-term <<'COMMAND'
+#!/usr/bin/env bash
+readonly WAIT_FOR_TERM_S=30
+trap 'printf yes >"$1"; exit 0' TERM
+: >"$2"
+sleep "$WAIT_FOR_TERM_S" &
+wait
+COMMAND
+)
+
+# print-admission — prints its CHECKS_ADMITTED on one line, then pid:PID:START
+# from fields 1 and 22 of its own /proc stat on the next: the pair a nested
+# call compares. Its name holds no space, so awk's fields are stat's.
+PRINT_ADMISSION=$(write_harness_command print-admission <<'COMMAND'
+#!/usr/bin/env bash
+own_pid_and_start=$(awk '{ printf "pid:%s:%s", $1, $22 }' "/proc/$$/stat")
+printf '%s\n%s\n' "${CHECKS_ADMITTED-}" "$own_pid_and_start"
+COMMAND
+)
+
+# --- the stubs of systemd-run and systemctl -----------------------------------
+# newroot points CHECKS_TEST_SYSTEMD_RUN and CHECKS_TEST_SYSTEMCTL at these, so
+# every call through a scope runs against them, under the row's root. They
+# model what the outer stage reads: the scope's cgroup directory in its slice
+# (cgroup.events, memory.peak, cgroup.procs), the slice's memory.events, and
+# SELF_CGROUP for the inner stage. A scope's processes are modelled by a
+# process group (the inner stage starts under setsid), named in the scope's
+# stub_group. Every place that sees that group empty sets the scope's
+# cgroup.events to `populated 0` there and then, and the slice's when no other
+# scope in it is populated, as the kernel does. Switches, read from
+# the row's environment: STUB_SCOPE_FAIL, STUB_BREAK_INNER, STUB_RECORD_FORMAT,
+# STUB_WRONG_SLICE, STUB_OOM_KILL, STUB_SIGKILL, STUB_STOP_DELAY_S.
+#
+# scope-stub-lib.sh — what both stubs share: the log, finding a scope by its
+# unit, a group's emptiness, and marking a scope emptied.
+write_harness_command scope-stub-lib.sh >/dev/null <<'STUB'
+# shellcheck shell=bash
+# The log both stubs append their arguments to, one call per line.
+readonly STUB_LOG="$CHECKS_TEST_ROOT/stub.log"
+# The slice whose cgroup.events a scope's populated state is mirrored to.
+readonly STUB_HEAVY_SLICE_NAME=${CHECKS_TEST_SLICE_NAME:-checks.slice}
+readonly STUB_POLL_S=0.05
+readonly POPULATED_LINE='populated 1'
+readonly EMPTIED_LINE='populated 0'
+
+# stub_log WORD... — appends one line to the log: the words, space-separated.
+stub_log() {
+    printf '%s\n' "$*" >>"$STUB_LOG"
+}
+
+# stub_scope_dir UNIT — prints the directory of the scope UNIT, in whichever
+# slice it is; returns 1 when there is none.
+stub_scope_dir() {
+    local candidate_dir
+    for candidate_dir in "$CHECKS_TEST_USER_CGROUP_DIR"/*/"$1"; do
+        if [[ -d $candidate_dir ]]; then
+            printf '%s' "$candidate_dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# stub_group_is_empty GROUP — succeeds when no process is left in the process
+# group GROUP. kill's "No such process" is that answer, not a fault.
+stub_group_is_empty() {
+    ! kill -0 -- "-$1" 2>/dev/null
+}
+
+# stub_wait_group_empty GROUP SECONDS — polls until GROUP is empty; returns 1
+# when SECONDS pass first.
+stub_wait_group_empty() {
+    local deadline_s=$(( EPOCHSECONDS + $2 ))
+    until stub_group_is_empty "$1"; do
+        (( EPOCHSECONDS < deadline_s )) || return 1
+        sleep "$STUB_POLL_S"
+    done
+}
+
+# stub_mark_scope_emptied SCOPE_DIR — sets the scope's cgroup.events to
+# populated 0; and the slice's, when the slice is the heavy one and no other
+# scope in it still reads populated 1.
+stub_mark_scope_emptied() {
+    local scope_dir=$1 slice_dir=${1%/*} other_events_path
+    printf '%s\n' "$EMPTIED_LINE" >"$scope_dir/cgroup.events"
+    [[ ${slice_dir##*/} == "$STUB_HEAVY_SLICE_NAME" ]] || return 0
+    for other_events_path in "$slice_dir"/*.scope/cgroup.events; do
+        [[ -r $other_events_path && $(<"$other_events_path") == "$POPULATED_LINE" ]] && return 0
+    done
+    printf '%s\n' "$EMPTIED_LINE" >"$slice_dir/cgroup.events"
+}
+STUB
+# systemd-run — the stub of `systemd-run --user --scope …`. It logs its
+# arguments. With STUB_SCOPE_FAIL=1 it exits 1 running nothing, as systemd-run
+# does when it cannot make the scope. Unless given --expand-environment=no, it
+# expands `$` in the command's words as the real one does by default
+# (stub_expand_words). Otherwise: STUB_RECORD_FORMAT=N rewrites
+# the run record's format, and STUB_BREAK_INNER=1 makes <record>.inner a
+# directory, before anything starts. It makes the scope's directory in its
+# slice (cgroup.events `populated 1`, memory.peak 536870912, cgroup.procs
+# empty), points SELF_CGROUP at it (at background.slice instead with
+# STUB_WRONG_SLICE=1), and marks the heavy slice populated. It starts the inner
+# stage as its child, under setsid, with the dispositions and stdin it was
+# given, so the rows through it test checks and not the stub, and writes that
+# child's pid, the group, to the scope's stub_group. A watcher, under setsid
+# with every descriptor closed (outside the caller's group, as systemd is),
+# marks the scope emptied once the child and its group are gone; with
+# STUB_OOM_KILL=1 it adds 1 to the slice's oom_kill and SIGKILLs the group once
+# <record>.inner holds `started`, and with STUB_SIGKILL=1 it SIGKILLs it
+# without counting. The stub waits for the child, writes cgroup.procs once,
+# from the group's members then, and exits with the child's status (128 + the
+# signal for a killed child).
+SYSTEMD_RUN_STUB=$(write_harness_command systemd-run <<'STUB'
+#!/usr/bin/env bash
+set -u
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/scope-stub-lib.sh" || exit 2
+readonly STUB_MEMORY_PEAK_BYTES=536870912
+readonly MISPLACED_SLICE_NAME=background.slice
+# A watcher outliving this has lost its run: it gives up.
+readonly WATCH_LIMIT_S=120
+readonly WATCH_MODE=--stub-watch
+
+# stub_inner_has_started RECORD — succeeds when RECORD.inner holds `started`.
+stub_inner_has_started() {
+    local inner_line
+    [[ -f $1.inner && -r $1.inner ]] || return 1
+    while IFS= read -r inner_line; do
+        [[ $inner_line == started=* ]] && return 0
+    done <"$1.inner"
+    return 1
+}
+
+# stub_expand_words WORD... — sets EXPANDED_WORDS to the WORDs as systemd-run
+# expands them unless told --expand-environment=no (systemd.service(5),
+# "Command lines"; measured on systemd 259): `$$` is a `$`, and `${NAME}`
+# NAME's value, anywhere in a word; a word that is `$NAME` alone is NAME's
+# value split at whitespace, so an unset NAME removes the word; any other `$`
+# stays.
+stub_expand_words() {
+    local word expanded_word
+    local whole_word_pattern='^[$]([A-Za-z_][A-Za-z0-9_]*)$'
+    local braced_name_pattern='^[$][{]([A-Za-z_][A-Za-z0-9_]*)[}]'
+    local -a split_words
+    EXPANDED_WORDS=()
+    for word in "$@"; do
+        if [[ $word =~ $whole_word_pattern ]]; then
+            read -ra split_words <<<"${!BASH_REMATCH[1]-}"
+            EXPANDED_WORDS+=("${split_words[@]}")
+            continue
+        fi
+        expanded_word=''
+        while [[ -n $word ]]; do
+            if [[ $word == '$$'* ]]; then
+                expanded_word+='$'
+                word=${word:2}
+            elif [[ $word =~ $braced_name_pattern ]]; then
+                expanded_word+=${!BASH_REMATCH[1]-}
+                word=${word:${#BASH_REMATCH[0]}}
+            else
+                expanded_word+=${word:0:1}
+                word=${word:1}
+            fi
+        done
+        EXPANDED_WORDS+=("$expanded_word")
+    done
+}
+
+# stub_count_oom_kill SLICE_DIR — adds 1 to the oom_kill of SLICE_DIR's
+# memory.events.
+stub_count_oom_kill() {
+    local events_path="$1/memory.events" event_key event_value kill_count=0
+    while read -r event_key event_value; do
+        [[ $event_key == oom_kill ]] && kill_count=$event_value
+    done <"$events_path"
+    printf 'oom_kill %d\n' "$(( kill_count + 1 ))" >"$events_path"
+}
+
+# stub_watch SCOPE_DIR GROUP RECORD — the watcher (see above). Closes every
+# descriptor above 2 it inherited first, so no caller's pipe waits on it.
+stub_watch() {
+    local scope_dir=$1 group=$2 record_path=$3 has_killed=0
+    local inherited_fd_path inherited_fd
+    for inherited_fd_path in /proc/self/fd/*; do
+        inherited_fd=${inherited_fd_path##*/}
+        (( inherited_fd > 2 )) && exec {inherited_fd}>&-
+    done
+    local deadline_s=$(( EPOCHSECONDS + WATCH_LIMIT_S ))
+    while [[ -d $scope_dir ]] && (( EPOCHSECONDS < deadline_s )); do
+        if (( ! has_killed )) && [[ ${STUB_OOM_KILL-} == 1 || ${STUB_SIGKILL-} == 1 ]] &&
+           stub_inner_has_started "$record_path"; then
+            [[ ${STUB_OOM_KILL-} == 1 ]] && stub_count_oom_kill "${scope_dir%/*}"
+            kill -KILL -- "-$group"
+            has_killed=1
+        fi
+        if ! kill -0 "$group" 2>/dev/null && stub_group_is_empty "$group"; then
+            # The stub or the systemctl stub may have seen it first.
+            [[ $(<"$scope_dir/cgroup.events") == "$POPULATED_LINE" ]] && stub_mark_scope_emptied "$scope_dir"
+            return 0
+        fi
+        sleep "$STUB_POLL_S"
+    done
+}
+
+if [[ ${1-} == "$WATCH_MODE" ]]; then
+    shift
+    stub_watch "$@"
+    exit 0
+fi
+
+stub_log "${0##*/}" "$@"
+if [[ ${STUB_SCOPE_FAIL-} == 1 ]]; then
+    printf 'Failed to start transient scope unit: the stub was told to fail (STUB_SCOPE_FAIL=1)\n' >&2
+    exit 1
+fi
+slice_name='' unit_name='' expands_environment=1
+while (( $# > 0 )); do
+    case $1 in
+        --) shift; break ;;
+        --slice=*) slice_name=${1#--slice=} ;;
+        --unit=*) unit_name=${1#--unit=} ;;
+        --expand-environment=no) expands_environment=0 ;;
+        -p) shift ;;
+    esac
+    shift
+done
+if (( expands_environment )); then
+    stub_expand_words "$@"
+    set -- "${EXPANDED_WORDS[@]}"
+fi
+record_path='' previous_word=''
+for command_word in "$@"; do
+    if [[ $previous_word == --in-scope ]]; then
+        record_path=$command_word
+        break
+    fi
+    previous_word=$command_word
+done
+if [[ -z $slice_name || -z $unit_name || -z $record_path ]]; then
+    printf 'systemd-run stub: no --slice, --unit or --in-scope RECORD in its arguments\n' >&2
+    exit 1
+fi
+
+if [[ -n ${STUB_RECORD_FORMAT-} ]]; then
+    if ! awk -v format="$STUB_RECORD_FORMAT" '/^format=/ { print "format=" format; next } { print }' \
+            "$record_path" >"$record_path.stub" || ! mv -f -- "$record_path.stub" "$record_path"; then
+        exit 2
+    fi
+fi
+if [[ ${STUB_BREAK_INNER-} == 1 ]]; then
+    mkdir -- "$record_path.inner" || exit 2
+fi
+
+slice_dir="$CHECKS_TEST_USER_CGROUP_DIR/$slice_name"
+scope_dir="$slice_dir/$unit_name.scope"
+placed_slice_name=$slice_name
+[[ ${STUB_WRONG_SLICE-} == 1 ]] && placed_slice_name=$MISPLACED_SLICE_NAME
+{
+    mkdir -p -- "$scope_dir" &&
+    printf '%s\n' "$POPULATED_LINE" >"$scope_dir/cgroup.events" &&
+    printf '%s\n' "$STUB_MEMORY_PEAK_BYTES" >"$scope_dir/memory.peak" &&
+    : >"$scope_dir/cgroup.procs" &&
+    printf '0::/user.slice/user-%s.slice/user@%s.service/%s/%s.scope\n' \
+        "$UID" "$UID" "$placed_slice_name" "$unit_name" >"$CHECKS_TEST_SELF_CGROUP"
+} || exit 2
+if [[ $slice_name == "$STUB_HEAVY_SLICE_NAME" ]]; then
+    printf '%s\n' "$POPULATED_LINE" >"$slice_dir/cgroup.events" || exit 2
+fi
+
+exec {stdin_fd}<&0
+( trap - INT QUIT; exec setsid -- "$@" ) <&"$stdin_fd" &
+inner_pid=$!
+exec {stdin_fd}<&-
+printf '%s\n' "$inner_pid" >"$scope_dir/stub_group"
+setsid -- "$0" "$WATCH_MODE" "$scope_dir" "$inner_pid" "$record_path" </dev/null >/dev/null 2>&1 &
+wait "$inner_pid"
+inner_status=$?
+# pgrep exits 1 when the group is empty, and then writes nothing.
+pgrep -g "$inner_pid" >"$scope_dir/cgroup.procs"
+[[ -s $scope_dir/cgroup.procs ]] || stub_mark_scope_emptied "$scope_dir"
+exit "$inner_status"
+STUB
+)
+# systemctl — the stub of `systemctl --user stop UNIT`. It logs its arguments.
+# A scope with no directory or no group, or whose group has emptied meanwhile,
+# is "not loaded": exit 5, saying so on stderr, as systemd does once --collect
+# has removed it. Otherwise it waits STUB_STOP_DELAY_S (default 0), sends
+# SIGTERM to the group, SIGKILL after SCOPE_STOP_TIMEOUT_S (10), and returns 0
+# once the group is empty, marking the scope emptied.
+SYSTEMCTL_STUB=$(write_harness_command systemctl <<'STUB'
+#!/usr/bin/env bash
+set -u
+# shellcheck source=/dev/null
+source "${BASH_SOURCE[0]%/*}/scope-stub-lib.sh" || exit 2
+readonly STOP_TIMEOUT_S=10
+readonly KILLED_GONE_TIMEOUT_S=5
+readonly NOT_LOADED_STATUS=5
+
+stub_log "${0##*/}" "$@"
+if [[ ${1-} != --user || ${2-} != stop || -z ${3-} ]]; then
+    printf 'systemctl stub: only "systemctl --user stop UNIT" is modelled\n' >&2
+    exit 2
+fi
+unit_name=$3
+# not_loaded — says the unit is not loaded and exits 5, as systemctl does.
+not_loaded() {
+    printf 'Failed to stop %s: Unit %s not loaded.\n' "$unit_name" "$unit_name" >&2
+    exit "$NOT_LOADED_STATUS"
+}
+scope_dir=$(stub_scope_dir "$unit_name") || not_loaded
+[[ -r $scope_dir/stub_group ]] || not_loaded
+group=$(<"$scope_dir/stub_group")
+if stub_group_is_empty "$group"; then
+    stub_mark_scope_emptied "$scope_dir"
+    not_loaded
+fi
+sleep "${STUB_STOP_DELAY_S:-0}"
+kill -TERM -- "-$group" 2>/dev/null
+if ! stub_wait_group_empty "$group" "$STOP_TIMEOUT_S"; then
+    kill -KILL -- "-$group" 2>/dev/null
+    stub_wait_group_empty "$group" "$KILLED_GONE_TIMEOUT_S" || exit 1
+fi
+stub_mark_scope_emptied "$scope_dir"
+exit 0
+STUB
+)
+
+# ==============================================================================
+section "arguments, settings and labels"
+
+newroot
+check "no command is a usage error, exit 64" "$(run_checks)" 64
+check "an unknown flag is exit 64" "$(run_checks --bogus -- true)" 64
+check "a need above 8192 is exit 64, naming the cap, and runs nothing" \
+      "$(run_checks --needs-mib 8193 -- touch "$T/ran"):$(out_has 8192):$(test -e "$T/ran"; echo $?)" "64:1:1"
+check "a need that is not a number is exit 64" "$(run_checks --needs-mib lots -- true)" 64
+check "--help is exit 0 and names --exclusive and --status" \
+      "$(run_checks --help):$(out_has -- --exclusive):$(out_has -- --status)" "0:1:1"
+
+# Every later row that runs a command expects a lone call on an empty queue to
+# be admitted at once. When it is not (a queue that passes over a fresh ticket,
+# say), each of those calls would wait out the real hour, and the table would
+# hang instead of failing. This call's wait is bounded, and its failure stops
+# the table.
+readonly LONE_CALL_POLL_S=0.2
+readonly LONE_CALL_MAX_WAIT_S=2
+newroot
+lone_call_status=$(CHECKS_TEST_POLL_S=$LONE_CALL_POLL_S CHECKS_TEST_MAX_WAIT_S=$LONE_CALL_MAX_WAIT_S \
+                   run_checks -- touch "$T/ran")
+check "a lone call on an empty queue is admitted at once" \
+      "$lone_call_status:$(test -e "$T/ran"; echo $?)" "0:0"
+[[ $lone_call_status == 0 ]] ||
+    stop_table "a lone call was not admitted at once (exit $lone_call_status); every later row would wait an hour"
+
+# The call's own status is part of the row: a check that made the directory and
+# then refused it would still leave a 0700 directory behind.
+newroot
+check "a fresh runtime dir is created 0700" "$(run_checks -- true):$(stat -c %a "$ROOT/runtime/checks")" "0:700"
+
+# The table's umask is 022, so a journal directory made without an explicit
+# mode would read 755.
+newroot
+rmdir "$ROOT/state" || cannot_run "removing $ROOT/state"
+check "a journal directory checks makes is 0700" "$(run_checks -- true):$(stat -c %a "$ROOT/state")" "0:700"
+
+# The entry's bash version guard, read out of bin/checks and run in a bash
+# of its own with BASH_VERSINFO and BASH_VERSION renamed, since this bash's
+# own are readonly and cannot claim an older version.
+bash_guard_block=$(sed -n -e '/^readonly EARLY_NOT_RUN_STATUS=/p' -e '/^readonly MINIMUM_BASH_MAJOR=/p' \
+                          -e '/^bash_supports_checks() {$/,/^fi$/p' "$CHECKS_COMMAND" |
+                   sed -e 's/BASH_VERSINFO/FAKE_BASH_VERSINFO/g' -e 's/BASH_VERSION/FAKE_BASH_VERSION/g')
+# shellcheck disable=SC2016  # the inner bash expands these
+readonly BASH_GUARD_RUNNER='FAKE_BASH_VERSINFO=("$@"); FAKE_BASH_VERSION="$1.$2.$3"; eval "$BASH_GUARD_BLOCK"; printf went-on'
+old_bash_output=$(BASH_GUARD_BLOCK=$bash_guard_block bash -c "$BASH_GUARD_RUNNER" _ 5 0 17 2>"$T/out")
+old_bash_status=$?
+new_bash_output=$(BASH_GUARD_BLOCK=$bash_guard_block bash -c "$BASH_GUARD_RUNNER" _ 5 1 16 2>&1)
+check "bash 5.0 is refused at 75, naming its version and 5.1, before anything runs; bash 5.1 goes on" \
+      "$old_bash_status:${old_bash_output:-nothing}:$(out_has 'bash 5.0.17 is older than 5.1'):$new_bash_output" \
+      "75:nothing:1:went-on"
+
+newroot
+mkdir -m 0770 "$ROOT/runtime/checks"
+rc=$(run_checks -- true)
+check "a group-writable runtime dir is refused, exit 75, and says why" "$rc:$(out_has 'group- or world-writable')" "75:1"
+
+# Without the root: under one, the runtime dir is always
+# the root's. HOME and the XDG homes are scratch directories, so nothing the
+# call does reaches the real ones.
+rm -f "$T/ran"
+no_runtime_home="$T/no-runtime-home"
+mkdir -p "$no_runtime_home/state" "$no_runtime_home/config"
+rc=$(env -u CHECKS_TEST_ROOT -u CHECKS_ADMITTED -u XDG_RUNTIME_DIR \
+         HOME="$no_runtime_home" XDG_STATE_HOME="$no_runtime_home/state" \
+         XDG_CONFIG_HOME="$no_runtime_home/config" \
+         "$CHECKS_COMMAND" -- touch "$T/ran" >"$T/out" 2>&1; echo $?)
+check "no XDG_RUNTIME_DIR: exit 75 without running" "$rc:$(test -e "$T/ran"; echo $?)" "75:1"
+
+# In the table's own temp dir, so a file in the caller's directory named like a
+# second word (`-u`, `-m`, `abcdefghijklmnopqrstu`) cannot change a label.
+cd "$T" || cannot_run "cd $T"
+: >"$T/test-x.sh"
+check "an assignment never reaches the label" "$(command_label env SECRET=hunter2 make test)" "make test"
+check "env's options and every assignment are skipped" "$(command_label env -i A=1 B=2 cargo build)" "cargo build"
+check "a flag in word two is dropped" "$(command_label curl -u a:b https://example.invalid)" curl
+check "an existing script in word two gives its basename" "$(command_label bash "$T/test-x.sh")" "bash test-x.sh"
+check "an interpreter flag in word two is dropped" "$(command_label python3 -m pytest)" python3
+check "a subcommand in word two is kept" "$(command_label npm run typecheck)" "npm run"
+# The two words sit on either side of the 20-character limit (21 and 20), so
+# moving the limit either way fails one of the rows.
+check "a lower-case word two longer than 20 characters is dropped" "$(command_label tool abcdefghijklmnopqrstu)" tool
+check "a lower-case word two of exactly 20 characters is kept" "$(command_label tool abcdefghijklmnopqrst)" "tool abcdefghijklmnopqrst"
+check "env's -u takes its argument with it" "$(command_label env -u HOME make check)" "make check"
+check "env's -C takes its argument with it" "$(command_label env -C /tmp make test)" "make test"
+check "after env's -S the label is env" "$(command_label env -S 'make test')" env
+
+# One field carries both a tab and a newline: an unreplaced tab adds a sixteenth
+# field, and an unreplaced newline leaves "c" and the rest on a last line of
+# their own, so either fault fails the row.
+newroot
+( checks_load_settings && journal_append started label=$'a\tb\nc' )
+check "a tab or newline in a journal field becomes a space" \
+      "$(tail -n 1 "$ROOT/state/journal.tsv" | awk -F'\t' '{ print NF }'):$(journal_field label)" "15:a b c"
+
+# ==============================================================================
+section "the queue"
+
+# queue_root — a fresh test root with its settings loaded in this shell and its
+# queue directory made, so a row can call the queue functions directly.
+queue_root() {
+    newroot
+    checks_load_settings || cannot_run "loading the settings under $ROOT"
+    ensure_runtime_dir || cannot_run "making the runtime directory under $ROOT"
+}
+# plant_ticket NAME PID START_TIME KIND — writes a ticket file named NAME into
+# the queue as ticket_create would have, for a row that needs a chosen arrival or
+# pid, or a start time that is not the pid's own.
+plant_ticket() {
+    printf 'pid=%s\nstart_time=%s\nkind=%s\nlabel=planted\nneed_mib=100\nreason=\nsince=0\n' \
+        "$2" "$3" "$4" >"$QUEUE_DIR/$1" || cannot_run "planting the ticket $1"
+}
+# gone_pid — prints the pid of a process that has already exited and been reaped.
+gone_pid() {
+    local exited_pid
+    true & exited_pid=$!
+    wait "$exited_pid"
+    printf '%s' "$exited_pid"
+}
+# queue_files_of_pid PID — prints how many files in the queue, tickets and
+# half-written ones, end in -PID.
+queue_files_of_pid() {
+    find "$QUEUE_DIR" -mindepth 1 -name "*-$1" | wc -l | tr -d ' '
+}
+# ago_epoch SECONDS — prints the epoch second SECONDS before now, for touch -d.
+ago_epoch() { printf '%d' "$(( EPOCHSECONDS - $1 ))"; }
+
+OLD_ARRIVAL=1000000000000001
+YOUNG_ARRIVAL=1000000000000002
+ANY_START_TIME=1
+STALE_TICKET_AGE_S=120
+
+queue_root
+plant_ticket "$OLD_ARRIVAL-501" 501 "$ANY_START_TIME" heavy
+plant_ticket "$YOUNG_ARRIVAL-502" 502 "$ANY_START_TIME" exclusive
+check "an exclusive ticket goes before an older heavy one" "$(basename "$(queue_head)")" "$YOUNG_ARRIVAL-502"
+
+queue_root
+plant_ticket "$YOUNG_ARRIVAL-501" 501 "$ANY_START_TIME" heavy
+plant_ticket "$OLD_ARRIVAL-502" 502 "$ANY_START_TIME" heavy
+check "within a kind, the oldest ticket goes first" "$(basename "$(queue_head)")" "$OLD_ARRIVAL-502"
+
+queue_root
+plant_ticket "$OLD_ARRIVAL-100" 100 "$ANY_START_TIME" heavy
+plant_ticket "$OLD_ARRIVAL-9" 9 "$ANY_START_TIME" heavy
+check "two tickets in the same microsecond still order totally (by pid)" "$(basename "$(queue_head)")" "$OLD_ARRIVAL-9"
+
+queue_root
+dead_pid=$(gone_pid)
+plant_ticket "$OLD_ARRIVAL-$dead_pid" "$dead_pid" "$ANY_START_TIME" heavy
+: >"$QUEUE_DIR/.tmp-$dead_pid"
+queue_prune_stale
+check "a ticket whose pid is gone is pruned (its half-written file too)" "$(queue_files_of_pid "$dead_pid")" 0
+
+queue_root
+plant_ticket "$OLD_ARRIVAL-$$" "$$" "$(( $(pid_start_time "$$") + 1 ))" heavy
+queue_prune_stale
+check "a ticket whose pid was reused (start time differs) is pruned" "$(queue_files_of_pid "$$")" 0
+
+queue_root
+live_ticket=$(ticket_create heavy "make test" 300)
+queue_prune_stale
+check "a live ticket survives pruning" "$(test -e "$live_ticket"; echo $?)" 0
+
+queue_root
+plant_ticket "$YOUNG_ARRIVAL-502" 502 "$ANY_START_TIME" heavy
+: >"$QUEUE_DIR/.tmp-$$"
+touch -d "@$(ago_epoch 1)" "$QUEUE_DIR/.tmp-$$"
+check "a half-written ticket is never the head" "$(basename "$(queue_head)")" "$YOUNG_ARRIVAL-502"
+
+queue_root
+plant_ticket "$OLD_ARRIVAL-501" 501 "$ANY_START_TIME" heavy
+plant_ticket "$YOUNG_ARRIVAL-502" 502 "$ANY_START_TIME" heavy
+stalled_ticket="$QUEUE_DIR/$OLD_ARRIVAL-501"
+touch -d "@$(ago_epoch "$STALE_TICKET_AGE_S")" "$stalled_ticket"
+check "a stalled ticket is passed over but not removed" \
+      "$(basename "$(queue_head)"):$(test -e "$stalled_ticket"; echo $?)" "$YOUNG_ARRIVAL-502:0"
+
+# Every waiter runs queue_head every poll, so its cost per ticket is paid
+# waiters x tickets times: the mtimes come from one stat, not one per ticket.
+queue_root
+for planted_pid in 601 602 603 604 605; do
+    plant_ticket "$OLD_ARRIVAL-$planted_pid" "$planted_pid" "$ANY_START_TIME" heavy
+done
+stat_calls_log="$T/stat-calls"
+: >"$stat_calls_log"
+# A function shadows the stat queue_head runs and counts each call in a file:
+# queue_head runs in a $(…) subshell, which a counter variable would not leave.
+stat() { printf 'stat\n' >>"$stat_calls_log"; command stat "$@"; }
+counted_head=$(basename "$(queue_head)")
+unset -f stat
+check "queue_head reads the mtimes of five tickets with one stat" \
+      "$counted_head:$(wc -l <"$stat_calls_log" | tr -d ' ')" "$OLD_ARRIVAL-601:1"
+
+# The one stat reads every ticket's mtime, not only the first's: a stalled
+# exclusive ticket after the first in the glob would otherwise go first.
+queue_root
+plant_ticket "$OLD_ARRIVAL-501" 501 "$ANY_START_TIME" heavy
+plant_ticket "$YOUNG_ARRIVAL-502" 502 "$ANY_START_TIME" exclusive
+touch -d "@$(ago_epoch "$STALE_TICKET_AGE_S")" "$QUEUE_DIR/$YOUNG_ARRIVAL-502"
+check "a stalled exclusive ticket later in the glob is passed over too" \
+      "$(basename "$(queue_head)")" "$OLD_ARRIVAL-501"
+
+# queue_prune_stale and queue_head read each ticket into TICKET_PID,
+# TICKET_START_TIME and TICKET_KIND; those are theirs and end with the call.
+# Both run in this shell here, not in a $(…), so a leak would show.
+queue_root
+plant_ticket "$OLD_ARRIVAL-$$" "$$" "$(pid_start_time "$$")" heavy
+unset TICKET_PID TICKET_START_TIME TICKET_KIND
+queue_prune_stale
+queue_head >/dev/null
+check "the queue's readers leave no ticket variables behind" \
+      "${TICKET_PID-unset}:${TICKET_START_TIME-unset}:${TICKET_KIND-unset}" "unset:unset:unset"
+
+# A comm may hold a newline (a #! script's name becomes its comm), so a start
+# time is read from the whole /proc/PID/stat, never its first line. The script
+# waits on a FIFO with a builtin, so it has no child to outlive it. The oracle
+# reads the stat with $(<…) and takes field 22: index 19 after the last ") ".
+newline_named_script="$T/"$') x\nb'
+newline_named_fifo="$T/newline-named-fifo"
+mkfifo "$newline_named_fifo" || cannot_run "making a FIFO for the newline-named script"
+# The script's own "$1" is written literally, for it to expand when it runs.
+# shellcheck disable=SC2016
+printf '#!/bin/bash\nread -r -t 30 _ <>"$1"\n' >"$newline_named_script" ||
+    cannot_run "writing a script whose name holds a newline"
+chmod +x "$newline_named_script" || cannot_run "making the newline-named script executable"
+"$newline_named_script" "$newline_named_fifo" &
+newline_named_pid=$!
+comm_is_newline_name() { [[ $(<"/proc/$newline_named_pid/comm") == $') x\nb' ]]; }
+wait_for 5 comm_is_newline_name || cannot_run "the newline-named script's comm never read as its name"
+newline_named_stat=$(<"/proc/$newline_named_pid/stat")
+read -r -a newline_named_fields <<<"${newline_named_stat##*) }"
+expected_start_time=${newline_named_fields[19]-}
+[[ $expected_start_time =~ ^[0-9]+$ ]] || cannot_run "reading the newline-named script's start time"
+read_pid_start_time newline_named_start_time "$newline_named_pid"
+kill "$newline_named_pid" 2>/dev/null
+wait "$newline_named_pid" 2>/dev/null
+check "a process whose name holds a newline still has its start time read" \
+      "${newline_named_start_time-}" "$expected_start_time"
+
+# queue_head and --status read a ticket with different readers; for a key
+# written twice both take the first line, so they rank the ticket alike.
+queue_root
+plant_ticket "$OLD_ARRIVAL-501" 501 "$ANY_START_TIME" heavy
+printf 'pid=502\nstart_time=%s\nkind=exclusive\nkind=heavy\nlabel=twice\nneed_mib=100\nreason=\nsince=0\n' \
+    "$ANY_START_TIME" >"$QUEUE_DIR/$YOUNG_ARRIVAL-502" || cannot_run "planting a ticket with kind twice"
+check "a ticket with kind written twice ranks by the first, as ticket_field reads it" \
+      "$(basename "$(queue_head)"):$(ticket_field "$QUEUE_DIR/$YOUNG_ARRIVAL-502" kind)" \
+      "$YOUNG_ARRIVAL-502:exclusive"
+
+queue_root
+touched_ticket=$(ticket_create exclusive "cargo test" 900)
+touched_name=$(basename "$touched_ticket")
+rm -f "$touched_ticket"
+ticket_touch "$touched_ticket" exclusive "cargo test" 900
+check "touching a ticket that was removed writes it again under its arrival" \
+      "$(ls "$QUEUE_DIR"):$(ticket_field "$touched_ticket" kind):$(ticket_field "$touched_ticket" label)" \
+      "$touched_name:exclusive:cargo test"
+
+queue_root
+reason_ticket=$(ticket_create heavy "make test" 300)
+ticket_set_reason "$reason_ticket" "memory: 100 MiB available"
+check "a ticket's reason is stored with the label and need kept" \
+      "$(ticket_field "$reason_ticket" reason)|$(ticket_field "$reason_ticket" label)|$(ticket_field "$reason_ticket" need_mib)" \
+      "memory: 100 MiB available|make test|300"
+ticket_remove "$reason_ticket"
+check "a removed ticket is gone" "$(test -e "$reason_ticket"; echo $?)" 1
+
+# ==============================================================================
+section "windows and holds"
+
+readonly SECONDS_PER_HOUR=3600
+readonly WINDOW_AGE_HOURS=3
+# windows_root — a fresh test root with its settings loaded in this shell, so a
+# row can call the window functions directly. Its lanes live in $WINDOWS_DIR.
+windows_root() {
+    newroot
+    checks_load_settings || cannot_run "loading the settings under $ROOT"
+}
+# register_lane LANE LINE... — writes WINDOWS_DIR/LANE, one registry line per
+# argument.
+register_lane() {
+    local lane_name=$1
+    shift
+    printf '%s\n' "$@" >"$WINDOWS_DIR/$lane_name" || cannot_run "writing the lane $lane_name"
+}
+# blocking_reason_status — runs windows_blocking_reason with its output to
+# $T/out (out_has reads it) and prints its status.
+blocking_reason_status() {
+    windows_blocking_reason >"$T/out" 2>&1
+    printf '%s' "$?"
+}
+
+windows_root
+hold_file="$ROOT/lane/HOLD"
+mkdir "$ROOT/lane"
+printf 'operator measuring the idle baseline\nsecond line\n' >"$hold_file"
+register_lane example "hold $hold_file"
+rc=$(blocking_reason_status)
+check "an existing hold blocks and quotes its first line" \
+      "$rc:$(out_has 'operator measuring the idle baseline'):$(out_has 'second line')" "0:1:0"
+
+windows_root
+window_file="$ROOT/lane/window.lock"
+mkdir "$ROOT/lane"
+: >"$window_file"
+touch -d "@$(( EPOCHSECONDS - WINDOW_AGE_HOURS * SECONDS_PER_HOUR ))" "$window_file"
+register_lane example "window $window_file"
+rc=$(blocking_reason_status)
+check "an existing window blocks and names its age" \
+      "$rc:$(out_has "open for ${WINDOW_AGE_HOURS}h")" "0:1"
+
+windows_root
+mkdir "$ROOT/lane"
+register_lane example "hold $ROOT/lane/HOLD" "window $ROOT/lane/window.lock"
+check "an absent hold or window does not block" "$(blocking_reason_status):$(wc -c <"$T/out")" "1:0"
+
+windows_root
+window_file="$ROOT/lane/window.lock"
+mkdir "$ROOT/lane"
+: >"$window_file"
+chmod 000 "$window_file"
+register_lane example "window $window_file"
+rc=$(blocking_reason_status)
+chmod 600 "$window_file"
+check "an unreadable window blocks and says unreadable" "$rc:$(out_has 'is unreadable')" "0:1"
+
+windows_root
+mkdir "$ROOT/lane"
+register_lane example "window $ROOT/lane/window.lock"
+chmod 600 "$ROOT/lane"
+rc=$(blocking_reason_status)
+chmod 700 "$ROOT/lane"
+check "a file whose directory cannot be searched blocks and says it cannot tell" \
+      "$rc:$(out_has 'cannot tell whether')" "0:1"
+
+windows_root
+mkdir "$ROOT/lane"
+register_lane example "# a comment" "" "hold $ROOT/lane/HOLD" "windw $ROOT/lane/window.lock"
+rc=$(blocking_reason_status)
+check "an unparsable registry line blocks, naming the file and line" \
+      "$rc:$(out_has "$WINDOWS_DIR/example:4: unparsable registry line")" "0:1"
+
+windows_root
+register_lane example "hold $ROOT/moved/HOLD" "window $ROOT/moved/window.lock"
+check "a registry entry whose directory is gone is listed as missing" \
+      "$(windows_missing_dirs)" "example: $ROOT/moved"
+
+windows_root
+register_lane example "window $ROOT/moved/window.lock"
+rc=$(blocking_reason_status)
+check "a window whose directory is gone does not block, and is listed as missing" \
+      "$rc:$(wc -c <"$T/out"):$(windows_missing_dirs)" "1:0:example: $ROOT/moved"
+
+windows_root
+mkdir -p "$ROOT/lane/parent/plan"
+printf 'operator measuring\n' >"$ROOT/lane/parent/plan/HOLD"
+register_lane example "hold $ROOT/lane/parent/plan/HOLD"
+chmod 000 "$ROOT/lane/parent"
+rc=$(blocking_reason_status)
+chmod 700 "$ROOT/lane/parent"
+check "a hold under an unsearchable ancestor blocks rather than reading as gone" \
+      "$rc:$(out_has 'cannot tell whether')" "0:1"
+
+windows_root
+rm -r "$WINDOWS_DIR"
+mkdir "$ROOT/lane"
+mkdir "$ROOT/lane/parent"
+WINDOWS_DIR="$ROOT/lane/parent/windows.d"
+chmod 000 "$ROOT/lane/parent"
+rc=$(blocking_reason_status)
+chmod 700 "$ROOT/lane/parent"
+check "a registry directory under an unsearchable parent blocks" \
+      "$rc:$(out_has 'cannot tell what is registered')" "0:1"
+
+windows_root
+rm -r "$WINDOWS_DIR"
+: >"$WINDOWS_DIR"
+rc=$(blocking_reason_status)
+check "a registry path that is a regular file blocks" \
+      "$rc:$(out_has 'cannot tell what is registered')" "0:1"
+
+windows_root
+mkdir "$WINDOWS_DIR/stray"
+rc=$(blocking_reason_status)
+check "a lane that is a directory blocks, naming the lane" \
+      "$rc:$(out_has "registry entry $WINDOWS_DIR/stray is not a readable regular file")" "0:1"
+
+windows_root
+register_lane example "hold $ROOT/lane/HOLD"
+chmod 000 "$WINDOWS_DIR"
+registered_text=$(windows_registered_count)
+registered_status=$?
+chmod 700 "$WINDOWS_DIR"
+check "an unreadable registry is not counted as none registered" \
+      "$registered_status:${registered_text:-nothing}" "1:nothing"
+
+windows_root
+rmdir "$WINDOWS_DIR"
+windows_blocking_reason >/dev/null
+rc=$?
+check "no registry directory at all: nothing blocks, and none are registered" \
+      "$rc:$(windows_registered_count)" "1:0"
+
+# ==============================================================================
+section "admission and running in place"
+
+# --- a command's need: the seed table, by name -------------------------------
+check "a seed need by script name" "$(need_for_command bash scripts/test-resource-pulse-gjs.sh)" 640
+check "a seed need by command name" "$(need_for_command pre-commit run --all-files)" 1088
+check "a seed need after env and assignments" "$(need_for_command env A=1 pre-commit run)" 1088
+check "an unknown command needs 1536" "$(need_for_command frobnicate --all)" 1536
+
+# --- this section's settings and helpers ---------------------------------------
+# Every call here polls every ADMISSION_POLL_S and repeats a notice every
+# ADMISSION_NOTICE_S; WIDE_MAX_WAIT_S bounds a wait only a broken row reaches.
+# A row about giving up sets its own bound. A row that waits on a condition
+# changes it on an EVENT (the ticket's reason), never on a timer.
+readonly ADMISSION_POLL_S=0.2
+readonly ADMISSION_NOTICE_S=1
+readonly WIDE_MAX_WAIT_S=30
+readonly SHORT_MAX_WAIT_S=1
+# Give-up at 3 s: the unchanged reason repeats on crossing 1 s and 2 s only.
+readonly NOTICE_ROW_MAX_WAIT_S=3
+# A poll whose timer would outlast the row: only a call that returns with its
+# command, never with its timer, ends in time.
+readonly LONG_POLL_S=30
+readonly ROW_RUN_LIMIT_S=0.4
+# Memory around the floor of 2048 MiB plus the unknown need of 1536 MiB.
+readonly BELOW_FLOOR_MIB=1000
+readonly RESTORED_MEMORY_MIB=9000
+# With 3000 MiB available, a need of 900 fits (2948) and one of 1000 does not.
+readonly FLOOR_ROW_AVAILABLE_MIB=3000
+readonly NEED_UNDER_FLOOR_ROW_MIB=900
+readonly NEED_OVER_FLOOR_ROW_MIB=1000
+readonly EXCLUSIVE_ROW_NEED_MIB=100
+readonly LARGE_AVAILABLE_MIB=20000
+readonly LARGEST_NEED_MIB=8192
+readonly TRIGGER_TIMEOUT_S=10
+readonly GONE_TIMEOUT_S=5
+# A process that outlives any row unless something stops it.
+readonly LONG_SLEEP_S=300
+readonly HOLD_TEXT='operator measuring the idle baseline'
+# The status `flock -n -E` is told to give on a conflict alone, so a probe that
+# fails for any other reason never reads as a held slot.
+readonly SLOT_PROBE_CONFLICT_STATUS=99
+readonly SECONDS_IN_A_STARTED_RUN=60
+# The label of the rows that read the line about what a run left behind.
+readonly LEFTOVER_ROW_LABEL=leftover-row
+
+# admission_root — queue_root (a fresh root, its settings loaded in this shell
+# and its runtime directory made), plus SLOT and JOURNAL for the rows to read,
+# this section's timings exported to every call (a row overrides one after
+# it), and this section's per-row files removed.
+admission_root() {
+    queue_root
+    SLOT=$SLOT_LOCK_PATH
+    JOURNAL=$JOURNAL_PATH
+    export CHECKS_TEST_POLL_S=$ADMISSION_POLL_S
+    export CHECKS_TEST_NOTICE_S=$ADMISSION_NOTICE_S
+    export CHECKS_TEST_MAX_WAIT_S=$WIDE_MAX_WAIT_S
+    rm -f "$T/order" "$T/spans" "$T/fds" "$T/left" "$T/child" "$T/got_term" "$T/ready" \
+          "$T/background_out" "$T/admission" "$T/command_stdin" "$FLOCK_CALL_LOG"
+}
+# The command most rows run: it writes `yes` to $T/ran.
+# shellcheck disable=SC2016  # $1 is the inner shell's, by design
+MARK_RAN=(bash -c 'printf yes >"$1"' _ "$T/ran")
+# ran_marker — prints what MARK_RAN wrote to $T/ran, or `not-run`.
+ran_marker() {
+    if [[ -r $T/ran ]]; then cat "$T/ran"; else printf not-run; fi
+}
+# A command that writes what its stdin is, the target of its descriptor 0, to
+# $T/command_stdin; `closed` when it has none.
+# shellcheck disable=SC2016  # $$ and $1 are the inner shell's, by design
+NOTE_STDIN=(bash -c 'readlink "/proc/$$/fd/0" >"$1" || printf closed >"$1"' _ "$T/command_stdin")
+# command_stdin — prints what NOTE_STDIN wrote, or `not-run`.
+command_stdin() {
+    if [[ -r $T/command_stdin ]]; then cat "$T/command_stdin"; else printf not-run; fi
+}
+# hold_machine — registers a hold that exists, quoting HOLD_TEXT, as a lane
+# would; HOLD_FILE is its path.
+hold_machine() {
+    HOLD_FILE="$ROOT/lane/HOLD"
+    mkdir -p "$ROOT/lane" || cannot_run "making $ROOT/lane"
+    printf '%s\n' "$HOLD_TEXT" >"$HOLD_FILE" || cannot_run "writing $HOLD_FILE"
+    register_lane example "hold $HOLD_FILE"
+}
+# queue_has_reason PREFIX — succeeds when a ticket in the queue is waiting on a
+# reason that starts with PREFIX.
+queue_has_reason() {
+    local ticket_path
+    for ticket_path in "$QUEUE_DIR"/*; do
+        [[ $(ticket_field "$ticket_path" reason) == "$1"* ]] && return 0
+    done
+    return 1
+}
+# queue_has_ticket — succeeds when the queue holds a ticket.
+queue_has_ticket() {
+    compgen -G "$QUEUE_DIR/[0-9]*-[0-9]*" >/dev/null
+}
+# start_checks_background ARGS... — starts `checks ARGS...` as a background job
+# of this shell (its process group, stdin /dev/null), CHECKS_ADMITTED unset, its
+# output to $T/background_out; background_checks_pid is its pid, for kill and
+# wait.
+start_checks_background() {
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" "$@" >"$T/background_out" 2>&1 &
+    background_checks_pid=$!
+}
+# start_checks_background_in_own_group ARGS... — as start_checks_background, but
+# with job control on while it starts (stdin /dev/null): without it bash starts
+# every background command with SIGINT and SIGQUIT ignored, which no trap can
+# then take back, so only a call started this way can be sent SIGINT. The call
+# leads a process group of its own; the table runs on without job control, and
+# still waits for it by background_checks_pid.
+start_checks_background_in_own_group() {
+    set -m
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" "$@" </dev/null >"$T/background_out" 2>&1 &
+    background_checks_pid=$!
+    set +m
+}
+# A flock that appends its arguments to FLOCK_CALL_LOG, one call per line, then
+# runs the real one: alone in FLOCK_LOG_BIN, so only a call whose PATH puts that
+# directory first uses it. The two paths reach it as STUB_FLOCK_LOG and
+# STUB_FLOCK_REAL, which newroot unsets with every other stub switch.
+FLOCK_LOG_BIN="$T/flock-log-bin"
+FLOCK_CALL_LOG="$T/flock_calls"
+REAL_FLOCK_PATH=$(command -v flock) || cannot_run "flock is required"
+mkdir -p "$FLOCK_LOG_BIN" || cannot_run "making $FLOCK_LOG_BIN"
+cat >"$FLOCK_LOG_BIN/flock" <<'STUB' || cannot_run "writing $FLOCK_LOG_BIN/flock"
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_FLOCK_LOG"
+exec "$STUB_FLOCK_REAL" "$@"
+STUB
+chmod +x "$FLOCK_LOG_BIN/flock" || cannot_run "making $FLOCK_LOG_BIN/flock executable"
+# flock_call_count — prints how many calls the logged flock has made under this
+# row: 0 while it has made none (it writes FLOCK_CALL_LOG on its first call).
+flock_call_count() {
+    if [[ ! -e $FLOCK_CALL_LOG ]]; then
+        printf 0
+        return 0
+    fi
+    awk 'END { print NR }' "$FLOCK_CALL_LOG"
+}
+# plant_record NAME KEY=VALUE... — writes the run record NAME into RUNS_DIR, one
+# KEY=VALUE line per argument, as an earlier call would have left it.
+plant_record() {
+    local record_name=$1
+    shift
+    printf '%s\n' "$@" >"$RUNS_DIR/$record_name" || cannot_run "planting the run record $record_name"
+}
+# entry_count DIRECTORY — prints how many entries DIRECTORY holds, as ls lists
+# them (hidden names are not counted).
+entry_count() {
+    compgen -G "$1/*" | wc -l
+}
+# pid_is_gone PID — succeeds when PID no longer runs: it is gone, or a zombie.
+pid_is_gone() {
+    local stat_line
+    { stat_line=$(<"/proc/$1/stat"); } 2>/dev/null || return 0
+    stat_line=${stat_line##*) }
+    [[ ${stat_line%% *} == Z ]]
+}
+# start_sleeper — starts `sleep LONG_SLEEP_S` in the background as SLEEPER_PID
+# and returns once that process runs sleep. Until it execs, a forked child is
+# a copy of this shell that still holds the table's EXIT trap: a signal sent to
+# it then runs the trap, which removes $T under every later row (measured).
+start_sleeper() {
+    sleep "$LONG_SLEEP_S" &
+    SLEEPER_PID=$!
+    wait_for "$TRIGGER_TIMEOUT_S" pid_runs_sleep "$SLEEPER_PID" ||
+        cannot_run "the background sleep $SLEEPER_PID never ran sleep"
+}
+# pid_runs_sleep PID — succeeds when PID's command name is sleep.
+pid_runs_sleep() {
+    local command_name
+    { command_name=$(<"/proc/$1/comm"); } 2>/dev/null || return 1
+    [[ $command_name == sleep ]]
+}
+# kill_job_group — SIGKILLs what is left in start_checks_job's process group
+# (an orphaned timer, the job's output reader), when anything is.
+kill_job_group() {
+    if kill -0 -- "-$checks_pid" 2>/dev/null; then
+        kill -KILL -- "-$checks_pid"
+    fi
+}
+# pid_file_liveness FILE — prints kill -0's status for the pid FILE holds: 0
+# alive, 1 gone; or no-pid when FILE holds none, so a command that never wrote
+# its pid fails the row instead of reading as gone.
+pid_file_liveness() {
+    local pid_text=''
+    if [[ -r $1 ]]; then pid_text=$(<"$1"); fi
+    if [[ ! $pid_text =~ ^[0-9]+$ ]]; then
+        printf no-pid
+        return 0
+    fi
+    # kill's "No such process" is the answer "gone", not a fault.
+    kill -0 "$pid_text" 2>/dev/null
+    printf '%s' "$?"
+}
+# slot_is_held — succeeds while another process holds SLOT (a probe that sees a
+# conflict); fails when the slot is free or cannot be probed.
+slot_is_held() {
+    flock -n -E "$SLOT_PROBE_CONFLICT_STATUS" "$SLOT" true
+    (( $? == SLOT_PROBE_CONFLICT_STATUS ))
+}
+
+# --- admitted at once, and the memory floor -----------------------------------
+admission_root
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "enough memory: the command runs at once" "$rc:$(ran_marker)" "0:yes"
+
+admission_root
+run_checks -- env SECRET=hunter2 true >/dev/null
+check "the journal holds the label, never an assignment" \
+      "$(grep -c hunter2 "$JOURNAL"):$(cut -f2,4 "$JOURNAL" | grep -c $'^started\ttrue$')" "0:1"
+
+admission_root
+set_available_mib "$BELOW_FLOOR_MIB"
+( wait_for "$TRIGGER_TIMEOUT_S" queue_has_reason memory && set_available_mib "$RESTORED_MEMORY_MIB" ) &
+memory_helper_pid=$!
+rc=$(run_checks -- "${MARK_RAN[@]}")
+wait "$memory_helper_pid"
+check "below the floor: waits, says memory, then runs when memory returns" \
+      "$rc:$(ran_marker):$(out_has 'waiting: memory')" "0:yes:1"
+
+admission_root
+set_available_mib "$FLOOR_ROW_AVAILABLE_MIB"
+export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
+check "the floor counts --needs-mib" \
+      "$(run_checks --needs-mib "$NEED_UNDER_FLOOR_ROW_MIB" -- true):$(run_checks --needs-mib "$NEED_OVER_FLOOR_ROW_MIB" -- true)" \
+      "0:75"
+
+admission_root
+set_available_mib "$LARGE_AVAILABLE_MIB"
+check "a need of exactly 8192 is accepted" "$(run_checks --needs-mib "$LARGEST_NEED_MIB" -- true)" 0
+
+admission_root
+set_available_mib "$FLOOR_ROW_AVAILABLE_MIB"
+start_checks_background -- true
+wait_for "$TRIGGER_TIMEOUT_S" queue_has_reason memory
+reason_seen=$?
+slot_probe=$(flock -n "$SLOT" true; echo $?)
+set_available_mib "$RESTORED_MEMORY_MIB"
+wait "$background_checks_pid"
+check "a heavy waiter at the floor never touches the slot" "$reason_seen:$slot_probe" "0:0"
+
+# The row above reads the slot at one instant, so a waiter that takes it and
+# lets it go within a poll passes it. This one logs every flock the call makes:
+# none while memory holds it back (spec: flock -n is tried only once every other
+# condition holds), and at least one once admitted, which proves the log works.
+admission_root
+set_available_mib "$FLOOR_ROW_AVAILABLE_MIB"
+export STUB_FLOCK_LOG=$FLOCK_CALL_LOG STUB_FLOCK_REAL=$REAL_FLOCK_PATH
+env -u CHECKS_ADMITTED PATH="$FLOCK_LOG_BIN:$PATH" "$CHECKS_COMMAND" -- true >"$T/background_out" 2>&1 &
+background_checks_pid=$!
+wait_for "$TRIGGER_TIMEOUT_S" queue_has_reason memory
+reason_seen=$?
+flock_calls_while_waiting=$(flock_call_count)
+set_available_mib "$RESTORED_MEMORY_MIB"
+wait "$background_checks_pid"
+check "a heavy waiter at the floor makes no flock call until it is admitted" \
+      "$reason_seen:$flock_calls_while_waiting:$(( $(flock_call_count) > 0 ))" "0:0:1"
+
+admission_root
+set_available_mib "$FLOOR_ROW_AVAILABLE_MIB"
+# shellcheck disable=SC2016  # $1 and $2 are the inner shell's, by design
+record_order=(bash -c 'printf "%s\n" "$1" >>"$2"' _)
+start_checks_background -- "${record_order[@]}" heavy "$T/order"
+wait_for "$TRIGGER_TIMEOUT_S" queue_has_reason memory
+run_checks --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB" -- "${record_order[@]}" exclusive "$T/order" >/dev/null
+set_available_mib "$RESTORED_MEMORY_MIB"
+wait "$background_checks_pid"
+check "heavy waiting at the floor, then an exclusive arrives: the measurement runs first, the heavy run after" \
+      "$(paste -sd ' ' "$T/order")" "exclusive heavy"
+
+# --- both witnesses: run records and checks.slice ------------------------------
+admission_root
+start_sleeper
+live_child_pid=$SLEEPER_PID
+dead_outer_pid=$(gone_pid)
+orphan_unit="checks-$dead_outer_pid-$ANY_START_TIME.scope"
+plant_record "$dead_outer_pid-$ANY_START_TIME" format=1 kind=heavy label=old-suite need_mib=100 \
+    outer_pid="$dead_outer_pid" outer_start="$ANY_START_TIME" \
+    started_at="$(ago_epoch "$SECONDS_IN_A_STARTED_RUN")" \
+    child_pid="$live_child_pid" child_start="$(pid_start_time "$live_child_pid")" \
+    unit="$orphan_unit" scope_dir="$ROOT/cgroup/checks.slice/$orphan_unit" in_place=1
+export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
+rc=$(run_checks -- true)
+kill "$live_child_pid"
+wait "$live_child_pid"
+check "a record whose child lives blocks, naming its label, and says its checks is gone" \
+      "$rc:$(out_has 'old-suite'):$(out_has 'its checks is gone')" "75:1:1"
+
+admission_root
+dead_outer_pid=$(gone_pid)
+scoped_unit="checks-$dead_outer_pid-$ANY_START_TIME.scope"
+scoped_dir="$ROOT/cgroup/checks.slice/$scoped_unit"
+mkdir "$scoped_dir"
+printf 'populated 1\n' >"$scoped_dir/cgroup.events"
+plant_record "$dead_outer_pid-$ANY_START_TIME" format=1 kind=heavy label=scoped-suite need_mib=100 \
+    outer_pid="$dead_outer_pid" outer_start="$ANY_START_TIME" \
+    started_at="$(ago_epoch "$SECONDS_IN_A_STARTED_RUN")" unit="$scoped_unit" scope_dir="$scoped_dir"
+export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
+rc=$(run_checks -- true)
+check "a record whose scope reads populated 1 blocks" "$rc:$(out_has "$scoped_unit")" "75:1"
+
+admission_root
+printf 'populated 1\n' >"$ROOT/cgroup/checks.slice/cgroup.events"
+export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
+rc=$(run_checks -- true)
+check "checks.slice populated with no record blocks and names the slice" \
+      "$rc:$(out_has 'checks.slice holds a run that no run record explains')" "75:1"
+
+admission_root
+dead_outer_pid=$(gone_pid)
+dead_child_pid=$(gone_pid)
+stale_unit="checks-$dead_outer_pid-$ANY_START_TIME.scope"
+plant_record "$dead_outer_pid-$ANY_START_TIME" format=1 kind=heavy label=stale-suite need_mib=100 \
+    outer_pid="$dead_outer_pid" outer_start="$ANY_START_TIME" \
+    started_at="$(ago_epoch "$SECONDS_IN_A_STARTED_RUN")" \
+    child_pid="$dead_child_pid" child_start="$ANY_START_TIME" \
+    unit="$stale_unit" scope_dir="$ROOT/cgroup/checks.slice/$stale_unit" in_place=1
+rc=$(run_checks -- true)
+check "a stale record is removed and does not block" "$rc:$(entry_count "$RUNS_DIR")" "0:0"
+
+admission_root
+rm -r "$ROOT/cgroup/checks.slice"
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "no slice directory: no run, admitted" "$rc:$(ran_marker)" "0:yes"
+
+admission_root
+chmod 000 "$ROOT/cgroup/checks.slice/cgroup.events"
+export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
+rc=$(run_checks -- true)
+chmod 644 "$ROOT/cgroup/checks.slice/cgroup.events"
+check "an unreadable cgroup.events blocks and says so" \
+      "$rc:$(out_has 'checks.slice/cgroup.events cannot be read')" "75:1"
+
+# --- giving up, and what a waiter says ----------------------------------------
+admission_root
+hold_machine
+export CHECKS_TEST_MAX_WAIT_S=$NOTICE_ROW_MAX_WAIT_S
+rc=$(run_checks -- true)
+# The give-up line alone: the first `waiting:` line names the hold too. Both
+# ages read the wait limit's whole seconds: the wait ends at the first poll
+# past it, and a poll adds at most three of ADMISSION_POLL_S.
+give_up_line_pattern="gave up after waiting ${NOTICE_ROW_MAX_WAIT_S}s, on: .*$HOLD_TEXT.* \\(that reason for ${NOTICE_ROW_MAX_WAIT_S}s\\) — not run"
+check "give-up is exit 75, names the reason and its age, and says not run" \
+      "$rc:$(grep -c -E -- "$give_up_line_pattern" "$T/out")" "75:1"
+check "an unchanged reason is repeated exactly at each notice" "$(grep -c 'still waiting' "$T/out")" 2
+
+admission_root
+hold_machine
+set_available_mib "$BELOW_FLOOR_MIB"
+( wait_for "$TRIGGER_TIMEOUT_S" queue_has_reason hold && rm -f "$HOLD_FILE" &&
+  wait_for "$TRIGGER_TIMEOUT_S" queue_has_reason memory && set_available_mib "$RESTORED_MEMORY_MIB" ) &
+reason_helper_pid=$!
+run_checks -- true >/dev/null
+wait "$reason_helper_pid"
+check "a changed reason is printed once, when it changes" "$(grep -c 'now waiting: memory' "$T/out")" 1
+
+admission_root
+register_lane example "window $ROOT/moved/window.lock"
+rc=$(run_checks -- true)
+check "a missing registry directory is printed by a call that is admitted at once" "$rc:$(out_has 'missing')" "0:1"
+
+admission_root
+start_sleeper
+stopped_waiter_pid=$SLEEPER_PID
+kill -STOP "$stopped_waiter_pid"
+plant_ticket "$OLD_ARRIVAL-$stopped_waiter_pid" "$stopped_waiter_pid" "$(pid_start_time "$stopped_waiter_pid")" heavy
+touch -d "@$(ago_epoch "$STALE_TICKET_AGE_S")" "$QUEUE_DIR/$OLD_ARRIVAL-$stopped_waiter_pid"
+rc=$(run_checks -- "${MARK_RAN[@]}")
+# SIGTERM, then SIGCONT to deliver it: a SIGKILL would print a job notice here.
+kill -TERM "$stopped_waiter_pid"
+kill -CONT "$stopped_waiter_pid"
+wait "$stopped_waiter_pid"
+check "a stalled ticket ahead does not block" "$rc:$(ran_marker)" "0:yes"
+
+admission_root
+hold_machine
+start_checks_background -- true
+wait_for "$TRIGGER_TIMEOUT_S" queue_has_reason hold
+kill -TERM "$background_checks_pid"
+wait "$background_checks_pid"
+rc=$?
+check "SIGTERM while waiting: exit 143, the ticket is gone, journaled interrupted" \
+      "$rc:$(entry_count "$QUEUE_DIR"):$(journal_has interrupted)" "143:0:1"
+
+# SIGINT and SIGHUP each have a trap of their own. Without it the call dies of
+# the signal with the same status, so the ticket and the journal tell.
+admission_root
+hold_machine
+start_checks_background_in_own_group -- true
+wait_for "$TRIGGER_TIMEOUT_S" queue_has_reason hold
+kill -INT "$background_checks_pid"
+wait "$background_checks_pid"
+rc=$?
+check "SIGINT while waiting: exit 130, the ticket is gone, journaled interrupted" \
+      "$rc:$(entry_count "$QUEUE_DIR"):$(journal_has interrupted)" "130:0:1"
+
+admission_root
+hold_machine
+start_checks_background -- true
+wait_for "$TRIGGER_TIMEOUT_S" queue_has_reason hold
+kill -HUP "$background_checks_pid"
+wait "$background_checks_pid"
+rc=$?
+check "SIGHUP while waiting: exit 129, the ticket is gone, journaled interrupted" \
+      "$rc:$(entry_count "$QUEUE_DIR"):$(journal_has interrupted)" "129:0:1"
+
+# --- the command, in place: arguments, stdin, dispositions, descriptors --------
+# A row about running in place sets STUB_SCOPE_FAIL=1: systemd-run then makes no
+# scope, and the call runs its command in place, the fallback.
+admission_root
+export STUB_SCOPE_FAIL=1
+# shellcheck disable=SC2016  # '$x' is an argument that must arrive unexpanded
+check "arguments arrive byte for byte, in place" "$(run_checks_stdout -- printf '%s|' 'a b' '*' '$x')" 'a b|*|$x|'
+
+admission_root
+export STUB_SCOPE_FAIL=1
+check "stdin reaches the command, in place" "$(printf hello | run_checks_stdout -- cat)" hello
+
+admission_root
+export STUB_SCOPE_FAIL=1
+rc=$(run_checks_stdin_closed -- "${NOTE_STDIN[@]}")
+check "a call with its stdin closed runs its command in place, on /dev/null" \
+      "$rc:$(command_stdin):$(journal_field contained)" "0:/dev/null:no"
+
+admission_root
+export STUB_SCOPE_FAIL=1
+# shellcheck disable=SC2016  # an awk program, not a shell expression
+check "in place, the command starts with the signal dispositions checks was given" \
+      "$(run_checks_stdout -- awk '/^SigIgn/{print $2}' /proc/self/status)" \
+      "$(awk '/^SigIgn/{print $2}' /proc/self/status)"
+
+admission_root
+export CHECKS_TEST_POLL_S=$LONG_POLL_S
+check "a call returns when its command does, not when its timer would end, and leaves the slot free" \
+      "$(seconds_taken run_checks_stdout -- true):$(run_checks -- false):$(flock -n "$SLOT" true; echo $?)" "fast:1:0"
+
+admission_root
+export CHECKS_TEST_POLL_S=$LONG_POLL_S
+# In a job of its own, so the call's process group is $!, and anything left in
+# it after `wait` returns outlived the call.
+timers_left=$(
+    set -m
+    run_checks -- true >/dev/null &
+    call_group=$!
+    wait "$call_group"
+    left_count=$(pgrep -g "$call_group" -c)
+    printf '%s' "$left_count"
+    if (( left_count > 0 )); then kill -- "-$call_group"; fi
+)
+check "no timer outlives a call" "$timers_left" 0
+
+admission_root
+export CHECKS_TEST_POLL_S=$LONG_POLL_S
+hold_machine
+start_checks_job -- true
+wait_for "$TRIGGER_TIMEOUT_S" pgrep -P "$checks_pid" -x sleep
+timer_seen=$?
+kill -KILL "$checks_pid"
+eof_speed=$(wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/eof" && echo fast || echo slow)
+kill_job_group
+check "a checks killed with SIGKILL while waiting leaves no writer on the caller's pipe" \
+      "$timer_seen:$eof_speed" "0:fast"
+
+admission_root
+export STUB_SCOPE_FAIL=1
+export CHECKS_TEST_POLL_S=$LONG_POLL_S
+start_checks_job -- sleep 45
+wait_for "$TRIGGER_TIMEOUT_S" sleep_children_are 2
+timer_seen=$?
+command_pid=$(pgrep -P "$checks_pid" -fx 'sleep 45')
+kill -KILL "$checks_pid"
+command_gone=no-command
+if [[ -n $command_pid ]]; then
+    kill -KILL -- "-$command_pid"
+    wait_for "$GONE_TIMEOUT_S" pid_is_gone "$command_pid"
+    command_gone=$?
+fi
+# Read only now: the orphaned timer is the one process left that could hold it.
+slot_probe=$(flock -n "$SLOT" true; echo $?)
+kill_job_group
+check "a checks killed with SIGKILL while running in place leaves the slot free" \
+      "$timer_seen:$command_gone:$slot_probe" "0:0:0"
+
+admission_root
+export STUB_SCOPE_FAIL=1
+# shellcheck disable=SC2016  # $$ and $1 are the inner shell's, by design
+rc=$(run_checks -- bash -c 'ls -l "/proc/$$/fd/" >"$1"' _ "$T/fds")
+check "the command holds no descriptor of the slot, in place" \
+      "$rc:$(( $(grep -c ' -> ' "$T/fds") >= 3 )):$(grep -c 'slot.lock' "$T/fds")" "0:1:0"
+
+admission_root
+export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
+# The holder is one process (flock -F execs sleep, which keeps the lock) and a
+# job of its own, so its group is $!. SIGTERM, since bash prints a job notice
+# for a SIGKILLed job; `wait` returns once it is gone, and the lock with it.
+set -m
+flock -F "$SLOT" sleep "$LONG_SLEEP_S" </dev/null >/dev/null 2>&1 &
+slot_holder_pid=$!
+set +m
+wait_for "$TRIGGER_TIMEOUT_S" slot_is_held
+slot_held_seen=$?
+rc=$(run_checks -- "${MARK_RAN[@]}")
+kill -TERM -- "-$slot_holder_pid"
+wait "$slot_holder_pid"
+check "a held slot is waited on as slot busy and given up at 75, not run" \
+      "$slot_held_seen:$rc:$(out_has 'slot busy'):$(ran_marker)" "0:75:1:not-run"
+
+admission_root
+chmod 500 "$RUNS_DIR"
+rc=$(run_checks -- "${MARK_RAN[@]}")
+chmod 700 "$RUNS_DIR"
+check "a run record that cannot be written: exit 75, nothing runs, journaled with reason run record" \
+      "$rc:$(test -e "$T/ran"; echo $?):$(journal_has 'reason=run record')" "75:1:1"
+
+admission_root
+hold_machine
+CHECKS_ADMITTED="pid:$$:$(pid_start_time "$$")"
+export CHECKS_ADMITTED
+( wait_for "$TRIGGER_TIMEOUT_S" queue_has_ticket && rm -f "$HOLD_FILE" ) &
+ticket_watcher_pid=$!
+rc=$(run_checks -- true)
+wait "$ticket_watcher_pid"
+ticket_seen=$?
+unset CHECKS_ADMITTED
+check "an inherited CHECKS_ADMITTED does not reach the table's calls" \
+      "$rc:$ticket_seen:$(journal_has nested)" "0:0:0"
+
+admission_root
+export STUB_SCOPE_FAIL=1
+run_checks_stdout -- "$PRINT_ADMISSION" >"$T/admission"
+rc=$?
+exported_admission='' own_admission=''
+{ read -r exported_admission; read -r own_admission; } <"$T/admission"
+own_admission_shape=malformed
+if [[ $own_admission =~ ^pid:[0-9]+:[0-9]+$ ]]; then own_admission_shape=ok; fi
+check "a run in place exports CHECKS_ADMITTED as its own pid and start time" \
+      "$rc:$own_admission_shape:$exported_admission" "0:ok:$own_admission"
+
+# --- the command's process group: signals, the run limit, leftovers -----------
+admission_root
+export STUB_SCOPE_FAIL=1
+# shellcheck disable=SC2016  # an awk program, not a shell expression
+pid_and_group=$(run_checks_stdout -- awk '{ print $1, $5 }' /proc/self/stat)
+read -r command_pid command_group <<<"$pid_and_group"
+harness_group=$(awk '{ print $5 }' "/proc/$$/stat")
+group_relation=malformed
+if [[ ${command_pid-} =~ ^[0-9]+$ && ${command_group-} =~ ^[0-9]+$ ]]; then
+    group_relation="$(( command_pid == command_group )):$(( command_group != harness_group ))"
+fi
+check "a run in place is its own process group, not the caller's" "$group_relation" "1:1"
+
+admission_root
+export STUB_SCOPE_FAIL=1
+start_checks_background -- "$NOTE_TERM" "$T/got_term" "$T/ready"
+wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/ready"
+kill -TERM "$background_checks_pid"
+wait "$background_checks_pid"
+rc=$?
+check "SIGTERM while running in place signals the command's group, and the harness survives" \
+      "$rc:$(cat "$T/got_term"):$(journal_has interrupted)" "143:yes:1"
+
+admission_root
+export STUB_SCOPE_FAIL=1
+export CHECKS_TEST_MAX_RUN_S=$ROW_RUN_LIMIT_S
+# shellcheck disable=SC2016  # $$ and $1 are the inner shell's, by design
+rc=$(run_checks -- bash -c 'echo "$$" >"$1"; sleep 30' _ "$T/child")
+check "a run in place past the run limit is stopped: exit 124, journaled run-limit" \
+      "$rc:$(journal_has run-limit):$(pid_file_liveness "$T/child")" "124:1:1"
+
+admission_root
+export STUB_SCOPE_FAIL=1
+# shellcheck disable=SC2016  # $! and $1 are the inner shell's, by design
+run_checks -- bash -c 'sleep 300 & echo "$!" >"$1"' _ "$T/left" >/dev/null
+check "what a run in place leaves in its group is stopped and counted" \
+      "$(pid_file_liveness "$T/left"):$(journal_field leftovers)" "1:1"
+
+admission_root
+export STUB_SCOPE_FAIL=1
+# shellcheck disable=SC2016  # $! and $1 are the inner shell's, by design
+run_checks --label "$LEFTOVER_ROW_LABEL" -- bash -c 'sleep 300 & echo "$!" >"$1"' _ "$T/left" >/dev/null
+check "what a run in place leaves in its group is said on stderr, with the label and the count" \
+      "$(out_has "checks: $LEFTOVER_ROW_LABEL — stopped 1 process the command left running when it returned")" 1
+
+# --- Review Focus 3: two calls arriving together -------------------------------
+admission_root
+env -u CHECKS_ADMITTED "$CHECKS_COMMAND" -- "$RECORD_SPAN" "$T/spans" >"$T/first_call_out" 2>&1 &
+first_call_pid=$!
+env -u CHECKS_ADMITTED "$CHECKS_COMMAND" -- "$RECORD_SPAN" "$T/spans" >"$T/second_call_out" 2>&1 &
+second_call_pid=$!
+wait "$first_call_pid" "$second_call_pid"
+check "two concurrent calls never overlap, and both run" "$(spans_overlap "$T/spans"):$(wc -l < "$T/spans")" "no:2"
+
+# ==============================================================================
+section "running in a scope"
+
+# --- this section's settings and helpers ---------------------------------------
+# A unit as an admitted scope run exports it; no run of this table has these
+# pid and start time.
+readonly ADMITTED_UNIT=checks-1-2.scope
+# The heavy run's slice, written down here for the same reason as the slice
+# values.
+readonly CONTAINED_SLICE_NAME=checks.slice
+
+# run_checks_admitted ADMISSION ARGS... — as run_checks, but with
+# CHECKS_ADMITTED=ADMISSION in the call's environment: the rows about nesting.
+run_checks_admitted() {
+    local admission=$1
+    shift
+    env CHECKS_ADMITTED="$admission" "$CHECKS_COMMAND" "$@" >"$T/out" 2>&1
+    printf '%s' "$?"
+}
+# place_self_in_scope SLICE UNIT — rewrites the root's self_cgroup so the
+# processes of the row read themselves as inside the scope UNIT in SLICE.
+place_self_in_scope() {
+    printf '0::/user.slice/user-%s.slice/user@%s.service/%s/%s\n' "$UID" "$UID" "$1" "$2" \
+        >"$ROOT/self_cgroup" || cannot_run "writing $ROOT/self_cgroup"
+}
+
+# The slice the stub's STUB_WRONG_SLICE=1 places a scope in.
+readonly MISPLACED_SLICE_NAME=background.slice
+# A record format no checks writes.
+readonly UNKNOWN_RECORD_FORMAT=99
+# What cpu.weight reads in a slice with no unit file of ours.
+readonly UNLIMITED_CPU_WEIGHT=100
+# How long the systemctl stub waits before it stops a scope, in the row whose
+# leftovers must be gone before the slot is free.
+readonly STOP_DELAY_ROW_S=0.5
+readonly MISSING_COMMAND=checks-test-no-such-command
+# The command most rows here run: it appends a line to $T/runs, then exits with
+# the status it is given, so a row counts how often it ran.
+# shellcheck disable=SC2016  # $1 and $2 are the inner shell's, by design
+COUNT_RUN_AND_EXIT=(bash -c 'printf "run\n" >>"$1"; exit "$2"' _ "$T/runs")
+# A command that says it is running ($T/ready), then sleeps until stopped.
+# shellcheck disable=SC2016  # $1 is the inner shell's, by design
+READY_THEN_SLEEP=(bash -c ': >"$1"; exec sleep 30' _ "$T/ready")
+
+# scope_root — admission_root, with $T/runs empty (so a command that never ran
+# counts 0) and this section's other per-row files removed.
+scope_root() {
+    admission_root
+    : >"$T/runs" || cannot_run "emptying $T/runs"
+    rm -f "$T/left_alive_at_release"
+}
+# logged NEEDLE — prints 1 when a line of the root's stub log holds NEEDLE as a
+# fixed string, else 0; `no-log` when no stub has logged anything.
+logged() {
+    local stub_log="$ROOT/stub.log"
+    [[ -r $stub_log ]] || { printf no-log; return; }
+    grep -qF -- "$1" "$stub_log"
+    case $? in
+        0) printf 1 ;;
+        1) printf 0 ;;
+        *) printf unreadable ;;
+    esac
+}
+# logged_count STUB — prints how many calls of STUB (systemd-run or systemctl)
+# the root's stub log holds; `no-log` when no stub has logged anything.
+logged_count() {
+    local stub_log="$ROOT/stub.log"
+    [[ -r $stub_log ]] || { printf no-log; return; }
+    awk -v stub="$1" '$1 == stub { calls++ } END { print calls + 0 }' "$stub_log"
+}
+# logged_unit — prints the unit the root's first systemd-run call asked for,
+# its --unit= (without .scope); nothing when there was none.
+logged_unit() {
+    local stub_log="$ROOT/stub.log"
+    [[ -r $stub_log ]] || return 0
+    awk '$1 == "systemd-run" { for (i = 2; i <= NF; i++) if ($i ~ /^--unit=/) { print substr($i, 8); exit } }' \
+        "$stub_log"
+}
+# set_slice_limits HIGH MAX SWAP_MAX CPU_WEIGHT — rewrites the four limit files
+# of the root's checks.slice.
+set_slice_limits() {
+    local slice_dir="$ROOT/cgroup/$CONTAINED_SLICE_NAME"
+    {
+        printf '%s\n' "$1" >"$slice_dir/memory.high" &&
+        printf '%s\n' "$2" >"$slice_dir/memory.max" &&
+        printf '%s\n' "$3" >"$slice_dir/memory.swap.max" &&
+        printf '%s\n' "$4" >"$slice_dir/cpu.weight"
+    } || cannot_run "writing the limits of $slice_dir"
+}
+# run_record_has_child — succeeds when a run record in RUNS_DIR names its
+# child: the call holds the slot and has started its run.
+run_record_has_child() {
+    local record_path
+    for record_path in "$RUNS_DIR"/[0-9]*-[0-9]*; do
+        [[ -n $(ticket_field "$record_path" child_pid) ]] && return 0
+    done
+    return 1
+}
+# note_leftover_at_release — waits for a run to have its child, then blocks on
+# the slot until it is free, and writes to $T/left_alive_at_release whether a
+# pid listed in $T/left still lives at that moment: yes, no, or what
+# count_alive printed instead of a number.
+note_leftover_at_release() {
+    local alive_count verdict
+    wait_for "$TRIGGER_TIMEOUT_S" run_record_has_child || cannot_run "no run record named its child"
+    flock "$SLOT" true || cannot_run "flock on $SLOT"
+    alive_count=$(count_alive "$T/left")
+    case $alive_count in
+        0) verdict=no ;;
+        [1-9]*) verdict=yes ;;
+        *) verdict=$alive_count ;;
+    esac
+    printf '%s' "$verdict" >"$T/left_alive_at_release"
+}
+# file_text FILE — prints FILE's text; `no-file` when it cannot be read.
+file_text() {
+    if [[ -r $1 ]]; then cat -- "$1"; else printf no-file; fi
+}
+
+# --- nested calls: CHECKS_ADMITTED --------------------------------------------
+# A row whose call should be nested registers a hold first, with a short wait
+# limit: a call that is not nested then takes a ticket, waits, and gives up at
+# 75 instead of running.
+admission_root
+hold_machine
+export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
+place_self_in_scope "$CONTAINED_SLICE_NAME" "$ADMITTED_UNIT"
+rc=$(run_checks_admitted "$ADMITTED_UNIT" -- "${MARK_RAN[@]}")
+check "a nested call inside an admitted scope runs at once, journaled nested, with no ticket or record" \
+      "$rc:$(ran_marker):$(journal_has nested):$(journal_has started)" "0:yes:1:0"
+
+admission_root
+rc=$(run_checks_admitted "$ADMITTED_UNIT" -- "${MARK_RAN[@]}")
+check "a stale scope CHECKS_ADMITTED is a fresh call, journaled stale-admission" \
+      "$rc:$(ran_marker):$(journal_has stale-admission):$(journal_has started)" "0:yes:1:1"
+
+# This shell is an ancestor of every call: the call's parent is the $(…) that
+# runs it, a child of this shell.
+admission_root
+hold_machine
+export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
+rc=$(run_checks_admitted "pid:$$:$(pid_start_time "$$")" -- "${MARK_RAN[@]}")
+check "a pid CHECKS_ADMITTED naming a live ancestor is nested" \
+      "$rc:$(ran_marker):$(journal_has nested):$(journal_has started)" "0:yes:1:0"
+
+admission_root
+export STUB_SCOPE_FAIL=1
+rc=$(run_checks -- "$CHECKS_COMMAND" -- true)
+check "checks -- checks -- x run in place: the inner call is the admitted child itself, and nested" \
+      "$rc:$(journal_has nested):$(journal_has stale-admission)" "0:1:0"
+
+# Its twin through the scope: the inner stage exports CHECKS_ADMITTED as the
+# scope's unit, and the stub places the call in that scope.
+admission_root
+rc=$(run_checks -- "$CHECKS_COMMAND" -- true)
+check "checks -- checks -- x through a scope: the inner call is inside the admitted scope, and nested" \
+      "$rc:$(journal_has nested):$(journal_has stale-admission):$(journal_field contained)" "0:1:0:yes"
+
+admission_root
+start_sleeper
+rc=$(run_checks_admitted "pid:$SLEEPER_PID:$(pid_start_time "$SLEEPER_PID")" -- true)
+kill "$SLEEPER_PID"
+wait "$SLEEPER_PID"
+check "a pid CHECKS_ADMITTED naming a live process that is not an ancestor is stale" \
+      "$rc:$(journal_has stale-admission):$(journal_has nested)" "0:1:0"
+
+admission_root
+rc=$(run_checks_admitted "pid:$$:$(( $(pid_start_time "$$") + 1 ))" -- true)
+check "a pid CHECKS_ADMITTED whose start time differs is stale" \
+      "$rc:$(journal_has stale-admission):$(journal_has nested)" "0:1:0"
+
+admission_root
+place_self_in_scope "$CONTAINED_SLICE_NAME" "$ADMITTED_UNIT"
+rc=$(run_checks_admitted "$ADMITTED_UNIT" --exclusive -- "${MARK_RAN[@]}")
+check "--exclusive nested in a contained run is refused, exit 64" \
+      "$rc:$(ran_marker):$(out_has 'would measure its throttle')" "64:not-run:1"
+
+# --- what is asked of systemd-run -----------------------------------------------
+scope_root
+run_checks -- true >/dev/null
+# RuntimeMaxSec: MAX_RUN_S (7200) plus RUN_LIMIT_BACKSTOP_S (300), in ms.
+check "the scope is asked for with the slice, run limit backstop, stop timeout and OOM policy" \
+      "$(logged 'RuntimeMaxSec=7500000ms'):$(logged 'TimeoutStopSec=10'):$(logged 'OOMPolicy=kill'):$(logged 'slice=checks.slice')" \
+      "1:1:1:1"
+
+scope_root
+run_checks --exclusive -- true >/dev/null
+check "an exclusive run asks for app.slice, never checks.slice" \
+      "$(logged 'slice=app.slice'):$(logged 'slice=checks.slice')" "1:0"
+
+# Without --description, systemd describes the scope by its whole command line
+# and journals it. The argument is no subcommand and no file, so the label is
+# `true`; the needle ends at the next option, so nothing more can follow it.
+scope_root
+run_checks -- true --token=fixture-value >/dev/null
+check "the scope is described by the run's label, never by its command line" \
+      "$(logged '--description=checks: true --slice=')" "1"
+
+# A label with a newline left in it would split the stub's one-line log entry.
+scope_root
+run_checks --label $'nightly\tsuite\nrun' -- true >/dev/null
+check "a --label's tab and newline reach the scope's description as spaces" \
+      "$(logged '--description=checks: nightly suite run --slice=')" "1"
+
+# --- the outer stage never reruns a command -------------------------------------
+scope_root
+rc=$(run_checks -- "${COUNT_RUN_AND_EXIT[@]}" 1)
+check "the command exits 1 inside a working scope: run once, status 1" "$rc:$(wc -l < "$T/runs")" "1:1"
+
+scope_root
+export STUB_SCOPE_FAIL=1
+rc=$(run_checks -- "${COUNT_RUN_AND_EXIT[@]}" 0)
+check "no scope made (systemd-run exits 1, ran nothing): runs once in place, journaled contained=no" \
+      "$rc:$(wc -l < "$T/runs"):$(journal_has 'contained=no')" "0:1:1"
+
+scope_root
+export STUB_BREAK_INNER=1
+rc=$(run_checks -- "${COUNT_RUN_AND_EXIT[@]}" 0)
+check "an inner stage that cannot write runs nothing; the command runs once, in place" \
+      "$rc:$(wc -l < "$T/runs"):$(journal_has 'contained=no')" "0:1:1"
+
+scope_root
+export STUB_RECORD_FORMAT=$UNKNOWN_RECORD_FORMAT
+rc=$(run_checks -- "${COUNT_RUN_AND_EXIT[@]}" 0)
+check "a record format the inner stage does not know: it runs nothing, the command runs once in place" \
+      "$rc:$(wc -l < "$T/runs"):$(journal_has 'contained=no')" "0:1:1"
+
+# --- the placement proof --------------------------------------------------------
+scope_root
+heavy_rc=$(run_checks -- true)
+heavy_contained=$(journal_field contained)
+scope_root
+rc=$(run_checks --exclusive -- true)
+check "slice limits as expected: journaled contained=yes; an exclusive run: contained=scope" \
+      "$heavy_rc:$heavy_contained:$rc:$(journal_field contained)" "0:yes:0:scope"
+
+scope_root
+set_slice_limits max max max "$UNLIMITED_CPU_WEIGHT"
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a slice with no limits: runs, prints it, journaled limits-mismatch with the values" \
+      "$rc:$(ran_marker):$(out_has 'memory.max=max'):$(journal_field contained):$(journal_field detail)" \
+      "0:yes:1:limits-mismatch:memory.high=max memory.max=max memory.swap.max=max cpu.weight=$UNLIMITED_CPU_WEIGHT"
+
+scope_root
+export STUB_WRONG_SLICE=1
+rc=$(run_checks -- "${MARK_RAN[@]}")
+misplaced_path="/user.slice/user-$UID.slice/user@$UID.service/$MISPLACED_SLICE_NAME/$(logged_unit).scope"
+check "a scope outside the expected slice: runs, prints it, journaled misplaced with the path" \
+      "$rc:$(ran_marker):$(out_has "$misplaced_path"):$(journal_field contained):$(journal_field detail)" \
+      "0:yes:1:misplaced:$misplaced_path"
+
+scope_root
+run_checks -- true >/dev/null
+check "the inner stage records the peak" "$(journal_field peak_mib)" 512
+
+# --- what a run leaves behind ---------------------------------------------------
+scope_root
+# shellcheck disable=SC2016  # $! and $1 are the inner shell's, by design
+run_checks -- bash -c 'sleep 300 & echo "$!" >"$1"; sleep 300 & echo "$!" >>"$1"' _ "$T/left" >/dev/null
+check "what a run leaves behind is stopped before the slot is released" \
+      "$(logged 'stop checks-'):$(count_alive "$T/left"):$(journal_field leftovers):$(wait_for "$GONE_TIMEOUT_S" grep -q 'populated 0' "$ROOT/cgroup/checks.slice/cgroup.events" && echo emptied || echo 'still populated')" \
+      "1:0:2:emptied"
+
+scope_root
+export STUB_STOP_DELAY_S=$STOP_DELAY_ROW_S
+note_leftover_at_release &
+release_helper_pid=$!
+# shellcheck disable=SC2016  # $! and $1 are the inner shell's, by design
+run_checks -- bash -c 'sleep 300 & echo "$!" >"$1"' _ "$T/left" >/dev/null
+wait "$release_helper_pid"
+check "the leftovers are gone before the slot is free" "$(file_text "$T/left_alive_at_release")" no
+
+scope_root
+# shellcheck disable=SC2016  # $! and $1 are the inner shell's, by design
+run_checks --label "$LEFTOVER_ROW_LABEL" -- bash -c 'sleep 300 & echo "$!" >"$1"; sleep 300 & echo "$!" >>"$1"' _ "$T/left" >/dev/null
+check "what a run leaves in its scope is said on stderr, with the label and the count" \
+      "$(out_has "checks: $LEFTOVER_ROW_LABEL — stopped 2 processes the command left running when it returned"):$(journal_field contained)" \
+      "1:yes"
+
+scope_root
+run_checks -- true >/dev/null
+check "a run that leaves nothing behind prints no line about leftovers" \
+      "$(out_has 'the command left running when it returned'):$(journal_field leftovers)" "0:0"
+
+# --- OOM kills, SIGKILLs, the run limit, stops from outside ----------------------
+scope_root
+export STUB_OOM_KILL=1
+rc=$(run_checks -- sleep 30)
+check "an OOM kill is read from the slice: exit 137, journaled oom-kill, says the 8G ceiling, no peak" \
+      "$rc:$(journal_has oom-kill):$(out_has '8G ceiling'):$(journal_field peak_mib)" "137:1:1:"
+
+scope_root
+export STUB_OOM_KILL=1
+rc=$(run_checks --exclusive -- sleep 30)
+check "an exclusive run's OOM kill says the count is app.slice's, shared with the sessions" \
+      "$rc:$(journal_has oom-kill):$(out_has 'shared with the sessions')" "137:1:1"
+
+scope_root
+export STUB_SIGKILL=1
+rc=$(run_checks -- sleep 30)
+check "a SIGKILL the slice did not count is not an OOM kill, and points to systemd-oomd" \
+      "$rc:$(journal_has oom-kill):$(out_has systemd-oomd)" "137:0:1"
+
+scope_root
+export CHECKS_TEST_MAX_RUN_S=$ROW_RUN_LIMIT_S
+rc=$(run_checks -- sleep 30)
+check "a run past the run limit: the scope is stopped, exit 124, journaled run-limit" \
+      "$rc:$(logged 'stop checks-'):$(journal_has run-limit)" "124:1:1"
+
+scope_root
+start_checks_background -- "${READY_THEN_SLEEP[@]}"
+wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/ready"
+"$SYSTEMCTL_STUB" --user stop "$(logged_unit).scope"
+wait "$background_checks_pid"
+rc=$?
+check "a scope stopped from outside reads as a failure, never a pass" "$rc" 143
+
+scope_root
+start_checks_background -- "${READY_THEN_SLEEP[@]}"
+wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/ready"
+kill -TERM "$background_checks_pid"
+wait "$background_checks_pid"
+rc=$?
+check "SIGTERM while running stops the scope, releases the slot, exit 143, journaled interrupted" \
+      "$rc:$(logged 'stop checks-'):$(flock -n "$SLOT" true; echo $?):$(journal_has interrupted)" "143:1:0:1"
+
+# --- the command, through the scope: arguments, stdin, dispositions, descriptors --
+# Each row also reads the run's `contained`: one that fell back to running in
+# place would pass the rest of the row without testing the scope.
+scope_root
+# shellcheck disable=SC2016  # '$x' is an argument that must arrive unexpanded
+check "arguments arrive byte for byte, through the scope" \
+      "$(run_checks_stdout -- printf '%s|' 'a b' '*' '$x'):$(journal_field contained)" 'a b|*|$x|:yes'
+
+# systemd-run expands `$$`, `${NAME}` and a word `$NAME` itself unless told
+# --expand-environment=no; the stub does the same (stub_expand_words). HOME is
+# set wherever the stub runs, so an expanded word would read as a path.
+scope_root
+# shellcheck disable=SC2016  # the words must arrive unexpanded
+check "no \$ in the command's words is expanded on the way into the scope" \
+      "$(run_checks_stdout -- printf '%s|' '$$' '${HOME}' '$HOME'):$(journal_field contained)" '$$|${HOME}|$HOME|:yes'
+
+scope_root
+check "stdin reaches the command, through the scope" \
+      "$(printf hello | run_checks_stdout -- cat):$(journal_field contained)" "hello:yes"
+
+scope_root
+rc=$(run_checks_stdin_closed -- "${NOTE_STDIN[@]}")
+check "a call with its stdin closed runs its command through the scope, on /dev/null" \
+      "$rc:$(command_stdin):$(journal_field contained)" "0:/dev/null:yes"
+
+scope_root
+# shellcheck disable=SC2016  # an awk program, not a shell expression
+check "through the scope, the command starts with the signal dispositions checks was given" \
+      "$(run_checks_stdout -- awk '/^SigIgn/{print $2}' /proc/self/status):$(journal_field contained)" \
+      "$(awk '/^SigIgn/{print $2}' /proc/self/status):yes"
+
+scope_root
+# shellcheck disable=SC2016  # $$ and $1 are the inner shell's, by design
+rc=$(run_checks -- bash -c 'ls -l "/proc/$$/fd/" >"$1"' _ "$T/fds")
+check "the command holds no descriptor of the slot, through the scope" \
+      "$rc:$(( $(grep -c ' -> ' "$T/fds") >= 3 )):$(grep -c 'slot.lock' "$T/fds"):$(journal_field contained)" "0:1:0:yes"
+
+# --- Review Focus 5: a command that does not exist -------------------------------
+scope_root
+rc=$(run_checks -- "$MISSING_COMMAND")
+check "a missing command exits 127 once and is not rerun" \
+      "$rc:$(logged_count systemd-run):$(journal_has 'contained=no'):$(grep -c 'not found' "$T/out")" "127:1:0:1"
+
+# --- --status ------------------------------------------------------------------
+section "--status"
+
+readonly STATUS_STAMP_GAP_S=0.05
+readonly STATUS_HELD_SLOT_SLEEP_S=30
+readonly STATUS_STALLED_TICKET_AGE_S=300
+readonly STATUS_LIVE_RUN_AGE_S=125
+readonly STATUS_MEMORY_MIB=9000
+readonly STATUS_FLOOR_MIB=2048
+readonly STATUS_SEAM_MEMORY_MIB=123456
+readonly STATUS_EXCLUSIVE_ARRIVAL=1000000000000005
+readonly STATUS_HEAVY_ARRIVAL=1000000000000001
+readonly STATUS_STALLED_ARRIVAL=1000000000000000
+
+# plant_status_ticket NAME PID KIND LABEL REASON — writes a ticket file into the
+# queue with a chosen label and reason (plant_ticket's label is fixed).
+plant_status_ticket() {
+    printf 'pid=%s\nstart_time=%s\nkind=%s\nlabel=%s\nneed_mib=100\nreason=%s\nsince=0\n' \
+        "$2" "$ANY_START_TIME" "$3" "$4" "$5" >"$QUEUE_DIR/$1" || cannot_run "planting the ticket $1"
+}
+# status_line_of NEEDLE — prints the lines of $T/out that contain NEEDLE.
+status_line_of() {
+    grep -F -- "$1" "$T/out"
+}
+
+# --- read-only: no file, no wait ---
+admission_root
+touch "$T/stamp" || cannot_run "touching $T/stamp"
+sleep "$STATUS_STAMP_GAP_S"
+run_checks --status >/dev/null
+check "--status creates no file" "$(find "$ROOT" -newer "$T/stamp" | wc -l | tr -d ' ')" 0
+
+admission_root
+flock "$SLOT" sleep "$STATUS_HELD_SLOT_SLEEP_S" &
+status_slot_holder=$!
+wait_for "$TRIGGER_TIMEOUT_S" slot_is_held || cannot_run "the slot was never held for the --status row"
+check "--status does not wait on a held slot" \
+      "$(timeout "$FAST_CALL_LIMIT_S" "$CHECKS_COMMAND" --status >/dev/null 2>&1; echo $?)" 0
+kill "$status_slot_holder"
+wait "$status_slot_holder" 2>/dev/null
+
+# --- the queue ---
+admission_root
+plant_status_ticket "$STATUS_EXCLUSIVE_ARRIVAL-200" 200 exclusive label-exclusive 'a run is live'
+plant_status_ticket "$STATUS_HEAVY_ARRIVAL-300" 300 heavy label-heavy 'memory 1000 MiB available'
+plant_status_ticket "$STATUS_STALLED_ARRIVAL-100" 100 heavy label-stalled 'a run is live'
+touch -d "@$(ago_epoch "$STATUS_STALLED_TICKET_AGE_S")" "$QUEUE_DIR/$STATUS_STALLED_ARRIVAL-100" ||
+    cannot_run "ageing the stalled ticket"
+run_checks --status >/dev/null
+status_queue_order=$(grep -o 'label-[a-z]*' "$T/out" | paste -sd, -)
+check "--status lists the queue in admission order with each reason, and marks a stalled ticket" \
+      "$status_queue_order:$(status_line_of label-heavy | grep -c 'waiting: memory 1000 MiB available'):$(status_line_of label-stalled | grep -c stalled):$(status_line_of label-heavy | grep -c stalled)" \
+      "label-exclusive,label-heavy,label-stalled:1:1:0"
+
+# --- live runs ---
+admission_root
+start_sleeper
+status_live_start=$(pid_start_time "$$")
+status_sleeper_start=$(pid_start_time "$SLEEPER_PID")
+status_dead_outer=$(gone_pid)
+plant_record "$$-$status_live_start" format=1 kind=heavy label=label-live need_mib=700 \
+    outer_pid=$$ outer_start="$status_live_start" started_at="$(ago_epoch "$STATUS_LIVE_RUN_AGE_S")" \
+    unit=run-live.scope scope_dir="$ROOT/cgroup/checks.slice/run-live.scope" \
+    child_pid="$SLEEPER_PID" child_start="$status_sleeper_start"
+plant_record "$status_dead_outer-$ANY_START_TIME" format=1 kind=heavy label=label-orphan need_mib=300 \
+    outer_pid="$status_dead_outer" outer_start="$ANY_START_TIME" started_at="$(ago_epoch "$STATUS_LIVE_RUN_AGE_S")" \
+    unit=run-orphan.scope scope_dir="$ROOT/cgroup/checks.slice/run-orphan.scope" \
+    child_pid="$SLEEPER_PID" child_start="$status_sleeper_start"
+run_checks --status >/dev/null
+check "--status shows a live run's label, age and scope, and an orphan as its checks is gone" \
+      "$(status_line_of label-live | grep -c "for 2m.*scope run-live.scope.*700"):$(status_line_of label-live | grep -c 'its checks is gone'):$(status_line_of label-orphan | grep -c 'its checks is gone')" \
+      "1:0:1"
+kill "$SLEEPER_PID"
+wait "$SLEEPER_PID" 2>/dev/null
+
+# --- the slice's limits ---
+admission_root
+run_checks --status >/dev/null
+status_clean_mismatches=$(grep -c MISMATCH "$T/out")
+status_clean_text="$(out_has "cpu.weight 20 (expected 20)"):$(out_has "memory.max $EXPECTED_SLICE_MEMORY_MAX_BYTES")"
+printf '%s\n' "$(( EXPECTED_SLICE_MEMORY_MAX_BYTES / 2 ))" >"$ROOT/cgroup/checks.slice/memory.max"
+run_checks --status >/dev/null
+check "--status shows the slice's limits against the expected, and flags a mismatch" \
+      "$status_clean_mismatches:$status_clean_text:$(grep -c MISMATCH "$T/out"):$(status_line_of MISMATCH | grep -c 'memory.max')" \
+      "0:1:1:1:1"
+
+# --- memory ---
+admission_root
+set_available_mib "$STATUS_MEMORY_MIB"
+run_checks --status >/dev/null
+check "--status shows MemAvailable against the floor" \
+      "$(out_has "$STATUS_MEMORY_MIB"):$(out_has "$STATUS_FLOOR_MIB")" "1:1"
+
+# --- windows ---
+admission_root
+register_lane example "hold $ROOT/gone-plan-dir/HOLD"
+run_checks --status >/dev/null
+check "--status names a registry entry whose directory is gone" \
+      "$(out_has "example: $ROOT/gone-plan-dir")" 1
+
+admission_root
+run_checks --status >/dev/null
+check "--status says no windows registered when the registry is empty" "$(out_has 'no windows registered')" 1
+
+admission_root
+register_lane example "hold $ROOT/lane/HOLD"
+chmod 000 "$WINDOWS_DIR" || cannot_run "locking $WINDOWS_DIR"
+run_checks --status >/dev/null
+chmod 700 "$WINDOWS_DIR" || cannot_run "unlocking $WINDOWS_DIR"
+check "--status says the registry cannot be read, never no windows registered" \
+      "$(out_has 'registry cannot be read'):$(out_has 'no windows registered')" "1:0"
+
+# --- an unreadable part of the runtime directory is never an empty section ---
+admission_root
+chmod 000 "$QUEUE_DIR" || cannot_run "locking $QUEUE_DIR"
+rc=$(run_checks --status)
+chmod 700 "$QUEUE_DIR" || cannot_run "unlocking $QUEUE_DIR"
+check "--status says an unreadable queue directory cannot be read, never empty" \
+      "$rc:$(out_has 'queue directory'):$(status_line_of 'queue directory' | grep -c 'cannot be read'):$(out_has empty)" "2:1:1:0"
+
+admission_root
+chmod 000 "$RUNS_DIR" || cannot_run "locking $RUNS_DIR"
+rc=$(run_checks --status)
+chmod 700 "$RUNS_DIR" || cannot_run "unlocking $RUNS_DIR"
+check "--status says an unreadable runs directory cannot be read, never none" \
+      "$rc:$(status_line_of 'runs directory' | grep -c 'cannot be read'):$(status_line_of 'none' | grep -c 'runs are not known')" "2:1:0"
+
+admission_root
+plant_status_ticket "$STATUS_HEAVY_ARRIVAL-300" 300 heavy label-unreadable ''
+plant_status_ticket "$STATUS_EXCLUSIVE_ARRIVAL-200" 200 exclusive label-readable 'a run is live'
+chmod 000 "$QUEUE_DIR/$STATUS_HEAVY_ARRIVAL-300" || cannot_run "locking the ticket"
+run_checks --status >/dev/null
+chmod 600 "$QUEUE_DIR/$STATUS_HEAVY_ARRIVAL-300" || cannot_run "unlocking the ticket"
+check "--status names a ticket that exists but cannot be read, and still lists the others" \
+      "$(status_line_of "ticket $STATUS_HEAVY_ARRIVAL-300" | grep -c 'cannot be read'):$(out_has label-readable):$(out_has empty)" "1:1:0"
+
+# --- no runtime directory yet ---
+newroot
+rc=$(run_checks --status)
+check "--status with no runtime dir yet: exit 0, says idle, makes none" \
+      "$rc:$(out_has idle):$(test -e "$ROOT/runtime/checks"; echo $?)" "0:1:1"
+
+# --- seams are ignored without the root ---
+# without_root_status / with_root_status print the status of a call whose
+# meminfo seam names STATUS_SEAM_MEMORY_MIB; the first has no CHECKS_TEST_ROOT,
+# so every directory it could touch is a scratch one under $T.
+newroot
+set_available_mib "$STATUS_SEAM_MEMORY_MIB"
+STATUS_SCRATCH="$T/status-scratch"
+mkdir -p "$STATUS_SCRATCH/home" "$STATUS_SCRATCH/runtime" "$STATUS_SCRATCH/state" "$STATUS_SCRATCH/config" ||
+    cannot_run "making the scratch directories under $T"
+without_root_status() {
+    env -u CHECKS_ADMITTED -u CHECKS_TEST_ROOT HOME="$STATUS_SCRATCH/home" \
+        XDG_RUNTIME_DIR="$STATUS_SCRATCH/runtime" XDG_STATE_HOME="$STATUS_SCRATCH/state" \
+        XDG_CONFIG_HOME="$STATUS_SCRATCH/config" CHECKS_TEST_MEMINFO="$ROOT/meminfo" \
+        "$CHECKS_COMMAND" --status 2>&1
+}
+with_root_status() {
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" --status 2>&1
+}
+check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured with it" \
+      "$(without_root_status | grep -c "$STATUS_SEAM_MEMORY_MIB"):$(with_root_status | grep -c "$STATUS_SEAM_MEMORY_MIB")" "0:1"
+
+# --- the row total ------------------------------------------------------------
+# The total catches a row that VANISHED (an early exit, a deleted block, an
+# unset variable under `set -u`): every row that still ran would pass in silence
+# and the suite would print a green total. Set here, before its last section,
+# which quotes it.
+EXPECTED_ROWS=151
+
+# ==============================================================================
+section "the count this table is documented as running"
+
+# The repository this table checks, holding the page that quotes its count.
+# docs_claim FILE — prints 1 when FILE, relative to the repository, holds the
+# fixed needle "`scripts/test-checks.sh` (EXPECTED_ROWS checks", else 0; its
+# whitespace is squashed first (the sentence may wrap between the name and the
+# count), which makes the file one line, so grep -c can only say whether the
+# needle is there, never how often. `cannot read FILE` when FILE cannot be read. A fixed needle built
+# from the number, never a count parsed out of prose: a pattern has to guess
+# the sentence's shape, and fails by matching nothing, which reads as a pass.
+docs_claim() {
+    local documented_path="$REPOSITORY_DIR/$1"
+    [[ -r $documented_path ]] || { printf 'cannot read %s' "$1"; return; }
+    tr -s '[:space:]' ' ' <"$documented_path" |
+        grep -c -F "\`scripts/test-checks.sh\` ($EXPECTED_ROWS checks"
+}
+
+check "docs/guide.md says $EXPECTED_ROWS checks" "$(docs_claim docs/guide.md)" 1
+# The unreadable branch needs a row of its own, or nothing ever takes it, and an
+# untaken branch is free to read "could not run" as a pass.
+check "a documented file that cannot be read is not a pass" \
+      "$(docs_claim no/such/file.md)" "cannot read no/such/file.md"
+
+if (( PASS + FAIL != EXPECTED_ROWS )); then
+    printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \
+        "$EXPECTED_ROWS" "$((PASS + FAIL))"
+    FAIL=$((FAIL + 1))
+fi
+
+printf '\n=== %d passed, %d failed ===\n' "$PASS" "$FAIL"
+if [[ -e $T/harness-fault ]]; then
+    printf '\033[1;31mCANNOT RUN\033[0m: the harness itself failed, so no row above means anything:\n' >&2
+    while IFS= read -r harness_fault_line; do
+        printf '  %s\n' "$harness_fault_line" >&2
+    done <"$T/harness-fault"
+    exit 2
+fi
+(( FAIL == 0 )) || exit 1

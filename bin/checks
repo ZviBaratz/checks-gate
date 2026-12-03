@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+#
+# bin/checks — one gate for heavy check suites, shared by every shell of one
+# user: a call waits its turn, then runs its command contained, so suites
+# started in parallel stop starving each other and the desktop. Linked to ~/.local/bin/checks by
+# install.sh. Design: docs/design.md.
+#
+# This file is the thin entry: it finds its modules beside itself, parses the
+# arguments and dispatches. The modules, in the order they are sourced:
+#   lib/config.sh     settings, test seams, resolved paths, the runtime dir
+#   lib/journal.sh    the journal
+#   lib/words.sh      a command's words and its label
+#   lib/queue.sh      the ticket queue
+#   lib/windows.sh    registered windows and holds
+#   lib/needs.sh      a command's need, and the memory available
+#   lib/records.sh    run records, and the two witnesses of a live run
+#   lib/timer.sh      the timer every wait uses, and poll arithmetic
+#   lib/run.sh        running in place (the fallback), stopping, signals
+#   lib/contained.sh  the outer stage: a run in a transient scope
+#   lib/in-scope.sh   the inner stage, in the scope: its placement proof
+#   lib/nesting.sh    nested calls, and this process's own cgroup
+#   lib/admission.sh  the wait loop
+#   lib/status.sh     `checks --status`, read-only
+#
+# Usage: checks --help
+
+set -uo pipefail
+
+# Before config.sh is loaded EX_TEMPFAIL is not defined, and config.sh may be
+# the module that failed: 75 says the command was not run.
+readonly EARLY_NOT_RUN_STATUS=75
+# Every wait of checks is `wait -n -p` (timer.sh), which bash 5.1 added.
+readonly MINIMUM_BASH_MAJOR=5 MINIMUM_BASH_MINOR=1
+
+# bash_supports_checks MAJOR MINOR — succeeds when bash MAJOR.MINOR is at least
+# MINIMUM_BASH_MAJOR.MINIMUM_BASH_MINOR. On an older bash `wait -n -p` is an
+# invalid option: every wait would return at once, and a run's loop would spin,
+# starting timers, until the run limit.
+bash_supports_checks() {
+    (( $1 > MINIMUM_BASH_MAJOR || ($1 == MINIMUM_BASH_MAJOR && $2 >= MINIMUM_BASH_MINOR) ))
+}
+if ! bash_supports_checks "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"; then
+    printf 'checks: bash %s is older than %s.%s, which checks needs for wait -n -p — not run; report it, and do not rerun the command without checks\n' \
+        "$BASH_VERSION" "$MINIMUM_BASH_MAJOR" "$MINIMUM_BASH_MINOR" >&2
+    exit "$EARLY_NOT_RUN_STATUS"
+fi
+
+CHECKS_ENTRY_DIR="$(dirname -- "$(readlink -f -- "$0")")"
+CHECKS_MODULE_DIR="${CHECKS_ENTRY_DIR%/*}/lib"
+
+# module_failed NAME — says lib/NAME.sh could not be loaded and exits 75
+# without running anything.
+module_failed() {
+    printf 'checks: could not load its module %s — not run; report it, and do not rerun the command without checks\n' \
+        "$CHECKS_MODULE_DIR/$1.sh" >&2
+    exit "$EARLY_NOT_RUN_STATUS"
+}
+for module_name in config journal words queue windows needs records timer run contained in-scope nesting \
+                   admission status; do
+    [[ -r $CHECKS_MODULE_DIR/$module_name.sh ]] || module_failed "$module_name"
+done
+# shellcheck source=SCRIPTDIR/../lib/config.sh
+source "$CHECKS_MODULE_DIR/config.sh" || module_failed config
+# shellcheck source=SCRIPTDIR/../lib/journal.sh
+source "$CHECKS_MODULE_DIR/journal.sh" || module_failed journal
+# shellcheck source=SCRIPTDIR/../lib/words.sh
+source "$CHECKS_MODULE_DIR/words.sh" || module_failed words
+# shellcheck source=SCRIPTDIR/../lib/queue.sh
+source "$CHECKS_MODULE_DIR/queue.sh" || module_failed queue
+# shellcheck source=SCRIPTDIR/../lib/windows.sh
+source "$CHECKS_MODULE_DIR/windows.sh" || module_failed windows
+# shellcheck source=SCRIPTDIR/../lib/needs.sh
+source "$CHECKS_MODULE_DIR/needs.sh" || module_failed needs
+# shellcheck source=SCRIPTDIR/../lib/records.sh
+source "$CHECKS_MODULE_DIR/records.sh" || module_failed records
+# shellcheck source=SCRIPTDIR/../lib/timer.sh
+source "$CHECKS_MODULE_DIR/timer.sh" || module_failed timer
+# shellcheck source=SCRIPTDIR/../lib/run.sh
+source "$CHECKS_MODULE_DIR/run.sh" || module_failed run
+# shellcheck source=SCRIPTDIR/../lib/contained.sh
+source "$CHECKS_MODULE_DIR/contained.sh" || module_failed contained
+# shellcheck source=SCRIPTDIR/../lib/in-scope.sh
+source "$CHECKS_MODULE_DIR/in-scope.sh" || module_failed in-scope
+# shellcheck source=SCRIPTDIR/../lib/nesting.sh
+source "$CHECKS_MODULE_DIR/nesting.sh" || module_failed nesting
+# shellcheck source=SCRIPTDIR/../lib/admission.sh
+source "$CHECKS_MODULE_DIR/admission.sh" || module_failed admission
+# shellcheck source=SCRIPTDIR/../lib/status.sh
+source "$CHECKS_MODULE_DIR/status.sh" || module_failed status
+
+# print_usage — prints the help text on stdout.
+print_usage() {
+    cat <<USAGE
+Usage:
+  checks [--needs-mib N] [--label TEXT] [--] COMMAND [ARGS...]
+      Heavy work: wait for a turn, then run COMMAND contained in $HEAVY_SLICE_NAME.
+  checks --exclusive [--needs-mib N] [--label TEXT] [--] COMMAND [ARGS...]
+      A measurement: wait until nothing else runs, then run COMMAND with the
+      machine to itself.
+  checks --status
+      Read-only: live runs, the queue, windows and holds, the slice, memory.
+
+Options:
+  --needs-mib N   the memory COMMAND needs, in MiB, at most $MAX_NEED_MIB
+                  (default: a known command's need, else $UNKNOWN_NEED_MIB)
+  --label TEXT    what the journal and --status call the run (default: the
+                  command's name, and its subcommand or script)
+  --exclusive     run alone, uncontained, for a measurement
+  --status        print the gate's state and exit; waits on nothing
+  -h, --help      print this text
+
+Exit status: COMMAND's own; 75 gave up without running it (report it, and do
+not rerun COMMAND without checks); 124 stopped at the run limit; 64 a usage
+error; 128 + N interrupted by signal N, waiting or running.
+USAGE
+}
+
+# usage_error REASON — prints REASON and where the usage is, exits 64.
+usage_error() {
+    printf 'checks: %s\n' "$1" >&2
+    printf "checks: run 'checks --help' for usage\n" >&2
+    exit "$EX_USAGE"
+}
+
+# parse_need_mib TEXT — sets REQUESTED_NEED_MIB from --needs-mib's TEXT, a
+# whole number of MiB no greater than MAX_NEED_MIB; else a usage error (64).
+parse_need_mib() {
+    local need_text=$1
+    [[ $need_text =~ ^[0-9]+$ ]] ||
+        usage_error "--needs-mib takes a whole number of MiB, not '$need_text'"
+    # Leading zeros are dropped before the comparison (10# keeps bash from
+    # reading them as octal); more than nine significant digits is over the cap
+    # by length alone, and never reaches arithmetic that would overflow.
+    if [[ ! $need_text =~ ^0*([0-9]{1,9})$ ]] || (( 10#${BASH_REMATCH[1]} > MAX_NEED_MIB )); then
+        usage_error "--needs-mib $need_text is above the cap of $MAX_NEED_MIB MiB, the slice's MemoryMax: a contained run cannot use more"
+    fi
+    REQUESTED_NEED_MIB=$(( 10#${BASH_REMATCH[1]} ))
+}
+
+# set_mode MODE OPTION — records the call's mode (run, status or in-scope),
+# refusing a second, different one with a usage error.
+set_mode() {
+    local new_mode=$1 option_text=$2
+    if [[ $REQUESTED_MODE != run && $REQUESTED_MODE != "$new_mode" ]]; then
+        usage_error "$option_text cannot be combined with --$REQUESTED_MODE"
+    fi
+    REQUESTED_MODE=$new_mode
+}
+
+# parse_arguments ARGV... — parses the call. Sets REQUESTED_MODE (help, run,
+# status or in-scope), RUN_KIND (heavy or exclusive), REQUESTED_NEED_MIB (empty
+# when not given), REQUESTED_LABEL (empty when not given), IN_SCOPE_RECORD and
+# the array COMMAND_ARGV. A usage error exits 64.
+parse_arguments() {
+    REQUESTED_MODE=run RUN_KIND=heavy REQUESTED_NEED_MIB='' REQUESTED_LABEL='' IN_SCOPE_RECORD=''
+    local run_option_given=0
+    while (( $# > 0 )); do
+        case $1 in
+            --) shift; break ;;
+            -h|--help) REQUESTED_MODE=help; return 0 ;;
+            --exclusive) RUN_KIND=exclusive; run_option_given=1 ;;
+            --status) set_mode status "$1" ;;
+            --needs-mib)
+                (( $# >= 2 )) || usage_error "--needs-mib needs a number of MiB"
+                parse_need_mib "$2"; run_option_given=1; shift ;;
+            --label)
+                (( $# >= 2 )) || usage_error "--label needs TEXT"
+                [[ -n $2 ]] || usage_error "--label needs TEXT that is not empty"
+                REQUESTED_LABEL=$2; run_option_given=1; shift ;;
+            --in-scope)
+                (( $# >= 2 )) || usage_error "--in-scope needs a run record"
+                set_mode in-scope "$1"; IN_SCOPE_RECORD=$2; shift ;;
+            -*) usage_error "unknown option: $1" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    COMMAND_ARGV=("$@")
+    if [[ $REQUESTED_MODE == status ]]; then
+        (( ! run_option_given && ${#COMMAND_ARGV[@]} == 0 )) ||
+            usage_error "--status takes no other option and no command"
+        return 0
+    fi
+    (( ${#COMMAND_ARGV[@]} > 0 )) || usage_error "no command given"
+}
+
+# checkout_name — prints the name of the checkout the call runs in, for the
+# journal: the nearest directory from $PWD up that holds .git, else $PWD's own.
+checkout_name() {
+    local directory=$PWD checkout_dir_name
+    while [[ -n $directory ]]; do
+        if [[ -e $directory/.git ]]; then
+            path_basename checkout_dir_name "$directory"
+            printf '%s' "$checkout_dir_name"
+            return 0
+        fi
+        directory=${directory%/*}
+    done
+    path_basename checkout_dir_name "$PWD"
+    printf '%s' "$checkout_dir_name"
+}
+
+# call_gave_up REASON LINE — a call that ends before its command could run:
+# journals `gave-up` with REASON and how long it had waited, and prints LINE as
+# the give-up line.
+call_gave_up() {
+    local waited_seconds
+    milliseconds_as_seconds waited_seconds "$WAITED_MS"
+    journal_append gave-up "${CALL_JOURNAL_FIELDS[@]}" "waited_s=$waited_seconds" "reason=$1" \
+        "exit=$EX_TEMPFAIL"
+    give_up_line "$RUN_LABEL — $2"
+}
+
+# run_call — a heavy or exclusive call. A call inside an admitted run
+# (admission_is_inherited) runs at once (run_nested_call); a stale
+# CHECKS_ADMITTED is journaled and the call goes on as a fresh one. A fresh
+# call takes a ticket, waits to be admitted (admission_wait), writes the run
+# record, journals `started` and runs the command in a transient scope
+# (run_contained), or once in place when no scope ran it. The traps for
+# SIGTERM, SIGINT and SIGHUP are set before the ticket exists. Returns the
+# command's status; 75 when it gave up without running it (waited too long, or
+# no ticket or run record could be written); 124 at the run limit; 64 for
+# --exclusive nested in a contained run. An interrupt exits 128 + the signal
+# from its trap.
+# shellcheck disable=SC2034  # RUN_* and CALL_* are read by the modules
+run_call() {
+    RUN_LABEL=${REQUESTED_LABEL:-$(command_label "${COMMAND_ARGV[@]}")}
+    RUN_NEED_MIB=${REQUESTED_NEED_MIB:-$(need_for_command "${COMMAND_ARGV[@]}")}
+    CALL_JOURNAL_FIELDS=("kind=$RUN_KIND" "label=$RUN_LABEL" "checkout=$(checkout_name)"
+                         "pid=$$" "need_mib=$RUN_NEED_MIB")
+    # The CHECKS_ADMITTED this call inherited: run.sh sets one only in the
+    # command's own subshell.
+    # shellcheck disable=SC2031
+    if [[ -n ${CHECKS_ADMITTED-} ]]; then
+        if admission_is_inherited; then
+            run_nested_call
+            return
+        fi
+        journal_append stale-admission "${CALL_JOURNAL_FIELDS[@]}" "detail=$STALE_ADMISSION_REASON"
+    fi
+    ensure_runtime_dir || return
+    CALL_TICKET='' CALL_RECORD='' RUN_CHILD_PID='' RUN_END_STATUS='' ACTIVE_TIMER_PID=''
+    WAITED_MS=0 WAIT_REASON_SHOWN=''
+    set_interrupt_traps
+
+    if ! CALL_TICKET=$(ticket_create "$RUN_KIND" "$RUN_LABEL" "$RUN_NEED_MIB"); then
+        CALL_TICKET=''
+        call_gave_up ticket "could not write a ticket in $QUEUE_DIR"
+        return "$EX_TEMPFAIL"
+    fi
+    admission_wait "$CALL_TICKET" "$RUN_NEED_MIB" || return
+    CALL_TICKET=''
+    if ! CALL_RECORD=$(record_create "$RUN_KIND" "$RUN_LABEL" "$RUN_NEED_MIB"); then
+        CALL_RECORD=''
+        call_gave_up 'run record' "could not write the run record in $RUNS_DIR"
+        return "$EX_TEMPFAIL"
+    fi
+    local waited_seconds
+    milliseconds_as_seconds waited_seconds "$WAITED_MS"
+    journal_append started "${CALL_JOURNAL_FIELDS[@]}" "waited_s=$waited_seconds" \
+        "reason=$WAIT_REASON_SHOWN"
+    run_contained "$CALL_RECORD" "$RUN_KIND" -- "${COMMAND_ARGV[@]}"
+}
+
+# main ARGV... — parses the call and dispatches it; returns its exit status.
+main() {
+    parse_arguments "$@"
+    if [[ $REQUESTED_MODE == help ]]; then
+        print_usage
+        return 0
+    fi
+    checks_load_settings || return
+    case $REQUESTED_MODE in
+        status) status_print ;;
+        in-scope) in_scope_main "$IN_SCOPE_RECORD" -- "${COMMAND_ARGV[@]}" ;;
+        run) run_call ;;
+    esac
+}
+
+main "$@"

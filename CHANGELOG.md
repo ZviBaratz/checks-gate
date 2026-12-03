@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## 0.1.0 - 2026-12-03
+
+The first release: `checks` moved out of the dotfiles repository it was built in, with its
+behaviour unchanged.
+
+### Added
+
+- **`checks`, one gate for heavy check suites, shared by every shell of one user.** A call
+  queues, waits until no registered window or hold blocks it, no earlier run is alive and
+  MemAvailable is at least 2048 MiB plus the command's need, then runs the command in a
+  transient scope in `checks.slice` (`CPUWeight=20`, `MemoryHigh=6G`, `MemoryMax=8G`,
+  `MemorySwapMax=2G`). `--exclusive` runs a measurement alone, in a scope of its own in
+  `app.slice`. `--status` shows the live run and the queue, read-only.
+  - **The exit statuses are a contract:** 75 means not run (report it, and do not rerun the
+    command without `checks`), 124 the two-hour run limit, 64 a usage error, 137 with a
+    `checks:` line a run killed by SIGKILL (the line says whether the slice counted an OOM
+    kill), and 128 + N `checks` itself interrupted. Otherwise the command's own status.
+  - **Containment is proved, not assumed:** the run's own cgroup and the slice's limits are read
+    back from the kernel's files on every run, and the journal says `contained=yes` only when
+    both hold.
+  - **A command is never run twice.** When no scope could be made, it runs once, in place,
+    uncontained, and the journal says so.
+  - **The systemd floor is 254**, for `systemd-run --expand-environment=no`.
+  - **A run's scope is described by its label**, never by its command line, so the user journal
+    does not record a command line that could carry a secret.
+- **`install.sh`** links `~/.local/bin/checks` and the slice into `~/.config/systemd/user`, and
+  reloads the user manager. `--check` reports what is in place and changes nothing; `--remove`
+  takes the links away. It never enables or starts anything, and refuses on systemd below 254
+  or bash below 5.1.
+- **State tables:** `scripts/test-checks.sh` (151 rows, hermetic, in CI on Ubuntu 22.04 and
+  24.04), `scripts/test-install.sh` (46 rows, hermetic), and `scripts/test-checks-systemd.sh`
+  (11 rows, against a real user manager, run directly and never through `checks`).

@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  workflow_dispatch:  # Allow manual triggering
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Read-only for every job, written here rather than left to the repository's
+# default, so the file says what its token can do. A job that needs more grants
+# it itself.
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Every tracked file whose first line is a shell shebang, and every module
+      # under lib/, which has none: the modules are sourced, never run.
+      - name: Run ShellCheck on all shell scripts
+        run: |
+          shell_scripts=()
+          while IFS= read -r -d '' tracked_file; do
+            if [[ $tracked_file == lib/*.sh ]] ||
+               head -n 1 -- "$tracked_file" | grep -q -E '^#!/(usr/bin/env (ba)?sh|bin/(ba)?sh)'; then
+              shell_scripts+=("$tracked_file")
+            fi
+          done < <(git ls-files -z)
+
+          # This repository always has shell scripts, so finding none means the
+          # search broke, and a lint over nothing must not read as a pass.
+          if [ "${#shell_scripts[@]}" -gt 0 ]; then
+            printf 'Checking: %s\n' "${shell_scripts[@]}"
+            shellcheck -x "${shell_scripts[@]}"
+          else
+            echo "::error title=ShellCheck::no shell scripts found to check"
+            exit 1
+          fi
+
+  # Every hook in .pre-commit-config.yaml, over every file, so a pull request
+  # meets the hooks a local commit does: shellcheck, gitleaks and the row-total
+  # guard among them. A hook that fails, or that changes a file, makes
+  # pre-commit exit non-zero, and so the step and the job fail.
+  pre-commit:
+    name: Pre-commit Hooks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install pre-commit
+        run: pip install pre-commit
+
+      - name: Run pre-commit on all files
+        run: pre-commit run --all-files --show-diff-on-failure
+
+  gitleaks:
+    name: Secret Scan (gitleaks)
+    runs-on: ubuntu-latest
+    # On a pull request the action lists the PR's commits through the API, which
+    # needs pull-requests: read. Nothing here writes, so the comments the action
+    # would post on a finding are off: a finding fails the job.
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for gitleaks
+
+      # A repository on a personal account needs no GITLEAKS_LICENSE.
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: false
+
+  # The hermetic tables stub systemd, so the runner's systemd does not matter.
+  # 22.04 ships bash 5.1, the floor; 24.04 a newer one.
+  state-tables:
+    name: State Tables (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Each table runs even when an earlier one failed, so one red table hides no other's rows.
+      - name: Run the gate's state table
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-checks.sh
+
+      - name: Run the installer's state table
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-install.sh
+
+      - name: Run the row-total guard's state table
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-state-table-totals.sh
+
+      - name: Run the bounded shellcheck's state table
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-shellcheck-bounded.sh
+
+  # The real check, against a real user manager: what the hermetic table can
+  # only stub. 24.04 only: 22.04's systemd 249 is below the floor of 254, where
+  # every row would fail rather than test anything.
+  #
+  # The table's own "could not run" is exit 2, and fails this job like any
+  # other status: it is never read as a pass.
+  real-systemd:
+    name: Real systemd user manager (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Start a user manager for the runner
+        run: |
+          sudo loginctl enable-linger "$USER"
+          runtime_dir="/run/user/$(id -u)"
+          for _ in $(seq 1 30); do
+            [ -S "$runtime_dir/bus" ] && break
+            sleep 1
+          done
+          [ -S "$runtime_dir/bus" ] || { echo "::error::no user bus at $runtime_dir/bus"; exit 1; }
+          echo "XDG_RUNTIME_DIR=$runtime_dir" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime_dir/bus" >> "$GITHUB_ENV"
+
+      # What the rows depend on, printed before them: the versions, and the
+      # controllers delegated to the user manager.
+      - name: Show the platform
+        run: |
+          systemctl --version | head -n 1
+          bash --version | head -n 1
+          systemctl show "user@$(id -u).service" --property=DelegateControllers
+          cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.subtree_control"
+          grep MemAvailable /proc/meminfo
+
+      - name: Install the command and the slice
+        run: ./install.sh && ./install.sh --check
+
+      - name: Run the real-systemd state table
+        run: systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-systemd.sh

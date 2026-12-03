@@ -1,0 +1,478 @@
+# Guide
+
+What `checks` does and does not do, how to install it, how to call it and read what it says,
+and how it is tested. The reasoning behind each choice is in [design.md](design.md). The
+[README](../README.md) is the short version.
+
+## What it does
+
+`checks` is one gate for heavy check suites on a workstation where many shells and agents share
+the memory: test suites, `pre-commit run --all-files`, linters, builds. Each call:
+
+1. takes a ticket in one queue, shared by every shell and project of the user;
+2. waits until no registered window or hold blocks it, it is next in the queue, no earlier run
+   is still alive, and `MemAvailable` is at least a floor plus the command's need;
+3. runs the command in a transient systemd scope in `checks.slice`, which gives it a low CPU
+   weight and a memory ceiling;
+4. checks from the kernel's own files that the command ran where it was meant to, and journals
+   the run.
+
+The command runs in the foreground. Its stdin, stdout and stderr are the caller's, and the exit
+status is the command's own, apart from the few statuses listed under "Exit status".
+
+What it does not do:
+
+- **It enforces nothing.** A suite is gated only when its caller runs it through `checks`.
+  Nothing rewrites commands, and CI or a server runs the same scripts without the gate.
+- **It is not meant for light work:** one test file, a linter on one file, a pre-commit hook
+  on staged files at commit time.
+- **It never runs a command twice.** A call runs its command at most once: contained, or, when
+  no scope could be made, once in place.
+- **It is not a job queue.** There is no daemon, no submit-and-poll, and no state that outlives
+  a reboot except the journal.
+- **It learns nothing from past runs.** A command's need comes from the call, a table, or a
+  default.
+- **It runs one heavy command at a time, for one user, on one machine.** The queue lives in the
+  user's runtime directory and the slice in the user's own systemd manager, so another user's
+  calls have a queue and a slice of their own.
+
+## Requirements
+
+- **Linux with cgroup v2.** `stat -fc %T /sys/fs/cgroup` prints `cgroup2fs`.
+- **bash 5.1 or later.** Every wait is `wait -n -p`, which bash 5.1 added. On an older bash
+  `checks` exits 75 without running anything.
+- **A systemd user manager, version 254 or later** (`systemctl --version`). Each run's scope is
+  made with `systemd-run --expand-environment=no`, which arrived in 254. On an older systemd no
+  scope can be made, and every run falls back to running once in place, uncontained (see
+  "When no scope can be made").
+- **The `cpu` and `memory` controllers delegated to the user manager.** This must list both:
+  ```bash
+  cat /sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/cgroup.controllers
+  ```
+  Without them the slice has no limit files, and every heavy run is journaled
+  `limits-mismatch`.
+- **Kernel 5.19 or later** for `memory.peak`. On an older kernel the journal's `peak_mib` is
+  empty. Nothing else changes.
+- **`XDG_RUNTIME_DIR`** set to an absolute path, as a login session sets it. Without it, as
+  under cron, `checks` exits 75.
+- **Tools:** `flock` and `setsid` (util-linux), `pgrep` (procps), and a `stat` that takes
+  `-c %.3Y` (GNU coreutils' does).
+
+## Installing
+
+```bash
+./install.sh            # link the command and the slice, then reload the user manager
+./install.sh --check    # report what is in place; changes nothing
+./install.sh --remove   # remove the two links, then reload the user manager
+```
+
+- **It links two files,** then runs `systemctl --user daemon-reload` so the user manager loads
+  the slice, and checks that it did: a manager that answers without the slice loaded (it reads
+  units from its own `XDG_CONFIG_HOME`) makes the run exit 1. `~/.local/bin` must be on the
+  callers' `PATH`.
+  - `~/.local/bin/checks` → `bin/checks`;
+  - `~/.config/systemd/user/checks.slice` → `systemd/checks.slice` (`$XDG_CONFIG_HOME` moves it).
+- **It never enables or starts anything.** The first heavy run's scope starts the slice.
+- **It replaces nothing of yours.** A file at a link's place that is not a link into this
+  checkout is left as it is, reported, and the run exits 1. `--remove` leaves it too.
+- **It refuses below the floor:** systemd below 254, where every run would fall back to running
+  uncontained, or bash below 5.1. It also refuses a checkout that is not whole, or whose
+  `bin/checks` is not executable. It then exits 2 and links nothing.
+- **`--check` changes nothing.** It reports systemd's and bash's versions against the floor,
+  cgroup v2, whether `cpu` and `memory` are delegated to the user manager, each link, whether the
+  command starts, and whether the user manager has the slice loaded.
+- **Exit status:** 0 done (for `--check`, everything in place), 1 something is not in place, 2
+  could not run, 64 a usage error.
+- **The links point into the checkout.** `bin/checks` finds `lib/` beside itself through the
+  link, so moving or deleting the checkout breaks the command.
+- **Update the checkout while nothing runs or waits.** A call starts its inner stage by the path
+  it resolved when it started. A call queued before an update pairs its old outer stage with the
+  new inner stage. If the run record's format has changed, the inner stage refuses, and the
+  command runs once in place, uncontained. `checks --status` shows whether anything runs or
+  waits.
+
+## Calling it
+
+```
+checks [--needs-mib N] [--label TEXT] [--] COMMAND [ARGS...]               heavy work: wait, then run contained
+checks --exclusive [--needs-mib N] [--label TEXT] [--] COMMAND [ARGS...]   a measurement: the machine to itself
+checks --status                                                            read-only: runs, queue, windows, slice, memory
+checks --help
+```
+
+```bash
+checks -- pre-commit run --all-files
+checks --needs-mib 3000 -- cargo test
+checks --label 'unit tests' -- make test
+checks --exclusive -- ./scripts/benchmark.sh
+checks --status
+```
+
+| Option | Meaning |
+|---|---|
+| `--needs-mib N` | the memory the command needs, in whole MiB, at most 8192. Default: the needs table, else 1536 |
+| `--label TEXT` | what the journal, the queue and `--status` call the run. It may not be empty |
+| `--exclusive` | run alone and unthrottled, for a measurement |
+| `--status` | print the gate's state and exit. It takes no other option and no command |
+| `--` | ends the options. The next word is the command, even one that starts with `-` |
+| `-h`, `--help` | print the usage and exit 0 |
+
+- **Options come before the command.** The first word that is not an option starts the command,
+  and every word after it is the command's.
+- **The caller wraps, never the script.** A script does not call itself through `checks`;
+  whoever runs it does. CI and servers then run the same scripts without the gate.
+- **A waiter says why it waits**, on stderr:
+  - `waiting:` when it first waits;
+  - `now waiting:` whenever the reason changes;
+  - `still waiting:` every 10 minutes while the reason stays the same.
+
+  Each line names what blocks it (a hold, a window, the call ahead, the live run, memory) and
+  for how long. A waiter polls every 10 s.
+- **A waiter holds no lock.** Only the admitted call holds the slot.
+- **A call moved to the background keeps its place.** The ticket belongs to the `checks`
+  process, not to the terminal. A shell, or an agent's shell tool, that moves a long call to the
+  background does not lose its turn.
+- **What a run leaves behind is stopped.** When the command returns, anything it started that
+  still runs (a compiler cache server, a build daemon, a dev server) gets SIGTERM, then SIGKILL
+  10 s later, and `checks` prints `stopped N processes the command left running when it
+  returned`. Start a daemon that must outlive the run outside `checks`.
+
+### The label
+
+- **`--label`**, else the basename of the command's first word, plus its second word when that
+  is a subcommand (lower case, at most 20 characters: `make test`, `npm run`) or names an
+  existing file (then its basename: `bash test-x.sh`).
+- **A leading `env` is skipped first**, with its options and its `NAME=value` assignments:
+  `env SECRET=x make test` is `make test`.
+- **The label is never the whole command line**, which can carry secrets in assignments, flags
+  and URLs. `curl -u user:pass …` is `curl`.
+- **The scope is described as `checks: <label>`** for the same reason. Without
+  `--description=`, systemd would write the whole command line into the user journal.
+
+### Exclusive runs
+
+- **It goes ahead of every heavy ticket** and waits for the running suite to end, so no new
+  heavy run starts while it waits. Windows, holds, the memory floor and the hour's limit apply.
+- **It runs in a scope of its own in `app.slice`**, beside the user's applications: no CPU
+  throttle and no memory ceiling.
+- **Its numbers are not comparable** with ones taken in place, or in `checks.slice`. The
+  journal's `contained` column says which kind each run was.
+- **Inside a heavy run it is refused with 64.** It would measure the throttle.
+
+## Exit status
+
+| Status | Meaning | What the caller does |
+|---|---|---|
+| the command's own | it ran: contained, or once in place | read it as the command's |
+| **75** | **not run.** `checks` gave up without running the command | **report it, and do not run the command without `checks` instead** |
+| 124 | the run outlived the run limit (two hours) and was stopped; a `checks:` line says so | report a stop by the gate, not a test failure |
+| 64 | a usage error | fix the call |
+| 137 with a `checks:` line | the run was killed by SIGKILL; the line says whether the slice counted an OOM kill | report a kill, not a test failure |
+| 128 + N | interrupted by SIGTERM, SIGINT or SIGHUP (N = 15, 2 or 1) | as for any interrupted command |
+
+**75 is given for any of these**, and every give-up line ends `not run; report it, and do not
+rerun the command without checks`:
+
+- an hour's wait;
+- no `XDG_RUNTIME_DIR`;
+- a runtime directory it cannot make, or refuses: a symlink, not a directory, owned by another
+  user, or writable by group or others;
+- a ticket or a run record it could not write;
+- a module it could not load;
+- a bash older than 5.1.
+
+**64 is given for** an unknown option, a missing command, an empty `--label`, a need that is not
+a whole number or is above 8192 MiB, `--status` with anything else, and `--exclusive` inside a
+heavy run.
+
+**137** is the status of any process killed by SIGKILL, so the `checks:` line marks the gate's
+verdict:
+
+- **an OOM kill counted in the slice's `memory.events`:** killed at the 8G ceiling, journaled
+  `oom-kill`. For an exclusive run the count is `app.slice`'s, shared with every application,
+  and the line says so;
+- **no OOM kill counted:** the line points at `journalctl -u systemd-oomd`, which kills with
+  SIGKILL without counting one.
+
+**128 + N:** while waiting, the ticket is removed; while running, the run is stopped. Both are
+journaled `interrupted`. No other signal is trapped. One that ends a waiter, SIGQUIT for
+example, leaves its ticket for the next caller to remove as stale, and journals nothing.
+
+A command that itself exits 75, 124 or 64 has the same status as the gate. The journal tells
+them apart.
+
+## `checks --status`
+
+It is read-only. It makes no file or directory, takes or waits on no lock, and removes nothing
+stale. It prints five sections, for example:
+
+```
+live runs
+  heavy 'pre-commit run', pid 41210, for 3m, scope checks-41187-912345.scope, needs 1536 MiB
+
+queue, in admission order
+  1. heavy 'cargo test', pid 41355, needs 3000 MiB, waiting: live run: heavy 'pre-commit run', pid 41210, scope checks-41187-912345.scope (for 2m)
+
+windows and holds
+  no windows registered
+  nothing blocks
+
+slice checks.slice
+  cpu.weight 20 (expected 20) ok
+  memory.high 6442450944 (expected 6442450944, 6G) ok
+  memory.max 8589934592 (expected 8589934592, 8G) ok
+  memory.swap.max 2147483648 (expected 2147483648, 2G) ok
+
+memory
+  MemAvailable 9120 MiB, floor 2048 MiB
+```
+
+- **A run whose `checks` was killed** reads `its checks is gone`. A slice populated by a run no
+  record explains is named too.
+- **A ticket nobody has touched for 60 s** is marked `stalled`: its owner is stopped or starved,
+  and the queue passes over it without removing it.
+- **A registered directory that is gone** is named under windows and holds.
+
+It exits 0, or 2 when the runtime, queue or runs directory exists and cannot be read. It then
+says so, and still prints the sections that do not need it.
+
+## The journal
+
+`~/.local/state/checks/journal.tsv` (`XDG_STATE_HOME` moves it) holds one tab-separated line per
+event, with no header line. `checks` makes its directory with mode 0700.
+
+```bash
+tail -n 20 ~/.local/state/checks/journal.tsv | column -t -s $'\t'
+awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call that did not run
+```
+
+| Column | Holds |
+|---|---|
+| `time` | local time, ISO 8601 with the offset |
+| `event` | one of the events below |
+| `kind` | `heavy` or `exclusive` |
+| `label` | the run's label |
+| `checkout` | the name of the nearest directory, from the working directory up, that holds `.git`; else the working directory's own |
+| `pid` | the `checks` process |
+| `need_mib` | the need it was admitted with |
+| `waited_s` | seconds waited, counted poll by poll |
+| `reason` | the last reason it waited on |
+| `exit` | the call's status |
+| `contained` | where the command ran: see below |
+| `run_s` | seconds run, counted poll by poll |
+| `peak_mib` | the scope's `memory.peak`, page cache included; empty when unknown |
+| `leftovers` | how many processes were stopped after the command returned |
+| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale |
+
+- **Events:** `started`, `ended`, `gave-up`, `interrupted`, `nested`, `stale-admission`,
+  `run-limit`, `oom-kill`.
+- **A run that started ends with exactly one** of `ended`, `run-limit`, `oom-kill` or
+  `interrupted`, written last. `leftovers` is empty for the last three, where the whole run was
+  stopped at once.
+- **A `checks` killed with SIGKILL journals nothing.** Its run record is removed once stale.
+- **`contained`** takes one of these values:
+  - `yes`: in `checks.slice`, with the limits `checks` expects;
+  - `limits-mismatch`: the slice's cgroup files differ from the constants in `lib/config.sh`;
+    `detail` holds the values found;
+  - `misplaced`: the run's own cgroup is not its scope in the expected slice; `detail` holds the
+    path found;
+  - `scope`: an exclusive run, in `app.slice`;
+  - `no`: run once in place, uncontained; `detail` holds the reason.
+- **`peak_mib` reads high for a suite that writes build output**, because `memory.peak` counts
+  page cache.
+- **A tab or a newline inside a field becomes a space.** Each line is one write to a file opened
+  for appending, so concurrent calls never mix within a line.
+
+## Windows and holds
+
+A workflow that sometimes needs the machine to itself registers the files that say so. It writes
+a registry file, one per workflow (the code calls it a lane), at
+`~/.config/checks/windows.d/<name>` (`XDG_CONFIG_HOME` moves it):
+
+```
+# a kind and an absolute path on each line; `#` comments and blank lines are ignored
+hold   /home/me/work/plan/HOLD
+window /home/me/work/plan/window.lock
+```
+
+- **A hold** blocks every caller and never expires. A waiter quotes its first line.
+- **A window** blocks every caller too, and a waiter names how long it has been open, from its
+  modification time. There is no holder exemption yet: the workflow that opened a window cannot
+  run its own work through `checks` while it is open.
+- **A file counts as absent** only when its directory exists, can be searched, and does not
+  contain it.
+- **Anything that cannot be told blocks, and says so:** an unreadable file, a directory that
+  cannot be searched, an unparsable line, a registry file that is not a readable regular file,
+  and a registry directory that cannot be read.
+- **A directory that is gone does not block.** Every call and `--status` print a line for it, so
+  a directory that moved does not silently end a workflow's protection.
+- **Registry files are read in name order**, and names starting with `.` are skipped. With no
+  registry directory, nothing is registered, and `--status` says `no windows registered`.
+- **Register a file that means the machine is busy, not every lock a workflow holds.** A lock
+  held while the workflow only waits on something remote, such as a CI run or a deploy, stalls
+  every other caller's suites for as long as it is held.
+
+## A command's need
+
+- **The need** is `--needs-mib`, else a match in `lib/needs.tsv`, else 1536 MiB.
+- **A call is admitted** only when `MemAvailable` is at least 2048 MiB plus its need.
+- **The table** has one line per name, `NAME<TAB>MiB`. Lines starting with `#` are comments.
+- **A command matches** by the basename of its first word, then of its second, after a leading
+  `env` with its options and assignments: `pre-commit run` matches `pre-commit`, and
+  `bash scripts/test-x.sh` matches `test-x.sh`.
+- **A table that cannot be read, or holds a bad line,** is ignored whole, with a line on stderr.
+  Every command then needs 1536 MiB.
+- **`--needs-mib` above 8192 is refused at once with 64.** That is the slice's `MemoryMax`, so a
+  contained run cannot use more. A table row is not checked against that cap.
+- **Measure a new row as anonymous memory**: the process tree's summed `RssAnon`, with a margin.
+  `peak_mib` counts page cache and overstates.
+- **The table is part of the checkout.** Editing it is a local change to the repository.
+
+## Nested calls
+
+- **An admitted run exports `CHECKS_ADMITTED`**: its scope's unit name, or
+  `pid:<pid>:<start time>` for a run in place.
+- **A call that finds it set runs its command at once**, in place, with no ticket and no record,
+  and journals `nested`. It does this only when its own cgroup is inside that scope, or that pid,
+  with that start time, is itself or a live ancestor. That proof stops a value inherited by
+  accident, not one a caller sets on purpose (see the known gaps).
+- **Any other `CHECKS_ADMITTED` is stale**, for example one a shell or a server inherited from a
+  run that has ended. The call journals `stale-admission` and queues as a fresh one.
+- **`--exclusive` nested inside a heavy run is refused with 64.**
+- **Wrapping a script that already calls `checks`** is safe: the inner call is nested and runs
+  in place.
+
+### Replacing a script's own queue
+
+A second queue beside `checks` admits a second heavy run, which is what the one slot exists to
+prevent. Make such a script a shim:
+
+```bash
+exec checks [options] -- "$@"
+```
+
+- **A shim keeps the old script's argument quirks.** If the old script ran its command as
+  `exec "$@"`, a caller's leading `--` was taken as the end of options. The shim must drop it
+  before calling `checks -- "$@"`, or `checks` runs `--` as the command (exit 127).
+- **The old script's own floor and timeouts are gone.** Its callers now give up at 75 after an
+  hour, and a run is stopped after two.
+
+## The slice
+
+| `checks.slice` | Value | Why |
+|---|---|---|
+| `CPUWeight=` | 20 | against the default 100 of `app.slice` and `session.slice`: a suite gets a small share of a busy CPU and all of an idle one |
+| `MemoryHigh=` | 6G | above it the suite is throttled and its own pages are reclaimed first: it slows, and the rest of the desktop keeps its memory |
+| `MemoryMax=` | 8G | a runaway suite is killed inside the slice, never anything outside it |
+| `MemorySwapMax=` | 2G | the suite may spill this far into swap; past it, throttling turns into reclaim and then a kill |
+
+- **The values are sized for a workstation with about 32 GiB of RAM.** On a different machine,
+  change them in both `systemd/checks.slice` and `lib/config.sh`.
+- **Every heavy run compares the slice's cgroup files with `lib/config.sh`.** A slice that does
+  not hold them, such as one with no unit file behind it, is journaled `limits-mismatch`.
+- **Each scope gets** `RuntimeMaxSec=` the run limit plus 300 s, `TimeoutStopSec=10`,
+  `OOMPolicy=kill`, and `--collect`.
+- **There is no `IOWeight=`.** `io.weight` takes effect only under the BFQ scheduler or
+  blk-iocost, and the gate asks for only `cpu` and `memory`.
+- **Never put a dash in a slice name you make for testing.** systemd reads `a-b.slice` as a child
+  of `a.slice`, so a `checks-probe.slice` lands inside `checks.slice`. The gate then sees a run
+  no record explains, and every caller waits behind it.
+
+## When no scope can be made
+
+- **`systemd-run` failed before the inner stage started** (no user bus, systemd below 254, a
+  property it rejects): `checks` prints `no scope ran the command: systemd-run exited N before
+  the in-scope stage started it`, journals `contained=no` with that reason, and runs the
+  command once, in place, uncontained. `systemd-run`'s own error has already reached stderr.
+- **A run in place** leads a process group of its own. It keeps the run limit, the stopping of
+  leftovers, and the handling of interrupts, each applied to that group.
+- **Its only witness is the command's pid.** If `checks` is killed, nothing bounds the run.
+  Waiters still see it, and name it `its checks is gone`.
+- **A scope in the wrong place, or a slice without the limits,** is printed and journaled
+  (`misplaced`, `limits-mismatch`). The command still runs, once, in its scope.
+
+## Limits and known gaps
+
+- **Opt-in, not enforcement.** A caller that does not use `checks` is not gated.
+- **One slot.** A holder exemption for windows, opening and closing windows through `checks`, and
+  a per-call load cap are not built.
+- **Children started through the service manager leave the scope.** A suite's child started with
+  `systemd-run --user` or by D-Bus activation runs outside the run's scope: neither contained nor
+  stopped with it. A `checks` call from such a child is not inside the admitted scope. It reads
+  `CHECKS_ADMITTED` as stale, queues behind the run it is part of, and gives up at 75 after the
+  hour.
+- **A caller can step around the queue through its environment.**
+  - A private `XDG_RUNTIME_DIR` gives a call a queue and a slot of its own.
+  - A private `XDG_CONFIG_HOME`, or `HOME`, gives it an empty window registry.
+  - `CHECKS_TEST_ROOT` naming any existing absolute directory does both, and turns on the other
+    `CHECKS_TEST_*` test seams, including the one that replaces `/proc/meminfo`.
+  - Against the directory variables, only the slice witness still stops such a call, while a
+    heavy run populates `checks.slice`. It can start beside an exclusive run, a run in place, or
+    a run whose scope is not made yet.
+  - The test seams go further. `CHECKS_TEST_USER_CGROUP_DIR` moves the directory the slice
+    witness reads, so a second heavy run can start beside a live one. Inside a scope, the seams
+    can make the placement check pass for a slice without its limits. Such a call journals into
+    its test root, so the real journal holds no line of it.
+  - `CHECKS_ADMITTED` set by hand passes the nesting check in either form: `pid:<pid>:<start
+    time>` naming the caller's own shell, a live ancestor of the call, or the name of a scope the
+    caller started itself as `checks-<n>-<n>.scope` (any `systemd-run --user --scope --unit=…`
+    can). The command runs at once, in place and uncontained, with no ticket and no memory floor,
+    and is journaled only as `nested`. The check stops an admission inherited by accident, not
+    one set on purpose.
+  - Taking the directories from the account is planned for v0.2.0. The seams and the hand-set
+    admission have no fix yet.
+- **An unknown command admitted at 3.5 GiB can grow to the slice's 8G plus 2G of swap** before
+  anything stops it.
+- **A `checks` killed with SIGKILL journals nothing.** systemd stops its scope at the run limit
+  plus 300 s. A run in place is bounded by nothing.
+- **`scripts/test-checks-systemd.sh` is never run through `checks`**, so it is not gated itself.
+  Run it when the machine is quiet.
+
+## Testing
+
+State table: `scripts/test-checks.sh` (151 checks, hermetic). It uses real `flock` and real child
+processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
+`systemd-run` exits 1, and a scope that stays populated while anything it started lives.
+
+- **Every row runs under a fresh `CHECKS_TEST_ROOT`**, so the runtime, state and registry
+  directories, the cgroup files, `/proc/meminfo` and `/proc/self/cgroup` are files in the table's
+  temporary directory. No row reaches the real gate.
+- **Its harness clears `CHECKS_ADMITTED`**, so it gives the same result run directly or through
+  `checks`.
+- **It exits 2 rather than report rows it cannot mean:** as root, under bash below 5.1, with a
+  required tool missing, or when started with SIGINT or SIGQUIT ignored, where its disposition
+  rows would compare two ignored masks. Run it in the foreground.
+- **Its sections:** arguments, settings and labels; the queue; windows and holds; admission and
+  running in place (the floor, the slot, both witnesses, giving up, signals, timers and
+  descriptors, the run limit, leftovers); running in a scope (nesting, never rerunning, the
+  placement check, leftovers, OOM kills); `--status`; and a row that fails when the sentence
+  above does not name the table's total.
+
+**The real check, `scripts/test-checks-systemd.sh` (11 rows), runs against the user manager and
+the kernel's files.** Run it directly, never through `checks`: inside a run it would find
+`checks.slice` populated by the run it is part of, and its calls would wait on that run.
+
+```bash
+systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-systemd.sh
+```
+
+- **It checks:** the slice loaded from its file; a heavy run placed in `checks.slice` with its
+  limits proved, and an exclusive one in `app.slice`; the four limits read back; arguments byte
+  for byte; the caller's signal dispositions; a stop ending a child that ignores SIGTERM; a
+  leftover stopped and counted; a real OOM kill journaled `oom-kill`; and a slice with no unit
+  file reported `limits-mismatch`.
+- **Its calls use a scratch `CHECKS_TEST_ROOT`** for the runtime, state and registry directories,
+  and the real `systemd-run`, slice and cgroup files.
+- **It exits 2 rather than run** with no user manager or no linked slice, with `checks.slice`
+  already populated, as root, under bash below 5.1, with SIGINT or SIGQUIT ignored, with a tool
+  missing, with `MemAvailable` under the gate's floor plus a margin, or when a call touched the
+  real runtime, state or config directory.
+- **It leaves `checks.slice` active**, with its `oom_kill` count one higher.
+
+**`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
+`HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
+
+- **Each table asserts its own row total.** "Could not run" is exit 2, never a pass.
+- **A mutation sweep of your own goes through `checks` one mutant per call**, never as one call
+  around the whole sweep. One call would hold the only slot for the sweep's whole length, and
+  be stopped with 124 at the run limit.

@@ -1,0 +1,270 @@
+# Design
+
+Why `checks` works the way it does, for a reader deciding whether to trust it. How to install,
+call and test it is in [guide.md](guide.md).
+
+## The problem
+
+- **Heavy work arrives in bursts from unrelated callers:** shells, editors and coding agents each
+  start test tables, `pre-commit run --all-files`, compilers and test runners, unprompted.
+- **Memory is what runs out.** When a dozen queued suites start at once, RAM fills, then swap,
+  and every interactive process stalls with them.
+- **A gate local to one project does not see another's work.** Two such queues admit two heavy
+  runs at once.
+- **`nice` does not help.** It orders processes only inside their own cgroup. Only `cpu.weight`
+  yields across cgroups.
+
+`checks` is one gate every project of a user calls. It decides when heavy work may start, and it
+contains what runs, so a suite slows itself down instead of pushing everything else into swap.
+
+**Anti-goals**, each a failure even when everything else works: a call waiting on a lock its own
+ancestor holds; a run that went uncontained while the journal says it was contained; two heavy
+runs at once because a wrapper died and its run did not; a failing suite run twice, or a killed
+one reported as a pass; a gate each caller can reconfigure from its own environment.
+
+**Alternatives.** A slice with no queue lets ten suites thrash inside one memory ceiling, and a
+build machine cannot run suites that inspect the local one. Of existing tools: job queues
+(pueue, task-spooler, nq) are asynchronous or let any caller change the slot count, and none
+admits by live system memory or contains what it runs; GNU parallel `sem` frees its slot when `sem` is
+killed while the job runs on; `batch` gates on load average; systemd 258's slice queue
+(`ConcurrencySoftMax=`) promises no order, dispatches a stopped waiter, makes a nested call wait
+on its own parent, and has no memory admission.
+
+## Interface
+
+```
+checks [--needs-mib N] [--label TEXT] [--] COMMAND [ARGS...]
+checks --exclusive [--needs-mib N] [--label TEXT] [--] COMMAND [ARGS...]
+checks --status
+```
+
+- **Synchronous and transparent, a script on `PATH` with no daemon.** Callers are scripts and
+  agents' shell tools that read output and status inline, and keep no exports between calls.
+
+| Status | Meaning | Why this number |
+|---|---|---|
+| the command's own | it ran | the caller reads it as if `checks` were not there |
+| 75 | not run | `EX_TEMPFAIL`: a caller can tell "refused" from "red" |
+| 124 | stopped at the run limit | as `timeout(1)` reports it |
+| 64 | usage error | `EX_USAGE` |
+| 137, with a `checks:` line | killed by SIGKILL; an OOM kill when the slice counted one | 128 + 9 |
+| 128 + N | interrupted by signal N | the shell's convention |
+
+A command's own 75, 124 or 64 is the same status as the gate's; the journal tells them apart.
+Every give-up line asks the caller not to rerun the command without `checks`, which would put
+back the burst the gate exists to stop.
+
+**Settings are constants, never caller environment.** The floor, the default need, the need cap,
+the wait and run limits and the slice's limits are `readonly` in `lib/config.sh`, since a caller
+that would rather not wait would set a knob if there were one. The only overrides are
+`CHECKS_TEST_*` seams for the tables. **Not yet watertight:** the runtime and registry
+directories follow `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `HOME`, and the seams apply whenever
+`CHECKS_TEST_ROOT` names an existing directory, so a caller can get a private queue and slot,
+and with the seams blind the slice witness. Taking the directories from the account is planned
+for v0.2.0.
+
+## Admission: a queue, then one slot
+
+- **Every call but a nested one writes a ticket**, named by arrival and pid, holding the pid's
+  start time so a reused pid is told apart. A stale ticket is removed by whoever finds it.
+- **A ticket untouched for 60 s is passed over, never removed.** Its owner is stopped or starved,
+  and would otherwise hold the head of the queue while its pid stays valid.
+
+Every 10 s a ticket is admitted when, in this order: no window or hold blocks it; it is next
+(exclusive tickets first, then the oldest); no earlier run is alive; and `MemAvailable` is at
+least the floor plus its need.
+
+**Why live `MemAvailable`, and no load average:** memory is what runs out, and `MemAvailable` is
+the kernel's estimate of what new work can use without swapping. The load average counts tasks
+blocked on I/O, swap-in included: under memory pressure, with many resident processes, it stays
+high, and a load gate would admit nothing. CPU is shared by the slice's weight instead.
+
+**The slot is one lock file, taken by the admitted call itself:**
+- **Nothing holds it while waiting.** `flock -n` is tried only once all four conditions hold, and
+  windows and live runs are checked again under it. Otherwise a waiter at the memory floor would
+  block a measurement that arrived behind it.
+- **Why `flock`:** the kernel releases it when its holder dies, so a killed gate leaves no stale
+  lock. It is per open file description, so a call opening a lock its ancestor holds is refused
+  by that ancestor; nested calls never take it.
+- **The `checks` process holds it for the whole run**, and releases it on exit, after leftovers
+  are stopped. The command, `systemd-run`, `systemctl` and every timer start with its descriptor
+  closed, so nothing a run leaves behind can keep the slot.
+
+**When the gate is killed, the lock goes and the run stays.** The kernel releases the lock of a
+`checks` killed by SIGKILL or the OOM killer, while its run keeps going. Two witnesses outlive it:
+- **the run record:** alive while the run's child lives with its start time, or its scope reads
+  `populated 1`. It is the only witness of an exclusive run, whose `app.slice` is always
+  populated, and of a run in place, which has no scope;
+- **`checks.slice/cgroup.events` reading `populated 1` with no live record to explain it:** a
+  heavy run whose record is gone, or was written where this call does not look. A witness file
+  that cannot be read blocks.
+
+**Waiting is counted poll by poll**, each poll clamped to between 0 and three intervals. On the
+wall clock alone, every waiter would give up on waking from a long suspend. As the sum of the
+sleeps alone, the loop's own work on a thrashing machine would go uncounted.
+
+**A waiter's timer holds none of the caller's descriptors.** Otherwise a caller reading through a
+pipe would wait for an orphaned timer, and a killed `checks` would keep the slot until its timer
+ended. Polling is cheap: measured on one workstation, about 38 ms of CPU per poll for one waiter,
+and 0.06 of a core for twenty.
+
+## A command's need
+
+- **`--needs-mib`, else a seed table, else 1536 MiB.** The table matches the basename of the
+  first word, then of the second, after a leading `env`.
+- **A need above 8192 MiB is refused with 64.** That is the slice's `MemoryMax`: a contained run
+  cannot use more, and a call waiting for memory the machine rarely has would hold the head of
+  the queue for an hour.
+- **The need is not learned from past runs.** `memory.peak` counts page cache: a scope that wrote
+  and read a 64 MiB file peaked at 68 MiB with no anonymous memory (measured). A suite that
+  writes build output records a peak near `MemoryHigh`, and its next call would need about 8 GiB
+  free, give up hourly, and hold the head of the queue meanwhile.
+- **The gap this leaves:** an unknown command admitted at 3.5 GiB can grow to 8G plus 2G of swap
+  before anything stops it. A per-run `MemoryHigh` from the need would close it, at the cost of
+  throttling every underestimated run.
+
+## Windows and holds
+
+A workflow sometimes needs the machine for a measured run, and others used to keep away by
+convention only. Windows and holds make that mechanical.
+
+- **Registered, not hard-coded.** Each workflow lists its files in a registry file of its own (the
+  code calls it a lane). `checks` carries no workflow's path.
+- **A hold** is free text with no holder. It blocks every caller and never expires.
+- **A window** is a lock a workflow raises for a measurement. For now it blocks every caller, its
+  holder included.
+- **Doubt blocks.** A file is absent only when its directory exists, can be searched and lacks
+  it. Reading doubt as absence would let a broken entry end a protection without a word.
+- **A directory that is gone does not block, and is printed on every call.** Blocking would stop
+  every caller for good; silence would end the protection when a directory moves.
+- **Not built, a holder exemption:** from its own window and containment only, still queueing as
+  `--exclusive` does, with windows opened through `checks` so none is raised over a running suite.
+
+## Running, stopping, and bounding a run
+
+- **Every run has a record**, written before it starts, naming its scope's unit and cgroup
+  directory. A `checks` killed at that moment still leaves a witness. If the record cannot be
+  written, the call exits 75.
+- **The outer stage asks for a transient scope:**
+  ```
+  systemd-run --user --scope --quiet --collect --expand-environment=no \
+      --description='checks: <label>' --slice=<checks.slice | app.slice> \
+      --unit=checks-<pid>-<starttime> \
+      -p RuntimeMaxSec=<run limit + 300 s> -p TimeoutStopSec=10 -p OOMPolicy=kill \
+      -- checks --in-scope <record> -- COMMAND [ARGS...]
+  ```
+  Without `--expand-environment=no`, `systemd-run` expands `$NAME` and `$$` in the command's
+  words. Without `--description`, systemd writes the whole command line to the user journal.
+- **The inner stage proves placement.** It first writes `started` to a file of its own, then reads
+  `/proc/self/cgroup` and, for a heavy run, the slice's four limit files. A mismatch is printed
+  and journaled, and the command still runs. It sets no trap, so a stop or a kill ends it with
+  the command, and a killed run never writes a passing status.
+
+**Why it never reruns a command.** `systemd-run --scope` exits 1 both when it cannot make the
+scope and when the command exits 1, so its status cannot say whether the command ran. The
+`started` file can. Without it, the outer stage runs the command once, in place, uncontained,
+and journals `contained=no`. With it, the status is the command's own. A retry would double a
+failing suite's cost, and could turn a flaky failure into a pass or repeat a side effect.
+
+- **The command starts as the caller started it.** A background child of a non-interactive bash
+  starts with SIGINT and SIGQUIT ignored, which survives `exec`. The child restores both, and
+  its stdin is passed explicitly.
+- **What a run leaves behind is stopped.** A daemon a suite started would keep `checks.slice`
+  populated and block every later run until the run limit. The outer stage counts what is left,
+  stops the scope, and only then releases the slot.
+- **OOM kills are read from outside the scope**, since `OOMPolicy=kill` takes the inner stage too:
+  a 137 with no exit written, while the slice's `oom_kill` count rose.
+- **The run limit is the outer stage's.** At two hours it stops the scope and exits 124. A hung
+  suite would otherwise hold the only slot, and between `MemoryHigh` and `MemoryMax` a workload
+  of anonymous memory crawls rather than dies. `RuntimeMaxSec=`, 300 s later, is the backstop
+  for a `checks` that was killed; nothing journals that end.
+- **Signals.** The outer stage waits on the command and a timer together (`wait -n`), since bash
+  runs no trap while a foreground child runs.
+- **A run in place**, the fallback, has only its pid as a witness: if its `checks` is killed,
+  nothing bounds it.
+- **Known limit:** children started through the service manager (`systemd-run --user`, D-Bus
+  activation) run outside the scope, neither contained nor stopped with it.
+
+## Containment
+
+- **Why a scope in a capped slice:** a suite inherits its caller's cgroup. A scope moves it under
+  a slice whose weight and limits apply to it alone, and the caller's siblings keep their share.
+- **Why prove it from the kernel's files:** `systemd-run --slice=NAME` with no unit file creates
+  a slice with no limits, exits 0, and reports it loaded. Only the cgroup files tell.
+
+| `checks.slice` | Value | Effect |
+|---|---|---|
+| `CPUWeight=` | 20 | against 100 for `app.slice` and `session.slice`: a small share of a busy CPU, all of an idle one |
+| `MemoryHigh=` | 6G | above it the suite is throttled, its own pages reclaimed first |
+| `MemoryMax=` | 8G | a runaway suite is killed inside the slice, never anything outside it |
+| `MemorySwapMax=` | 2G | past it, throttling turns into reclaim and then a kill, instead of filling swap |
+
+- There is no `IOWeight=`: `io.weight` takes effect only under BFQ or blk-iocost.
+- The unit file and `lib/config.sh` both hold the values, and every heavy run compares the
+  kernel's files with the constants.
+
+**Exclusive runs get a scope of their own in `app.slice`.** A scope gives a measurement a witness,
+a run limit that holds if `checks` is killed, and a way to stop what it leaves behind. Outside
+`checks.slice`, a weight of 20 cannot spoil it and `MemoryMax` cannot kill it. The cost: its
+numbers are not comparable with ones taken elsewhere, so the journal marks it `scope`.
+
+## Nested calls
+
+A suite calls a suite, and a script that calls `checks` gets wrapped in it. Without nesting, the
+inner call would wait on its own run until it gave up.
+
+- **An admitted run exports `CHECKS_ADMITTED`:** its scope's unit, or `pid:<pid>:<start time>`
+  for a run in place.
+- **A call honours it, running at once and in place, only when it can prove it:** its own cgroup
+  is inside that scope, or that pid, with that start time, is itself or a live ancestor. A shell
+  or a server started under an earlier run inherits the variable, and trusted blindly it would
+  skip the gate for good. **Not yet watertight:** a caller that sets the variable on purpose
+  passes the proof in either form, naming its own shell, an ancestor, or a scope it started
+  itself under a `checks-<n>-<n>.scope` name, and runs at once.
+- **`--exclusive` inside a heavy run is refused with 64:** it would measure the throttle.
+- **`checks` never takes another gate's lock**, which its own ancestor might hold.
+
+## Observability
+
+- **The journal** has one tab-separated line per event. Every run that started ends with exactly
+  one end event, written last.
+- **The label, never the command line**, which can carry secrets in assignments, flags and URLs.
+- **`contained` comes from the inner stage's proof**, not from `systemd-run`'s status.
+- **`peak_mib` is recorded though it overstates:** it is what the slice's values are tuned from.
+- **`--status` is read-only.** It makes no file, takes no lock and removes nothing stale, so it
+  cannot change what it reports.
+
+## Testing
+
+- **A hermetic table** drives the real script through the `CHECKS_TEST_*` seams, with real
+  `flock` and real child processes. Its `systemd-run` stub models both exit-1 cases and a scope
+  that stays populated while anything it started lives, both probed on a real user manager.
+- **A real table** checks what only a real user manager can show: placement, limits read back,
+  unexpanded words, dispositions, stops, leftovers, a real OOM kill, a slice with no unit file.
+- **"Could not run" is exit 2, never a pass,** and each table asserts its own row total.
+- **Mutation sweeps,** run before 0.1.0 with a harness that is not in this repository: 39 mutants
+  of the code, the guide and the table, put in one at a time, each failed at least one row of the
+  hermetic table. Among them were the slot tried while waiting, `started` ignored, either witness ignored, the ancestry
+  check skipped, leftovers left running, a trap in the inner stage, and a timer holding the
+  caller's descriptors.
+
+## Decided
+
+- **One slot.** Decided 2026-11-30: memory is what runs out. `SLOTS` is a named constant, but
+  nothing reads it yet: the one lock file is the slot, and more slots need new admission code.
+- **6G high, 8G max, 2G of swap, weight 20.** Decided 2026-11-30: containment ships with the
+  gate, and the journal's peaks tune the values.
+- **A floor of 2048 MiB, and 1536 MiB for an unknown command.** Decided 2026-11-30: on the machine
+  it was built for, with about 7.6 GiB available at best while busy, 3.5 GiB admits ordinary
+  compiler and test-runner calls, where 4096 plus 4096 would have turned most into give-ups.
+- **No learned need; an exclusive run in its own scope; time counted poll by poll.** Decided
+  2026-11-30, for the reasons in the sections above.
+- **A run limit of two hours.** Decided 2026-12-02, up from one: a full suite on the machine it
+  was built for took 24 to 38 minutes on CI runners and runs slower at weight 20 on a busy machine. A per-call limit was
+  rejected: a caller may not widen its own gate. The cost: a hung run holds the slot for two
+  hours, while its waiters give up after one.
+- **A scope is described by its label**, never its command line. Decided 2026-12-02.
+
+**Asked for, not built:** the holder exemption, windows opened through `checks`, a per-call load
+cap that can only tighten, a need learned from anonymous memory, a per-run `MemoryHigh`,
+admission by memory pressure, more than one slot, offloading to a build machine.

@@ -1,0 +1,110 @@
+# checks-gate
+
+One gate for heavy check suites, shared by every shell of one user. Each `checks` call waits its
+turn, then runs its command contained in a capped systemd slice, so suites started in parallel
+stop starving each other and the desktop.
+
+```bash
+checks -- pytest -q
+checks --needs-mib 3000 -- npm test
+checks --status
+```
+
+It is for a workstation where several shells, editors or coding agents start test suites,
+linters and builds at the same time, and memory is what runs out. The queue and the slice
+belong to one user: another user's calls have their own.
+
+## What it promises
+
+- **Containment is proved, not assumed.** Every run is a transient scope in `checks.slice`
+  (`CPUWeight=20`, `MemoryHigh=6G`, `MemoryMax=8G`, `MemorySwapMax=2G`). The run reads its own
+  cgroup and the slice's limits back from the kernel's files, and the journal says
+  `contained=yes` only when both are what they should be.
+- **The slot outlives the gate.** A run is admitted only when no earlier run is alive, and two
+  things say so: the run records, and the slice's own `populated` state. A `checks` killed with
+  SIGKILL does not free the machine while the command it started still runs.
+- **A command is never run twice.** When no scope can be made, the command runs once, in place,
+  uncontained, and the journal and the caller are told.
+
+## How a call is admitted
+
+- **A queue, first come first served.** An `--exclusive` call (a measurement that wants the
+  machine to itself) goes ahead of heavy ones.
+- **One run at a time.**
+- **Live free memory.** MemAvailable must be at least 2048 MiB plus the command's need:
+  `--needs-mib`, else a row of the needs table, else 1536 MiB.
+- **Windows and holds.** A workflow can register files that mean "I have the machine"; while one
+  exists, nothing is admitted.
+
+A call that waits more than an hour gives up with 75 and runs nothing.
+
+## Exit statuses
+
+| status | meaning | what a caller does |
+|---|---|---|
+| the command's own | the command ran | read it as usual |
+| 75 | not run | report it; do not rerun the command without `checks` |
+| 124 | stopped at the run limit (two hours) | treat as a failure, not a flaky test |
+| 137, with a `checks:` line | the run was killed by SIGKILL | report a kill, not a test failure; the line says whether the slice counted an OOM kill |
+| 64 | usage error | fix the call |
+| 128 + N | `checks` itself was interrupted by SIGTERM, SIGINT or SIGHUP | as for any interrupted command |
+
+## Requirements
+
+- Linux with cgroup v2.
+- A systemd **user manager**, version 254 or later, with `cpu` and `memory` delegated to it
+  (`Delegate=` on `user@.service`; recent distributions do this by default).
+- Kernel 5.19 or later for the peak memory the journal records; on an older one that column
+  is empty.
+- bash 5.1 or later; `flock` and `setsid` (util-linux), `pgrep` (procps), and coreutils.
+
+## Install
+
+```bash
+git clone https://github.com/ZviBaratz/checks-gate.git
+cd checks-gate
+./install.sh          # links ~/.local/bin/checks and ~/.config/systemd/user/checks.slice
+./install.sh --check  # reports what is in place, changes nothing
+```
+
+`install.sh` makes links into the checkout, never copies, and never enables or starts anything:
+the slice starts with the first run's scope. `./install.sh --remove` takes the links away.
+
+## What it is not
+
+- **Not enforcement.** It gates only what is run through it. A command started without
+  `checks` is not queued, throttled or counted.
+- **Not a job scheduler.** It runs one command in the foreground, with its output and status
+  passed through, and has no background jobs, no retries and no remote execution.
+- **Not a boundary.** A child the command starts through the service manager (a `systemd-run`
+  of its own, a D-Bus-activated service) leaves the scope. And a caller can step around the
+  queue on purpose: through its own environment (`XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`, `HOME`,
+  or the test seams' `CHECKS_TEST_ROOT`), or by setting `CHECKS_ADMITTED` to name its own
+  shell or a scope it started itself, which makes the call a nested one that runs at once. The
+  guide lists what each does and what is planned.
+
+## Status
+
+0.1.0 is the gate as it was built and run on one machine. Its limits, the memory floor and the
+needs table are that machine's, written as constants. 0.2.0 is planned to make them
+configurable, without any setting a caller could change from its own environment.
+
+## Documentation
+
+- [docs/guide.md](docs/guide.md): using and operating it — options, the journal, windows and
+  holds, the needs table, nesting, the fallback, and the known gaps.
+- [docs/design.md](docs/design.md): why it is built this way.
+- [SECURITY.md](SECURITY.md): reporting a way around the gate.
+
+## Testing
+
+```bash
+bash scripts/test-checks.sh      # hermetic: stubs systemd-run and systemctl
+bash scripts/test-install.sh     # hermetic
+# Against the real user manager. Run it directly, never through checks:
+systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-systemd.sh
+```
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

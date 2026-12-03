@@ -1,0 +1,50 @@
+# systemd/checks.slice
+# ====================
+# The cgroup every heavy run of `checks` (bin/checks) runs in: each run is a
+# transient scope in this slice, made by `systemd-run --user --scope
+# --slice=checks.slice`, and one run at a time is admitted. A USER unit, linked to
+# ~/.config/systemd/user/ by install.sh and loaded by the daemon-reload it runs.
+# Nothing enables or starts it: the first run's scope starts it.
+#
+# A top-level slice of the user manager, beside app.slice (desktop apps, and
+# whatever else the user starts) and session.slice (the shell), so its weight
+# and memory limits are compared with theirs — and no dash in its name: systemd
+# reads `a-b.slice` as a child of `a.slice`.
+#
+# Why CPUWeight=20. Against 100 for app.slice and session.slice (30 for
+# background.slice), a suite gets a small share of a contended CPU and all of an
+# idle one: a weight only matters while something else wants the core. Run in
+# place, a suite takes its share out of whatever slice its caller is in; here,
+# the caller's slice keeps it.
+#
+# No IOWeight=: io.weight is enforced only by the BFQ scheduler or blk-iocost.
+# On a disk that runs the `none` scheduler, as many NVMe disks do, it is inert.
+#
+# The three memory values. They bound a suite, never anything else:
+#   * MemoryHigh=6G — above it the suite is throttled and reclaimed, its own
+#     pages first: it slows, and everything else keeps its pages.
+#   * MemoryMax=8G — a runaway suite is killed INSIDE the slice, never anything
+#     outside it. `checks --needs-mib` is capped at the same 8192 MiB: a
+#     contained run cannot use more.
+#   * MemorySwapMax=2G — the suite's pages may spill this far into swap; past
+#     it, throttling turns into reclaim and, at MemoryMax=, a kill, instead of
+#     filling a swap device (or a zram) that is already full.
+#
+# An EXCLUSIVE run (`checks --exclusive`, a measurement) does not come here: it
+# runs in a scope of its own in app.slice, with neither the throttle nor the
+# ceiling, since it wants the machine to itself.
+#
+# These four values are also constants in lib/config.sh, which every run
+# compares with this slice's cgroup files: a slice that does not hold them is
+# journaled `contained=limits-mismatch`. Change both together; the journal's
+# recorded peaks are what to tune them by. The design and its reasoning:
+# docs/design.md, "Containment".
+
+[Unit]
+Description=Heavy check suites (checks): yield CPU and memory to everything else
+
+[Slice]
+CPUWeight=20
+MemoryHigh=6G
+MemoryMax=8G
+MemorySwapMax=2G
