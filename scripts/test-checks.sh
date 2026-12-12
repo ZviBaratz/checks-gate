@@ -128,6 +128,8 @@ source "$CHECKS_LIB_DIR/queue.sh"
 source "$CHECKS_LIB_DIR/windows.sh"
 # shellcheck source=SCRIPTDIR/../lib/needs.sh
 source "$CHECKS_LIB_DIR/needs.sh"
+# shellcheck source=SCRIPTDIR/../lib/starvation.sh
+source "$CHECKS_LIB_DIR/starvation.sh"
 
 # --- the harness: reused by every section -------------------------------------
 # The values the slice fixture holds are written down here, not read from the
@@ -156,8 +158,9 @@ readonly EXPECTED_JOURNAL_COLUMNS=(time event kind label checkout pid need_mib w
 # It holds runtime/ (the XDG_RUNTIME_DIR the command makes checks/ in, 0700 as
 # /run/user/UID is), state/ (the journal's directory) and windows.d/; cgroup/ as
 # the user manager's cgroup directory, with checks.slice/ (cgroup.events
-# `populated 0`, memory.events `oom_kill 0`, and cpu.weight, memory.high,
-# memory.max and memory.swap.max at the expected values) and app.slice/
+# `populated 0`, memory.events `oom_kill 0`, cpu.weight, memory.high,
+# memory.max and memory.swap.max at the expected values, and memory.current and
+# memory.swap.current at 0 until set_slice_use changes them) and app.slice/
 # (cgroup.events `populated 1`, memory.events `oom_kill 0`); meminfo, its
 # MemAvailable at DEFAULT_AVAILABLE_MIB until set_available_mib changes it; and
 # self_cgroup, naming a scope in app.slice as a session's would. It first
@@ -181,6 +184,8 @@ newroot() {
         printf '%s\n' "$EXPECTED_SLICE_MEMORY_HIGH_BYTES" >"$slice_dir/memory.high" &&
         printf '%s\n' "$EXPECTED_SLICE_MEMORY_MAX_BYTES" >"$slice_dir/memory.max" &&
         printf '%s\n' "$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES" >"$slice_dir/memory.swap.max" &&
+        printf '0\n' >"$slice_dir/memory.current" &&
+        printf '0\n' >"$slice_dir/memory.swap.current" &&
         printf 'populated 1\n' >"$app_slice_dir/cgroup.events" &&
         printf 'oom_kill 0\n' >"$app_slice_dir/memory.events"
     } || cannot_run "writing the cgroup fixture under $ROOT"
@@ -456,14 +461,15 @@ COMMAND
 # newroot points CHECKS_TEST_SYSTEMD_RUN and CHECKS_TEST_SYSTEMCTL at these, so
 # every call through a scope runs against them, under the row's root. They
 # model what the outer stage reads: the scope's cgroup directory in its slice
-# (cgroup.events, memory.peak, cgroup.procs), the slice's memory.events, and
+# (cgroup.events, memory.peak, memory.pressure, cgroup.procs), the slice's memory.events, and
 # SELF_CGROUP for the inner stage. A scope's processes are modelled by a
 # process group (the inner stage starts under setsid), named in the scope's
 # stub_group. Every place that sees that group empty sets the scope's
 # cgroup.events to `populated 0` there and then, and the slice's when no other
 # scope in it is populated, as the kernel does. Switches, read from
 # the row's environment: STUB_SCOPE_FAIL, STUB_BREAK_INNER, STUB_RECORD_FORMAT,
-# STUB_WRONG_SLICE, STUB_OOM_KILL, STUB_SIGKILL, STUB_STOP_DELAY_S.
+# STUB_WRONG_SLICE, STUB_OOM_KILL, STUB_SIGKILL, STUB_STOP_DELAY_S,
+# STUB_FULL_AVG60, STUB_RUN_SWAP_BYTES, STUB_STOP_FAIL.
 #
 # scope-stub-lib.sh — what both stubs share: the log, finding a scope by its
 # unit, a group's emptiness, and marking a scope emptied.
@@ -531,8 +537,10 @@ STUB
 # (stub_expand_words). Otherwise: STUB_RECORD_FORMAT=N rewrites
 # the run record's format, and STUB_BREAK_INNER=1 makes <record>.inner a
 # directory, before anything starts. It makes the scope's directory in its
-# slice (cgroup.events `populated 1`, memory.peak 536870912, cgroup.procs
-# empty), points SELF_CGROUP at it (at background.slice instead with
+# slice (cgroup.events `populated 1`, memory.peak 536870912, memory.pressure
+# with STUB_FULL_AVG60, default 0.00, as its `full avg60` and 99.00 as every
+# other average, so a reading of the wrong one shows, memory.swap.current
+# STUB_RUN_SWAP_BYTES, default 0, cgroup.procs empty), points SELF_CGROUP at it (at background.slice instead with
 # STUB_WRONG_SLICE=1), and marks the heavy slice populated. It starts the inner
 # stage as its child, under setsid, with the dispositions and stdin it was
 # given, so the rows through it test checks and not the stub, and writes that
@@ -550,6 +558,7 @@ set -u
 # shellcheck source=/dev/null
 source "${BASH_SOURCE[0]%/*}/scope-stub-lib.sh" || exit 2
 readonly STUB_MEMORY_PEAK_BYTES=536870912
+readonly STUB_OTHER_AVERAGE=99.00
 readonly MISPLACED_SLICE_NAME=background.slice
 # A watcher outliving this has lost its run: it gives up.
 readonly WATCH_LIMIT_S=120
@@ -693,6 +702,10 @@ placed_slice_name=$slice_name
     mkdir -p -- "$scope_dir" &&
     printf '%s\n' "$POPULATED_LINE" >"$scope_dir/cgroup.events" &&
     printf '%s\n' "$STUB_MEMORY_PEAK_BYTES" >"$scope_dir/memory.peak" &&
+    printf 'some avg10=%s avg60=%s avg300=%s total=1\nfull avg10=%s avg60=%s avg300=%s total=1\n' \
+        "$STUB_OTHER_AVERAGE" "$STUB_OTHER_AVERAGE" "$STUB_OTHER_AVERAGE" \
+        "$STUB_OTHER_AVERAGE" "${STUB_FULL_AVG60:-0.00}" "$STUB_OTHER_AVERAGE" >"$scope_dir/memory.pressure" &&
+    printf '%s\n' "${STUB_RUN_SWAP_BYTES:-0}" >"$scope_dir/memory.swap.current" &&
     : >"$scope_dir/cgroup.procs" &&
     printf '0::/user.slice/user-%s.slice/user@%s.service/%s/%s.scope\n' \
         "$UID" "$UID" "$placed_slice_name" "$unit_name" >"$CHECKS_TEST_SELF_CGROUP"
@@ -720,7 +733,8 @@ STUB
 # is "not loaded": exit 5, saying so on stderr, as systemd does once --collect
 # has removed it. Otherwise it waits STUB_STOP_DELAY_S (default 0), sends
 # SIGTERM to the group, SIGKILL after SCOPE_STOP_TIMEOUT_S (10), and returns 0
-# once the group is empty, marking the scope emptied.
+# once the group is empty, marking the scope emptied. With STUB_STOP_FAIL=1 it
+# stops nothing and exits 1, as systemctl does when the manager refuses.
 SYSTEMCTL_STUB=$(write_harness_command systemctl <<'STUB'
 #!/usr/bin/env bash
 set -u
@@ -736,6 +750,10 @@ if [[ ${1-} != --user || ${2-} != stop || -z ${3-} ]]; then
     exit 2
 fi
 unit_name=$3
+if [[ ${STUB_STOP_FAIL-} == 1 ]]; then
+    printf 'Failed to stop %s: the stub was told to fail (STUB_STOP_FAIL=1)\n' "$unit_name" >&2
+    exit 1
+fi
 # not_loaded — says the unit is not loaded and exits 5, as systemctl does.
 not_loaded() {
     printf 'Failed to stop %s: Unit %s not loaded.\n' "$unit_name" "$unit_name" >&2
@@ -1314,6 +1332,11 @@ plant_record() {
 # them (hidden names are not counted).
 entry_count() {
     compgen -G "$1/*" | wc -l
+}
+# run_record_count — prints how many run records RUNS_DIR holds, without the
+# inner stage's .inner file that can stand beside each.
+run_record_count() {
+    compgen -G "$RUNS_DIR/*" | grep -cE '/[0-9]+-[0-9]+$'
 }
 # pid_is_gone PID — succeeds when PID no longer runs: it is gone, or a zombie.
 pid_is_gone() {
@@ -2126,6 +2149,257 @@ rc=$(run_checks -- "$MISSING_COMMAND")
 check "a missing command exits 127 once and is not rerun" \
       "$rc:$(logged_count systemd-run):$(journal_has 'contained=no'):$(grep -c 'not found' "$T/out")" "127:1:0:1"
 
+# --- a run starved of memory ----------------------------------------------------
+section "a run starved of memory"
+
+# What checks.slice read during the run that held the queue for 66 minutes on
+# 2026-12-08: at MemoryHigh, with MemorySwapMax used up, of which the run's own
+# peak was 1.2G. The pressure is the whole machine's at 21:50 that evening: the
+# run's own was read only once, as an avg300 (12.71).
+readonly STARVED_CASE_MEMORY_BYTES=6443405312
+readonly STARVED_CASE_SWAP_BYTES=2147344384
+readonly STARVED_CASE_RUN_SWAP_BYTES=1288490188
+readonly STARVED_CASE_FULL_AVG60=12.88
+# The machine's pressure, rounded up, during the healthy run of 2026-12-09: it
+# reached both limits, ran for 1 h 53 min and passed.
+readonly HEALTHY_CASE_FULL_AVG60=0.20
+# The least that counts as at each limit, 98% of it rounded up to a byte, and
+# the least stall that counts; each less one step does not.
+readonly LEAST_STARVED_MEMORY_BYTES=6313601926
+readonly LEAST_STARVED_SWAP_BYTES=2104533976
+readonly LEAST_STARVED_FULL_AVG60=3.00
+readonly MOST_HEALTHY_FULL_AVG60=2.99
+# Ten minutes, written down here for the same reason as the slice values.
+readonly EXPECTED_MAX_STARVED_MS=600000
+readonly ROW_STARVED_LIMIT_S=1
+# A healthy run here outlasts ROW_STARVED_LIMIT_S by several polls.
+readonly OUTLASTS_STARVED_LIMIT_S=2.5
+# How long a run that must be stopped as starved would last if it were not: far
+# past ROW_STARVED_LIMIT_S, and short, so that a broken rule fails these rows
+# without holding the caller's slot for minutes.
+readonly UNSTOPPED_STARVED_RUN_S=15
+# systemctl's status for a unit that is not loaded, as the stub returns it.
+readonly UNIT_NOT_LOADED_STATUS=5
+# A starved run here ends long before this limit.
+readonly WIDE_STARVED_LIMIT_S=60
+readonly ONE_POLL_MS=200
+
+# set_slice_use MEMORY_BYTES SWAP_BYTES — rewrites what the root's checks.slice
+# uses.
+set_slice_use() {
+    local slice_dir="$ROOT/cgroup/$CONTAINED_SLICE_NAME"
+    {
+        printf '%s\n' "$1" >"$slice_dir/memory.current" &&
+        printf '%s\n' "$2" >"$slice_dir/memory.swap.current"
+    } || cannot_run "writing the use of $slice_dir"
+}
+# modelled_scope_root — scope_root, with MODELLED_SCOPE_DIR a scope of its own in
+# checks.slice, for the rows that call starvation.sh in this shell.
+modelled_scope_root() {
+    scope_root
+    MODELLED_SCOPE_DIR="$ROOT/cgroup/$CONTAINED_SLICE_NAME/$ADMITTED_UNIT"
+    mkdir "$MODELLED_SCOPE_DIR" || cannot_run "making $MODELLED_SCOPE_DIR"
+}
+# set_full_avg60 PERCENT — writes the modelled scope's memory.pressure, with
+# PERCENT as its `full avg60` and every other average 99.00.
+set_full_avg60() {
+    printf 'some avg10=99.00 avg60=99.00 avg300=99.00 total=1\nfull avg10=99.00 avg60=%s avg300=99.00 total=1\n' \
+        "$1" >"$MODELLED_SCOPE_DIR/memory.pressure" || cannot_run "writing $MODELLED_SCOPE_DIR/memory.pressure"
+}
+# starved_or_not — prints `starved` when run_is_starved says so of the modelled
+# scope, else `not`; then anything it wrote to stderr.
+starved_or_not() {
+    if run_is_starved "$MODELLED_SCOPE_DIR" 2>"$T/starved_err"; then printf starved; else printf not; fi
+    cat "$T/starved_err"
+}
+# modelled_state MEMORY_BYTES SWAP_BYTES FULL_AVG60 — starved_or_not, once the
+# model reads these.
+modelled_state() {
+    set_slice_use "$1" "$2"
+    set_full_avg60 "$3"
+    starved_or_not
+}
+# starved_detail — prints the journal's last `detail`, the seconds in its
+# `starved_s` (at least one) as N.
+starved_detail() {
+    journal_field detail | sed -E 's/starved_s=[1-9][0-9]*\.[0-9]{3}$/starved_s=N/'
+}
+# starved_run_root — scope_root, with the slice and the scope of every run in it
+# reading as on 2026-12-08, and a short limit on how long a run may starve.
+starved_run_root() {
+    scope_root
+    set_slice_use "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES"
+    export STUB_FULL_AVG60=$STARVED_CASE_FULL_AVG60
+    export STUB_RUN_SWAP_BYTES=$STARVED_CASE_RUN_SWAP_BYTES
+    export CHECKS_TEST_MAX_STARVED_S=$ROW_STARVED_LIMIT_S
+}
+
+# The state table of one poll.
+modelled_scope_root
+check "at the limit, swap full and stalled, as on 2026-12-08: starved" \
+      "$(modelled_state "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES" "$STARVED_CASE_FULL_AVG60")" starved
+check "exactly at all three thresholds: starved" \
+      "$(modelled_state "$LEAST_STARVED_MEMORY_BYTES" "$LEAST_STARVED_SWAP_BYTES" "$LEAST_STARVED_FULL_AVG60")" starved
+check "at the limit and stalled, with swap free, or a byte under its threshold: not starved" \
+      "$(modelled_state "$STARVED_CASE_MEMORY_BYTES" 0 "$STARVED_CASE_FULL_AVG60"):$(
+         modelled_state "$STARVED_CASE_MEMORY_BYTES" "$(( LEAST_STARVED_SWAP_BYTES - 1 ))" "$STARVED_CASE_FULL_AVG60")" \
+      "not:not"
+check "below the limit, or a byte under its threshold, with swap full and stalled: not starved" \
+      "$(modelled_state 0 "$STARVED_CASE_SWAP_BYTES" "$STARVED_CASE_FULL_AVG60"):$(
+         modelled_state "$(( LEAST_STARVED_MEMORY_BYTES - 1 ))" "$STARVED_CASE_SWAP_BYTES" "$STARVED_CASE_FULL_AVG60")" \
+      "not:not"
+check "at both limits but hardly stalled, as on 2026-12-09, or just under the threshold: not starved" \
+      "$(modelled_state "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES" "$HEALTHY_CASE_FULL_AVG60"):$(
+         modelled_state "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES" "$MOST_HEALTHY_FULL_AVG60")" \
+      "not:not"
+
+# The limits come from the slice itself, so one without them starves nothing.
+set_slice_limits max "$EXPECTED_SLICE_MEMORY_MAX_BYTES" "$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES" "$EXPECTED_SLICE_CPU_WEIGHT"
+no_memory_limit_state=$(modelled_state "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES" "$STARVED_CASE_FULL_AVG60")
+set_slice_limits "$EXPECTED_SLICE_MEMORY_HIGH_BYTES" "$EXPECTED_SLICE_MEMORY_MAX_BYTES" max "$EXPECTED_SLICE_CPU_WEIGHT"
+no_swap_limit_state=$(modelled_state "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES" "$STARVED_CASE_FULL_AVG60")
+check "a slice with no memory.high, or no memory.swap.max: not starved" \
+      "$no_memory_limit_state:$no_swap_limit_state" "not:not"
+set_slice_limits "$EXPECTED_SLICE_MEMORY_HIGH_BYTES" "$EXPECTED_SLICE_MEMORY_MAX_BYTES" 0 "$EXPECTED_SLICE_CPU_WEIGHT"
+check "a slice allowed no swap has used up what it has: at the limit and stalled, starved" \
+      "$(modelled_state "$STARVED_CASE_MEMORY_BYTES" 0 "$STARVED_CASE_FULL_AVG60")" starved
+
+# Doubt never stops a run: each file in turn is missing, then the pressure is
+# one no kernel writes. Nothing is printed: it would repeat at every poll.
+modelled_scope_root
+states_in_doubt=''
+for doubtful_file in "$ROOT/cgroup/$CONTAINED_SLICE_NAME"/memory.{current,high,swap.current,swap.max} \
+                     "$MODELLED_SCOPE_DIR/memory.pressure"; do
+    set_slice_limits "$EXPECTED_SLICE_MEMORY_HIGH_BYTES" "$EXPECTED_SLICE_MEMORY_MAX_BYTES" \
+                     "$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES" "$EXPECTED_SLICE_CPU_WEIGHT"
+    set_slice_use "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES"
+    set_full_avg60 "$STARVED_CASE_FULL_AVG60"
+    rm "$doubtful_file" || cannot_run "removing $doubtful_file"
+    states_in_doubt+="$(starved_or_not):"
+done
+check "a file that cannot be read, or a pressure that cannot be parsed: not starved, and nothing printed" \
+      "$states_in_doubt$(modelled_state "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES" lots)" \
+      "not:not:not:not:not:not"
+
+# The run's own share of the swap is told, and decides nothing.
+modelled_scope_root
+set_slice_use "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES"
+set_full_avg60 "$STARVED_CASE_FULL_AVG60"
+run_is_starved "$MODELLED_SCOPE_DIR"
+check "a run whose own swap cannot be read is starved all the same, and its readings say so" \
+      "$?:$(starved_readings_text | grep -o 'run_swap=[^ ]*')" "0:run_swap=unreadable"
+
+# How polls add up. POLL_ELAPSED_MS is what timer.sh sets before each count.
+modelled_scope_root
+# shellcheck disable=SC2034  # count_starved_poll reads it
+POLL_ELAPSED_MS=$ONE_POLL_MS
+set_slice_use "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES"
+set_full_avg60 "$STARVED_CASE_FULL_AVG60"
+reset_starved_time
+for (( poll = 0; poll < 3; poll++ )); do count_starved_poll "$MODELLED_SCOPE_DIR"; done
+stretches="$STARVED_MS/$LONGEST_STARVED_MS"
+set_full_avg60 "$HEALTHY_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+stretches+=" $STARVED_MS/$LONGEST_STARVED_MS"
+set_full_avg60 "$STARVED_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+stretches+=" $STARVED_MS/$LONGEST_STARVED_MS"
+check "starved polls add up, one that is not starts the count again, and the longest stretch is kept" \
+      "$stretches" "600/600 0/600 200/600"
+
+scope_root
+# shellcheck disable=SC2153  # MAX_STARVED_MS is set by config.sh
+check "a run may starve for ten minutes in a row" "$MAX_STARVED_MS" "$EXPECTED_MAX_STARVED_MS"
+
+# The same, through a call.
+starved_run_root
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "a starved run is stopped: exit 122, its scope stopped, the slot free, no record left, one end event, starved" \
+      "$rc:$(logged 'stop checks-'):$(flock -n "$SLOT" true; echo $?):$(entry_count "$RUNS_DIR"):$(journal_has starved):$(journal_has ended):$(journal_field exit):$(journal_field contained)" \
+      "122:1:0:0:1:0:122:yes"
+check "its line on stderr says it starved of memory, where, and what to change" \
+      "$(out_has 'stopped: starved of memory for'):$(out_has "memory 6144 of 6144 MiB; swap 2047 of 2048 MiB, 1228 of it this run's own; stalled 12.88% of the last minute"):$(out_has 'fewer parallel jobs'):$(out_has 'left by runs that have ended')" \
+      "1:1:1:0"
+check "its end event's detail holds how long it starved and what was read" \
+      "$(starved_detail)" \
+      "memory.current=$STARVED_CASE_MEMORY_BYTES memory.high=$EXPECTED_SLICE_MEMORY_HIGH_BYTES memory.swap.current=$STARVED_CASE_SWAP_BYTES memory.swap.max=$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES run_swap=$STARVED_CASE_RUN_SWAP_BYTES full_avg60=$STARVED_CASE_FULL_AVG60 starved_s=N"
+
+# The same use, but hardly any of the swap is the run's own.
+starved_run_root
+export STUB_RUN_SWAP_BYTES=0
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "a run starved by swap that ended runs left is told that, not to run fewer jobs" \
+      "$rc:$(out_has "0 of it this run's own"):$(out_has 'left by runs that have ended'):$(out_has 'fewer parallel jobs')" "122:1:1:0"
+
+# The record stays as the witness of a run still alive, as at the run limit.
+starved_run_root
+export STUB_STOP_FAIL=1
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "a starved run that cannot be stopped: exit 122, its record stays, and its detail still says how long" \
+      "$rc:$(run_record_count):$(journal_has starved):$(starved_detail | grep -o 'starved_s=.*')" "122:1:1:starved_s=N"
+unset STUB_STOP_FAIL
+# A run that was not stopped as starved has ended by now, which is the row's to
+# report: systemctl's "not loaded" is no fault of the table.
+"$SYSTEMCTL_STUB" --user stop "$(logged_unit).scope" 2>/dev/null ||
+    [[ $? == "$UNIT_NOT_LOADED_STATUS" ]] || cannot_run "stopping the run the row left alive"
+
+# What the limit is for: the call behind a starved run gets its turn. The first
+# run starves long enough for the second call to be waiting on it, which the
+# second's notices prove. Its journaled reason does not: that is the last one,
+# and between the first run's end and the slot's release it is `slot busy`.
+starved_run_root
+export CHECKS_TEST_MAX_STARVED_S=$OUTLASTS_STARVED_LIMIT_S
+start_checks_background --label starving -- "${READY_THEN_SLEEP[@]}"
+wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/ready" || cannot_run "the starving run never started"
+export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
+rc=$(run_checks -- "${MARK_RAN[@]}")
+wait "$background_checks_pid"
+check "a call queued behind a starved run is admitted once that run is stopped" \
+      "$?:$rc:$(ran_marker):$(out_has "waiting: live run: heavy 'starving'")" "122:0:yes:1"
+
+starved_run_root
+export STUB_FULL_AVG60=$HEALTHY_CASE_FULL_AVG60
+rc=$(run_checks -- sleep "$OUTLASTS_STARVED_LIMIT_S")
+check "a run at both limits that hardly stalls is left to finish, with nothing in its detail" \
+      "$rc:$(journal_has starved):$(journal_has ended):$(journal_field detail)" "0:0:1:"
+
+starved_run_root
+rc=$(run_checks --exclusive -- sleep "$OUTLASTS_STARVED_LIMIT_S")
+check "an exclusive run is never stopped for what checks.slice reads" \
+      "$rc:$(journal_has starved):$(journal_field contained):$(journal_field detail)" "0:0:scope:"
+
+starved_run_root
+export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
+rc=$(run_checks -- sleep "$OUTLASTS_STARVED_LIMIT_S")
+check "a run that starved for less than the limit ends as itself, its longest stretch in the detail" \
+      "$rc:$(journal_has ended):$(starved_detail)" "0:1:starved_s=N"
+
+starved_run_root
+export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
+export CHECKS_TEST_MAX_RUN_S=$OUTLASTS_STARVED_LIMIT_S
+rc=$(run_checks -- sleep "$LONG_SLEEP_S")
+check "the run limit still stops a run that starved for less: exit 124, its longest stretch in the detail" \
+      "$rc:$(journal_has run-limit):$(journal_has starved):$(starved_detail)" "124:1:0:starved_s=N"
+
+# How 2026-12-08's two runs ended: someone stopped them.
+starved_run_root
+export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
+start_checks_background -- sleep "$LONG_SLEEP_S"
+sleep "$OUTLASTS_STARVED_LIMIT_S"
+kill -TERM "$background_checks_pid"
+wait "$background_checks_pid"
+check "a starving run stopped by hand: exit 143, journaled interrupted, its longest stretch in the detail" \
+      "$?:$(journal_has interrupted):$(starved_detail)" "143:1:starved_s=N"
+
+# One poll outlasts the command and both limits, so the poll in which the
+# command ends is also the one that crosses them.
+starved_run_root
+export CHECKS_TEST_POLL_S=$LONG_POLL_S
+export CHECKS_TEST_MAX_RUN_S=$ROW_STARVED_LIMIT_S
+rc=$(run_checks -- sleep "$OUTLASTS_STARVED_LIMIT_S")
+check "a command that ended by itself in the poll that crossed both limits keeps its own status" \
+      "$rc:$(journal_has ended):$(journal_has run-limit):$(journal_has starved)" "0:1:0:0"
+
 # --- --status ------------------------------------------------------------------
 section "--status"
 
@@ -2294,7 +2568,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=151
+EXPECTED_ROWS=174
 
 # ==============================================================================
 section "the count this table is documented as running"

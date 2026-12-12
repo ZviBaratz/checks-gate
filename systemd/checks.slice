@@ -26,9 +26,11 @@
 #   * MemoryMax=8G — a runaway suite is killed INSIDE the slice, never anything
 #     outside it. `checks --needs-mib` is capped at the same 8192 MiB: a
 #     contained run cannot use more.
-#   * MemorySwapMax=2G — the suite's pages may spill this far into swap; past
-#     it, throttling turns into reclaim and, at MemoryMax=, a kill, instead of
-#     filling a swap device (or a zram) that is already full.
+#   * MemorySwapMax=2G — the suite's pages may spill this far into swap,
+#     instead of filling a swap device (or a zram) that is already full. Past
+#     it, at MemoryHigh= too, a suite can be throttled to a crawl, and is not
+#     killed: checks stops one that has stalled there for ten minutes
+#     (docs/design.md, "A starved run").
 #
 # An EXCLUSIVE run (`checks --exclusive`, a measurement) does not come here: it
 # runs in a scope of its own in app.slice, with neither the throttle nor the

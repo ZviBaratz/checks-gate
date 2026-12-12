@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **A heavy run starved of memory is stopped, with exit status 122,** instead of crawling until the
+  two-hour run limit with every other call waiting behind it (#14). It is starved when, for ten
+  minutes in a row, `checks.slice` is at its `MemoryHigh` with its `MemorySwapMax` used up, and the
+  run is stalled on memory for at least 3% of the last minute. A `checks:` line gives the
+  readings and what to change, and the journal has a new event, `starved`. Where swap is missing,
+  or full before the slice's allowance is used, a starved run is not told apart.
+- **The journal's `detail` says how long a run starved:** `starved_s=N`, its longest stretch, on
+  the end event of any run that did.
+
+### Fixed
+
+- **The docs no longer say that running out of swap ends in a kill.** Between `MemoryHigh` and
+  `MemoryMax` the kernel throttles a run and leaves it alive.
+
 ## 0.1.0 - 2026-12-03
 
 The first release: `checks` moved out of the dotfiles repository it was built in, with its

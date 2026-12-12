@@ -1,0 +1,156 @@
+# shellcheck shell=bash
+#
+# lib/starvation.sh — telling a heavy run that is starved of memory from one
+# that is only large (docs/design.md, "A starved run"), so that contained.sh
+# can stop it instead of letting it hold the slot until the run limit.
+#
+# Between MemoryHigh and MemoryMax the kernel throttles a run instead of
+# killing it. While swap takes its cold pages it still gets on; once the swap
+# allowance is used up too, it can neither grow nor make room, and crawls. A
+# poll finds a run starved when all three hold:
+#
+#   * the slice is at its memory.high;
+#   * the slice is at its memory.swap.max. Both limits are the slice's, so what
+#     earlier runs left charged to it counts against this one;
+#   * the run's own tasks were all stalled on memory for a share of the last
+#     minute (`full avg60` in its scope's memory.pressure). Without this, a run
+#     that filled both and then got on with its work would be stopped.
+#
+# These are levels, not the kernel's event counters: once swap is used up the
+# kernel stops trying it, and memory.swap.events' `max` can stand still for as
+# long as the run starves (measured 2026-12-12).
+#
+# A machine whose swap is missing, or fills before the slice's allowance is used,
+# never shows the second sign: such a run is not told apart, and holds the slot
+# until the run limit.
+#
+# Doubt is never starvation: a file that cannot be read or parsed, or a limit
+# of `max`, makes a poll that is not starved, and prints nothing, since it would
+# repeat at every poll. The run limit still bounds such a run.
+#
+# Reads from config.sh: SLICE_CGROUP_DIR, STARVED_AT_LIMIT_PERCENT and
+# STARVED_MIN_FULL_PRESSURE_PERCENT; POLL_ELAPSED_MS, milliseconds_as_seconds
+# and milliseconds_as_age from timer.sh; BYTES_PER_MIB from in-scope.sh. Sets
+# STARVED_MS, how long the run has starved without a break; LONGEST_STARVED_MS,
+# its longest such stretch; and the STARVED_* readings of the last poll.
+
+readonly MEMORY_PRESSURE_FILE=memory.pressure
+readonly WHOLE_PERCENT=100
+readonly HUNDREDTHS_PER_PERCENT=100
+# checks' status for a run it stopped as starved: beside timeout(1)'s 124, and
+# not one that timeout, xargs, env or the shell gives a meaning of its own.
+# shellcheck disable=SC2034  # read by contained.sh
+readonly STARVED_STATUS=122
+
+# read_byte_count VARIABLE FILE — sets VARIABLE to the whole number FILE's first
+# line holds. Returns 1, printing nothing, when FILE cannot be read or holds
+# anything else (a limit that is not set reads `max`).
+read_byte_count() {
+    local count_variable_name=$1 count_path=$2 count_text=''
+    { IFS= read -r count_text <"$count_path"; } 2>/dev/null
+    [[ $count_text =~ ^[0-9]+$ ]] || return 1
+    printf -v "$count_variable_name" '%s' "$count_text"
+}
+
+# is_at_limit USED LIMIT — succeeds when USED is at least
+# STARVED_AT_LIMIT_PERCENT of LIMIT. A slice held at a limit does not sit on it
+# to the byte: reclaim and the kernel's batched charges keep it just beside it.
+is_at_limit() {
+    (( $1 * WHOLE_PERCENT >= $2 * STARVED_AT_LIMIT_PERCENT ))
+}
+
+# read_full_stall SCOPE_DIR — sets STARVED_FULL_AVG60 to the `full avg60` of
+# SCOPE_DIR's memory.pressure as the kernel prints it (12.71), and
+# STARVED_FULL_AVG60_HUNDREDTHS to it in hundredths of a percent (1271).
+# Returns 1, printing nothing, when it cannot be read.
+read_full_stall() {
+    local pressure_path="$1/$MEMORY_PRESSURE_FILE" stall_kind averages
+    {
+        while read -r stall_kind averages; do
+            if [[ $stall_kind == full && $averages =~ (^| )avg60=([0-9]+)\.([0-9]{2})( |$) ]]; then
+                STARVED_FULL_AVG60="${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+                STARVED_FULL_AVG60_HUNDREDTHS=$(( 10#${BASH_REMATCH[2]}${BASH_REMATCH[3]} ))
+                return 0
+            fi
+        done <"$pressure_path"
+    } 2>/dev/null
+    return 1
+}
+
+# run_is_starved SCOPE_DIR — succeeds when the heavy run in SCOPE_DIR is starved
+# of memory now, by the three signs above, with the readings that say so in
+# STARVED_MEMORY_BYTES, STARVED_MEMORY_LIMIT_BYTES, STARVED_SWAP_BYTES,
+# STARVED_SWAP_LIMIT_BYTES and STARVED_FULL_AVG60; and in STARVED_OWN_SWAP_BYTES
+# how much of that swap is the run's own, empty when that cannot be read: it is
+# told to the caller, and decides nothing. Prints nothing.
+run_is_starved() {
+    local scope_dir=$1
+    read_byte_count STARVED_MEMORY_BYTES "$SLICE_CGROUP_DIR/memory.current" || return 1
+    read_byte_count STARVED_MEMORY_LIMIT_BYTES "$SLICE_CGROUP_DIR/memory.high" || return 1
+    is_at_limit "$STARVED_MEMORY_BYTES" "$STARVED_MEMORY_LIMIT_BYTES" || return 1
+    read_byte_count STARVED_SWAP_BYTES "$SLICE_CGROUP_DIR/memory.swap.current" || return 1
+    read_byte_count STARVED_SWAP_LIMIT_BYTES "$SLICE_CGROUP_DIR/memory.swap.max" || return 1
+    is_at_limit "$STARVED_SWAP_BYTES" "$STARVED_SWAP_LIMIT_BYTES" || return 1
+    read_full_stall "$scope_dir" || return 1
+    read_byte_count STARVED_OWN_SWAP_BYTES "$scope_dir/memory.swap.current" || STARVED_OWN_SWAP_BYTES=''
+    (( STARVED_FULL_AVG60_HUNDREDTHS >= STARVED_MIN_FULL_PRESSURE_PERCENT * HUNDREDTHS_PER_PERCENT ))
+}
+
+# reset_starved_time — starts the count for a new run.
+reset_starved_time() {
+    STARVED_MS=0 LONGEST_STARVED_MS=0
+}
+
+# count_starved_poll SCOPE_DIR — counts the poll that just ended
+# (POLL_ELAPSED_MS): adds it to STARVED_MS when the run in SCOPE_DIR is starved,
+# else sets STARVED_MS back to 0. Keeps the longest stretch in
+# LONGEST_STARVED_MS.
+count_starved_poll() {
+    if ! run_is_starved "$1"; then
+        STARVED_MS=0
+        return 0
+    fi
+    STARVED_MS=$(( STARVED_MS + POLL_ELAPSED_MS ))
+    if (( STARVED_MS > LONGEST_STARVED_MS )); then
+        LONGEST_STARVED_MS=$STARVED_MS
+    fi
+}
+
+# longest_starved_text — prints `starved_s=N`, the run's longest starved stretch
+# in seconds, for its end event's detail; nothing when it never starved. It is
+# what MAX_STARVED_S is to be tuned from.
+longest_starved_text() {
+    local starved_seconds
+    (( LONGEST_STARVED_MS > 0 )) || return 0
+    milliseconds_as_seconds starved_seconds "$LONGEST_STARVED_MS"
+    printf 'starved_s=%s' "$starved_seconds"
+}
+
+# starved_readings_text — prints the last starved poll's readings, for the
+# detail of a run stopped as starved.
+starved_readings_text() {
+    printf 'memory.current=%s memory.high=%s memory.swap.current=%s memory.swap.max=%s run_swap=%s full_avg60=%s' \
+        "$STARVED_MEMORY_BYTES" "$STARVED_MEMORY_LIMIT_BYTES" \
+        "$STARVED_SWAP_BYTES" "$STARVED_SWAP_LIMIT_BYTES" "${STARVED_OWN_SWAP_BYTES:-unreadable}" \
+        "$STARVED_FULL_AVG60"
+}
+
+# starved_run_line — prints, on stderr, the line for a run stopped as starved:
+# for how long, what was read, and what its caller can change. That is how much
+# the run does at once, unless most of the swap used up is not the run's own:
+# then runs that have ended left it there, and a smaller run would starve too.
+starved_run_line() {
+    local starved_age memory_text swap_text
+    local advice='give it less to do at once, such as fewer parallel jobs'
+    starved_age=$(milliseconds_as_age "$STARVED_MS")
+    memory_text="$(( STARVED_MEMORY_BYTES / BYTES_PER_MIB )) of $(( STARVED_MEMORY_LIMIT_BYTES / BYTES_PER_MIB )) MiB"
+    swap_text="$(( STARVED_SWAP_BYTES / BYTES_PER_MIB )) of $(( STARVED_SWAP_LIMIT_BYTES / BYTES_PER_MIB )) MiB"
+    if [[ -n $STARVED_OWN_SWAP_BYTES ]]; then
+        swap_text+=", $(( STARVED_OWN_SWAP_BYTES / BYTES_PER_MIB )) of it this run's own"
+        if (( STARVED_OWN_SWAP_BYTES * 2 < STARVED_SWAP_BYTES )); then
+            advice='most of that swap was left by runs that have ended, such as files in a /tmp held in memory: clear that first'
+        fi
+    fi
+    printf 'checks: %s — stopped: starved of memory for %s at the limits of %s (memory %s; swap %s; stalled %s%% of the last minute); rerun as it is, it would likely starve again: %s\n' \
+        "$RUN_LABEL" "$starved_age" "$SLICE_NAME" "$memory_text" "$swap_text" "$STARVED_FULL_AVG60" "$advice" >&2
+}

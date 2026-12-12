@@ -46,11 +46,12 @@ checks --status
 | the command's own | it ran | the caller reads it as if `checks` were not there |
 | 75 | not run | `EX_TEMPFAIL`: a caller can tell "refused" from "red" |
 | 124 | stopped at the run limit | as `timeout(1)` reports it |
+| 122 | stopped as starved of memory | beside 124, and given no meaning by `timeout`, `xargs`, `env` or the shell |
 | 64 | usage error | `EX_USAGE` |
 | 137, with a `checks:` line | killed by SIGKILL; an OOM kill when the slice counted one | 128 + 9 |
 | 128 + N | interrupted by signal N | the shell's convention |
 
-A command's own 75, 124 or 64 is the same status as the gate's; the journal tells them apart.
+A command's own 75, 122, 124 or 64 is the same status as the gate's; the journal tells them apart.
 Every give-up line asks the caller not to rerun the command without `checks`, which would put
 back the burst the gate exists to stop.
 
@@ -120,7 +121,7 @@ and 0.06 of a core for twenty.
   writes build output records a peak near `MemoryHigh`, and its next call would need about 8 GiB
   free, give up hourly, and hold the head of the queue meanwhile.
 - **The gap this leaves:** an unknown command admitted at 3.5 GiB can grow to 8G plus 2G of swap
-  before anything stops it. A per-run `MemoryHigh` from the need would close it, at the cost of
+  before it is killed, unless it starves on the way. A per-run `MemoryHigh` from the need would close it, at the cost of
   throttling every underestimated run.
 
 ## Windows and holds
@@ -175,9 +176,9 @@ failing suite's cost, and could turn a flaky failure into a pass or repeat a sid
 - **OOM kills are read from outside the scope**, since `OOMPolicy=kill` takes the inner stage too:
   a 137 with no exit written, while the slice's `oom_kill` count rose.
 - **The run limit is the outer stage's.** At two hours it stops the scope and exits 124. A hung
-  suite would otherwise hold the only slot, and between `MemoryHigh` and `MemoryMax` a workload
-  of anonymous memory crawls rather than dies. `RuntimeMaxSec=`, 300 s later, is the backstop
+  suite would otherwise hold the only slot. `RuntimeMaxSec=`, 300 s later, is the backstop
   for a `checks` that was killed; nothing journals that end.
+- **A starved run is stopped long before that,** with a status of its own: see "A starved run".
 - **Signals.** The outer stage waits on the command and a timer together (`wait -n`), since bash
   runs no trap while a foreground child runs.
 - **A run in place**, the fallback, has only its pid as a witness: if its `checks` is killed,
@@ -197,11 +198,71 @@ failing suite's cost, and could turn a flaky failure into a pass or repeat a sid
 | `CPUWeight=` | 20 | against 100 for `app.slice` and `session.slice`: a small share of a busy CPU, all of an idle one |
 | `MemoryHigh=` | 6G | above it the suite is throttled, its own pages reclaimed first |
 | `MemoryMax=` | 8G | a runaway suite is killed inside the slice, never anything outside it |
-| `MemorySwapMax=` | 2G | past it, throttling turns into reclaim and then a kill, instead of filling swap |
+| `MemorySwapMax=` | 2G | a run may spill this far, instead of filling swap; past it, with `MemoryHigh` reached too, it starves |
 
 - There is no `IOWeight=`: `io.weight` takes effect only under BFQ or blk-iocost.
 - The unit file and `lib/config.sh` both hold the values, and every heavy run compares the
   kernel's files with the constants.
+
+### A starved run
+
+Between `MemoryHigh` and `MemoryMax` the kernel throttles a run and does not kill it. While swap
+takes its cold pages, the run still gets on. Once the swap allowance is used up too, it can
+neither grow nor make room, and it crawls. On 2026-12-08 one build did that twice, for 35 and then
+66 minutes, until someone stopped it by hand. Ten calls waited behind the second.
+
+**A heavy run is stopped once three things hold at every poll for ten minutes in a row:**
+
+| Sign | Threshold | Why it is needed |
+|---|---|---|
+| the slice's `memory.current` | 98% of `memory.high` | below it, nothing is throttled |
+| the slice's `memory.swap.current` | 98% of `memory.swap.max` | with swap free, the run still gets on |
+| `full avg60` in the scope's `memory.pressure` | 3% | a run can fill both and still get on |
+
+**Both sides were measured before the numbers were set** (2026-12-12, one workstation: the
+gate's journal, the peaks systemd logs for each scope, and `sysstat`'s pressure history):
+
+| Run | Time at both limits | `full avg60`, machine-wide |
+|---|---|---|
+| starved, 12-08 | up to 35 min | 7.0 to 8.1 |
+| starved, 12-08 | up to 66 min | 11.9 to 13.9 |
+| healthy, 12-03 | at most 4 min 18 s, its whole length | not kept |
+| healthy, 12-09, the starved build rerun as one job | at most 4 min 10 s | 6.5, its one sample |
+| healthy, 12-09, 1 h 53 min long, passed | unknown | 0.2 or less after its first minutes |
+
+- **Ten minutes** is more than twice the longest healthy run known to have stalled there, and
+  under a third of the shortest starved one.
+- **Pressure is needed** because of the last run: the two limits alone could have killed it.
+- **The limits are needed** because pressure alone does not tell the two apart: ordinary work
+  on 12-07 averaged 9.4 over ten minutes.
+- **The weak spot:** those pressures are the whole machine's, one sample in ten minutes. A starved
+  run's own scope was read once, over five minutes: `full avg300` 12.71, where the machine's read
+  11.7 to 13.8 that evening. So every run that starved at all journals its longest stretch, as
+  `starved_s` in `detail`, for the numbers to be checked against.
+
+**Levels, not event counters.** In a scope starved on purpose (limits of 64 and 128 MiB, 16 MiB of
+swap, 2026-12-12), all three signs held at every sample from the tenth second to the end, three
+minutes in. The kernel never killed it, and `memory.swap.events`' `max` stayed at 0: with swap
+used up, the kernel stops trying it.
+
+**The slice's use, not the scope's.** What ended runs left charged to the slice, such as files in a
+`/tmp` held in memory, uses up the same allowance. On 12-08 the slice's swap was full while the run
+itself had peaked at 1.2G of it. The line and the journal say how much was the run's own, since
+fewer parallel jobs do not help a run starved by what others left.
+
+**Doubt never stops a run.** A file that cannot be read, or a limit of `max`, reads as not starved.
+The run limit still bounds such a run.
+
+**Not chosen:**
+- **A `MemoryHigh` near `MemoryMax`,** so that the kernel kills instead. Every heavy run could then
+  take 2G more from the desktop before anything stopped it.
+- **`systemd-oomd`,** the built-in. It acts on pressure alone, and kills with the same 137 as any
+  other SIGKILL.
+
+**Not covered:**
+- an exclusive run, which has neither limit, and a run in place, which has no cgroup of its own;
+- a machine with no swap, or whose swap is full before the slice has used its 2G. The second sign
+  never shows there, so a starved run holds the slot until the run limit.
 
 **Exclusive runs get a scope of their own in `app.slice`.** A scope gives a measurement a witness,
 a run limit that holds if `checks` is killed, and a way to stop what it leaves behind. Outside
@@ -231,6 +292,8 @@ inner call would wait on its own run until it gave up.
 - **The label, never the command line**, which can carry secrets in assignments, flags and URLs.
 - **`contained` comes from the inner stage's proof**, not from `systemd-run`'s status.
 - **`peak_mib` is recorded though it overstates:** it is what the slice's values are tuned from.
+- **A run's longest starved stretch is recorded,** however it ended: it is what the ten minutes
+  are tuned from.
 - **`--status` is read-only.** It makes no file, takes no lock and removes nothing stale, so it
   cannot change what it reports.
 
@@ -263,6 +326,9 @@ inner call would wait on its own run until it gave up.
   was built for took 24 to 38 minutes on CI runners and runs slower at weight 20 on a busy machine. A per-call limit was
   rejected: a caller may not widen its own gate. The cost: a hung run holds the slot for two
   hours, while its waiters give up after one.
+- **A run starved of memory for ten minutes is stopped, with 122.** Decided 2026-12-12, for the
+  reasons and from the measurements in "A starved run". The slice's limits stay as they were. The
+  cost: a run that would have got through after more than ten starved minutes is stopped too.
 - **A scope is described by its label**, never its command line. Decided 2026-12-02.
 
 **Asked for, not built:** the holder exemption, windows opened through `checks`, a per-call load

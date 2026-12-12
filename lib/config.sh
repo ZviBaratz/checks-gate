@@ -22,6 +22,20 @@ if [[ $(declare -p SLOTS 2>/dev/null) != 'declare -r'* ]]; then
     # finish at CPUWeight=20 while the rest of the machine is busy.
     readonly MAX_RUN_S=7200
     readonly RUN_LIMIT_BACKSTOP_S=300
+    # A heavy run is starved when checks.slice is at both its memory.high and
+    # its memory.swap.max, and the run is stalled; after this long without a
+    # break it is stopped (starvation.sh). Measured both ways, 2026-12-12
+    # (docs/design.md, "A starved run"): the longest healthy run known to have
+    # stalled there took 4 min 18 s in all, and the two starved ones 35 and
+    # 66 min.
+    readonly MAX_STARVED_S=600
+    # This much of a limit counts as at it.
+    readonly STARVED_AT_LIMIT_PERCENT=98
+    # The least `full avg60` of memory pressure that counts as stalled. With the
+    # starved runs the whole machine read 7.0 to 13.9; with a healthy run of 1 h
+    # 53 min that had reached both limits, 0.2. Time is what spares a healthy
+    # run that stalls for a few minutes: one read 6.5.
+    readonly STARVED_MIN_FULL_PRESSURE_PERCENT=3
     readonly POLL_S=10
     readonly NOTICE_S=600
     readonly STALLED_AFTER_S=60
@@ -99,8 +113,8 @@ resolve_timing_ms() {
 # JOURNAL_PATH, WINDOWS_DIR, USER_MANAGER_CGROUP_PATH, USER_CGROUP_DIR,
 # SLICE_CGROUP_DIR, MEMINFO_PATH,
 # SELF_CGROUP_PATH, SYSTEMD_RUN_BIN and SYSTEMCTL_BIN, TEST_SCOPE_MEMORY_MAX,
-# and the timings POLL_MS, NOTICE_MS, MAX_WAIT_MS, MAX_RUN_MS and
-# STALLED_AFTER_MS. Safe to call again (a table calls it once per test root).
+# and the timings POLL_MS, NOTICE_MS, MAX_WAIT_MS, MAX_RUN_MS, MAX_STARVED_MS
+# and STALLED_AFTER_MS. Safe to call again (a table calls it once per test root).
 # With no usable XDG_RUNTIME_DIR, RUNTIME_DIR and the paths under it are empty
 # and ensure_runtime_dir says so. Prints the reason and returns 64 when a
 # timing seam is not a number of seconds; else returns 0.
@@ -157,6 +171,7 @@ checks_load_settings() {
     resolve_timing_ms NOTICE_MS CHECKS_TEST_NOTICE_S "$NOTICE_S" || return
     resolve_timing_ms MAX_WAIT_MS CHECKS_TEST_MAX_WAIT_S "$MAX_WAIT_S" || return
     resolve_timing_ms MAX_RUN_MS CHECKS_TEST_MAX_RUN_S "$MAX_RUN_S" || return
+    resolve_timing_ms MAX_STARVED_MS CHECKS_TEST_MAX_STARVED_S "$MAX_STARVED_S" || return
     resolve_timing_ms STALLED_AFTER_MS CHECKS_TEST_STALLED_AFTER_S "$STALLED_AFTER_S" || return
     return 0
 }
