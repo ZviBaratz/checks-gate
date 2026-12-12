@@ -11,16 +11,18 @@
 #   * It reads OOM kills from the slice, outside the scope: OOMPolicy=kill
 #     takes the inner stage with the command.
 #   * It bounds the run at MAX_RUN_MS, and stops the scope on an interrupt.
+#   * It stops a heavy run that has starved of memory for MAX_STARVED_MS
+#     (starvation.sh).
 #   * It stops what a run leaves in its scope before the slot is released,
 #     and says so.
 #   * It journals the run's one end event, last.
 #
 # Reads from config.sh: SYSTEMD_RUN_BIN, SYSTEMCTL_BIN, CHECKS_SELF, MAX_RUN_MS,
-# POLL_MS, RUN_LIMIT_BACKSTOP_S, SCOPE_STOP_TIMEOUT_S, TEST_SCOPE_MEMORY_MAX,
-# SLICE_NAME, EXCLUSIVE_SLICE_NAME and SLICE_MEMORY_MAX; from the entry,
-# RUN_LABEL and SLOT_FD. Uses records.sh for the record's unit, scope directory
-# and slice, and shares run.sh's RUN_* state, its end event and its interrupt
-# helpers.
+# MAX_STARVED_MS, POLL_MS, RUN_LIMIT_BACKSTOP_S, SCOPE_STOP_TIMEOUT_S,
+# TEST_SCOPE_MEMORY_MAX, SLICE_NAME, EXCLUSIVE_SLICE_NAME and SLICE_MEMORY_MAX;
+# from the entry, RUN_LABEL and SLOT_FD. Uses records.sh for the record's unit,
+# scope directory and slice, and shares run.sh's RUN_* state, its end event and
+# its interrupt helpers.
 
 # systemctl's status for a unit that is not loaded: here, a scope that emptied
 # and was collected, or one not made yet.
@@ -136,13 +138,14 @@ read_inner_outcome() {
     done <"$RUN_INNER_PATH"
 }
 
-# stop_contained_run SIGNAL — stops a run in a scope, at the run limit or on an
-# interrupt (its RUN_STOP_FUNCTION). Stops the scope (stop_scope). When the
-# scope was not loaded and the child still runs (systemd-run still making the
-# scope), sends the child SIGNAL. Reaps the child (reap_scope_child), and stops
-# the scope once more if it still reads populated, as a run that reached it
-# meanwhile would. Sets RUN_CONTAINED and RUN_DETAIL from the inner stage's
-# file; the peak is unknown. Returns 1 when the scope could not be stopped.
+# stop_contained_run SIGNAL — stops a run in a scope: at the run limit, when it
+# has starved, or on an interrupt (its RUN_STOP_FUNCTION). Stops the scope
+# (stop_scope). When the scope was not loaded and the child still runs
+# (systemd-run still making the scope), sends the child SIGNAL. Reaps the child
+# (reap_scope_child), and stops the scope once more if it still reads
+# populated, as a run that reached it meanwhile would. Sets RUN_CONTAINED and
+# RUN_DETAIL from the inner stage's file; the peak is unknown. Returns 1 when
+# the scope could not be stopped.
 stop_contained_run() {
     local signal_name=$1 populated_state
     stop_scope "$RUN_UNIT" || return 1
@@ -208,6 +211,19 @@ contained_run_limit_reached() {
     printf 'checks: %s — stopped at the run limit of %s s\n' "$RUN_LABEL" "$run_limit_seconds" >&2
     stop_contained_run TERM || scope_was_stopped=0
     end_run run-limit "$RUN_LIMIT_STATUS" ''
+    (( scope_was_stopped )) && record_remove "$record_path"
+}
+
+# contained_run_starved RECORD — a run starved for MAX_STARVED_MS: says so
+# (starved_run_line), stops the run (stop_contained_run), journals `starved`
+# with the readings that stopped it, and removes RECORD, unless the scope could
+# not be stopped.
+contained_run_starved() {
+    local record_path=$1 scope_was_stopped=1
+    starved_run_line
+    stop_contained_run TERM || scope_was_stopped=0
+    add_run_detail "$(starved_readings_text)"
+    end_run starved "$STARVED_STATUS" ''
     (( scope_was_stopped )) && record_remove "$record_path"
 }
 
@@ -281,16 +297,20 @@ finish_contained_run() {
 # (heavy or exclusive) in a transient scope, the outer stage. Reads the slice's
 # OOM count, starts the scope (start_scope_stage), records the child in RECORD
 # and waits poll by poll, adding each poll to RUN_MS; at MAX_RUN_MS it stops
-# the scope (contained_run_limit_reached). When the child returns, a run whose
+# the scope (contained_run_limit_reached), and so it does once a heavy run has
+# starved for MAX_STARVED_MS (contained_run_starved); an exclusive run is
+# outside the slice whose limits starve. When the child returns, a run whose
 # inner stage never wrote `started` is run once in place (run_in_place, its
 # reason journaled as the detail); any other ends with finish_contained_run.
-# Returns the command's status, 124 at the run limit, or the fallback's status.
+# Returns the command's status, 124 at the run limit, 122 when it starved, or
+# the fallback's status.
 # shellcheck disable=SC2034  # RUN_* are read by run.sh's end event and its trap
 run_contained() {
     local record_path=$1 run_kind=$2 unit_name scope_dir slice_dir child_start poll_start_us
     local oom_kills_before oom_kills_after
     shift 2
     [[ ${1-} == -- ]] && shift
+    reset_starved_time
     unit_name=$(record_field "$record_path" unit)
     scope_dir=$(record_field "$record_path" scope_dir)
     if [[ -z $unit_name || -z $scope_dir ]]; then
@@ -317,9 +337,17 @@ run_contained() {
         wait_on_child_and_timer "$POLL_MS"
         measure_poll_ms "$poll_start_us"
         RUN_MS=$(( RUN_MS + POLL_ELAPSED_MS ))
-        if (( ! RUN_CHILD_REAPED && RUN_MS >= MAX_RUN_MS )); then
+        (( RUN_CHILD_REAPED )) && break
+        if [[ $run_kind == "$TICKET_KIND_HEAVY" ]]; then
+            count_starved_poll "$scope_dir"
+        fi
+        if (( RUN_MS >= MAX_RUN_MS )); then
             contained_run_limit_reached "$record_path"
             return "$RUN_LIMIT_STATUS"
+        fi
+        if (( STARVED_MS >= MAX_STARVED_MS )); then
+            contained_run_starved "$record_path"
+            return "$STARVED_STATUS"
         fi
     done
 

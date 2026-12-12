@@ -20,7 +20,8 @@
 # Sets RUN_CHILD_PID, RUN_CHILD_REAPED, RUN_CHILD_STATUS, RUN_MS, and
 # RUN_END_STATUS once the run's one end event is journaled. Every run sets, for
 # its end event, RUN_CONTAINED, RUN_DETAIL and RUN_PEAK_MIB, and names in
-# RUN_STOP_FUNCTION what stops it on an interrupt.
+# RUN_STOP_FUNCTION what stops it on an interrupt. journal_run_end adds the
+# run's longest starved stretch, from starvation.sh.
 
 # How often a stop checks whether the run's process group has emptied.
 readonly GROUP_STOP_POLL_MS=100
@@ -96,12 +97,21 @@ count_group_leftovers() {
     printf '%s' "$leftover_count"
 }
 
+# add_run_detail TEXT — adds TEXT to RUN_DETAIL, after a space when it already
+# holds something; an empty TEXT adds nothing.
+add_run_detail() {
+    [[ -n $1 ]] || return 0
+    RUN_DETAIL="${RUN_DETAIL:+$RUN_DETAIL }$1"
+}
+
 # journal_run_end EVENT EXIT LEFTOVERS — journals the run's one end event
-# (ended, run-limit, oom-kill or interrupted) with its exit status, how long it
-# waited and ran, the reason it last waited on, LEFTOVERS, and the run's
-# RUN_CONTAINED, RUN_PEAK_MIB and RUN_DETAIL.
+# (ended, run-limit, starved, oom-kill or interrupted) with its exit status, how
+# long it waited and ran, the reason it last waited on, LEFTOVERS, and the run's
+# RUN_CONTAINED, RUN_PEAK_MIB and RUN_DETAIL, with its longest starved stretch
+# added (longest_starved_text), whichever way it ended.
 journal_run_end() {
     local waited_seconds run_seconds
+    add_run_detail "$(longest_starved_text)"
     milliseconds_as_seconds waited_seconds "$WAITED_MS"
     milliseconds_as_seconds run_seconds "$RUN_MS"
     journal_append "$1" "${CALL_JOURNAL_FIELDS[@]}" "waited_s=$waited_seconds" \

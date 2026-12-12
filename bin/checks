@@ -16,6 +16,7 @@
 #   lib/records.sh    run records, and the two witnesses of a live run
 #   lib/timer.sh      the timer every wait uses, and poll arithmetic
 #   lib/run.sh        running in place (the fallback), stopping, signals
+#   lib/starvation.sh telling a run starved of memory from one only large
 #   lib/contained.sh  the outer stage: a run in a transient scope
 #   lib/in-scope.sh   the inner stage, in the scope: its placement proof
 #   lib/nesting.sh    nested calls, and this process's own cgroup
@@ -55,8 +56,8 @@ module_failed() {
         "$CHECKS_MODULE_DIR/$1.sh" >&2
     exit "$EARLY_NOT_RUN_STATUS"
 }
-for module_name in config journal words queue windows needs records timer run contained in-scope nesting \
-                   admission status; do
+for module_name in config journal words queue windows needs records timer run starvation contained \
+                   in-scope nesting admission status; do
     [[ -r $CHECKS_MODULE_DIR/$module_name.sh ]] || module_failed "$module_name"
 done
 # shellcheck source=SCRIPTDIR/../lib/config.sh
@@ -77,6 +78,8 @@ source "$CHECKS_MODULE_DIR/records.sh" || module_failed records
 source "$CHECKS_MODULE_DIR/timer.sh" || module_failed timer
 # shellcheck source=SCRIPTDIR/../lib/run.sh
 source "$CHECKS_MODULE_DIR/run.sh" || module_failed run
+# shellcheck source=SCRIPTDIR/../lib/starvation.sh
+source "$CHECKS_MODULE_DIR/starvation.sh" || module_failed starvation
 # shellcheck source=SCRIPTDIR/../lib/contained.sh
 source "$CHECKS_MODULE_DIR/contained.sh" || module_failed contained
 # shellcheck source=SCRIPTDIR/../lib/in-scope.sh
@@ -110,7 +113,8 @@ Options:
   -h, --help      print this text
 
 Exit status: COMMAND's own; 75 gave up without running it (report it, and do
-not rerun COMMAND without checks); 124 stopped at the run limit; 64 a usage
+not rerun COMMAND without checks); 124 stopped at the run limit; 122 stopped
+because it was starved of memory (its line says what to change); 64 a usage
 error; 128 + N interrupted by signal N, waiting or running.
 USAGE
 }
@@ -219,9 +223,9 @@ call_gave_up() {
 # (run_contained), or once in place when no scope ran it. The traps for
 # SIGTERM, SIGINT and SIGHUP are set before the ticket exists. Returns the
 # command's status; 75 when it gave up without running it (waited too long, or
-# no ticket or run record could be written); 124 at the run limit; 64 for
-# --exclusive nested in a contained run. An interrupt exits 128 + the signal
-# from its trap.
+# no ticket or run record could be written); 124 at the run limit; 122 when it
+# was stopped as starved of memory; 64 for --exclusive nested in a contained
+# run. An interrupt exits 128 + the signal from its trap.
 # shellcheck disable=SC2034  # RUN_* and CALL_* are read by the modules
 run_call() {
     RUN_LABEL=${REQUESTED_LABEL:-$(command_label "${COMMAND_ARGV[@]}")}

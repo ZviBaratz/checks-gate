@@ -51,6 +51,9 @@ What it does not do:
   ```
   Without them the slice has no limit files, and every heavy run is journaled
   `limits-mismatch`.
+- **Pressure stall information** (`/proc/pressure/memory` exists) and more swap than the slice may
+  use (2 GiB), to tell a starved run. Without either, no run is stopped as starved, and nothing
+  else changes.
 - **Kernel 5.19 or later** for `memory.peak`. On an older kernel the journal's `peak_mib` is
   empty. Nothing else changes.
 - **`XDG_RUNTIME_DIR`** set to an absolute path, as a login session sets it. Without it, as
@@ -166,6 +169,7 @@ checks --status
 | the command's own | it ran: contained, or once in place | read it as the command's |
 | **75** | **not run.** `checks` gave up without running the command | **report it, and do not run the command without `checks` instead** |
 | 124 | the run outlived the run limit (two hours) and was stopped; a `checks:` line says so | report a stop by the gate, not a test failure |
+| 122 | the run was starved of memory for ten minutes and was stopped; a `checks:` line says so | not a test failure. Do what the line says before running it again: usually, give it less to do at once, such as fewer parallel jobs (`cargo test -j1`) |
 | 64 | a usage error | fix the call |
 | 137 with a `checks:` line | the run was killed by SIGKILL; the line says whether the slice counted an OOM kill | report a kill, not a test failure |
 | 128 + N | interrupted by SIGTERM, SIGINT or SIGHUP (N = 15, 2 or 1) | as for any interrupted command |
@@ -194,11 +198,27 @@ verdict:
 - **no OOM kill counted:** the line points at `journalctl -u systemd-oomd`, which kills with
   SIGKILL without counting one.
 
+**122** is given when, for ten minutes in a row, `checks.slice` was at its `MemoryHigh` with its
+`MemorySwapMax` used up, and the run was stalled on memory for at least 3% of the last minute.
+The kernel does not kill such a run. It would crawl, with every other call waiting behind it.
+The line gives the readings:
+
+```
+checks: cargo test — stopped: starved of memory for 10m at the limits of checks.slice (memory 6144 of 6144 MiB; swap 2047 of 2048 MiB, 1228 of it this run's own; stalled 12.88% of the last minute); rerun as it is, it would likely starve again: give it less to do at once, such as fewer parallel jobs
+```
+
+- **When most of the swap is not the run's own,** the line says so instead: runs that have ended left
+  it there, for example as files in a `/tmp` held in memory. A smaller run would starve too, until
+  those files are gone.
+- **A higher `--needs-mib` does not help.** It changes when a run is admitted, not how much it may
+  use.
+- **Only heavy runs in a scope are watched.**
+
 **128 + N:** while waiting, the ticket is removed; while running, the run is stopped. Both are
 journaled `interrupted`. No other signal is trapped. One that ends a waiter, SIGQUIT for
 example, leaves its ticket for the next caller to remove as stale, and journals nothing.
 
-A command that itself exits 75, 124 or 64 has the same status as the gate. The journal tells
+A command that itself exits 75, 122, 124 or 64 has the same status as the gate. The journal tells
 them apart.
 
 ## `checks --status`
@@ -262,13 +282,16 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
 | `run_s` | seconds run, counted poll by poll |
 | `peak_mib` | the scope's `memory.peak`, page cache included; empty when unknown |
 | `leftovers` | how many processes were stopped after the command returned |
-| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale |
+| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; and `starved_s=N`, the longest the run starved in a row, when it did |
 
 - **Events:** `started`, `ended`, `gave-up`, `interrupted`, `nested`, `stale-admission`,
-  `run-limit`, `oom-kill`.
-- **A run that started ends with exactly one** of `ended`, `run-limit`, `oom-kill` or
-  `interrupted`, written last. `leftovers` is empty for the last three, where the whole run was
+  `run-limit`, `starved`, `oom-kill`.
+- **A run that started ends with exactly one** of `ended`, `run-limit`, `starved`, `oom-kill` or
+  `interrupted`, written last. `leftovers` is empty for the last four, where the whole run was
   stopped at once.
+- **A `starved` line's `detail`** also holds what was read when the run was stopped: the slice's
+  `memory.current`, `memory.high`, `memory.swap.current` and `memory.swap.max`, how much of that
+  swap was the run's own (`run_swap`), and the run's `full_avg60`.
 - **A `checks` killed with SIGKILL journals nothing.** Its run record is removed once stale.
 - **`contained`** takes one of these values:
   - `yes`: in `checks.slice`, with the limits `checks` expects;
@@ -364,7 +387,7 @@ exec checks [options] -- "$@"
 | `CPUWeight=` | 20 | against the default 100 of `app.slice` and `session.slice`: a suite gets a small share of a busy CPU and all of an idle one |
 | `MemoryHigh=` | 6G | above it the suite is throttled and its own pages are reclaimed first: it slows, and the rest of the desktop keeps its memory |
 | `MemoryMax=` | 8G | a runaway suite is killed inside the slice, never anything outside it |
-| `MemorySwapMax=` | 2G | the suite may spill this far into swap; past it, throttling turns into reclaim and then a kill |
+| `MemorySwapMax=` | 2G | the suite may spill this far into swap; past it, at `MemoryHigh` too, it can starve: a suite that has stalled there for ten minutes is stopped (status 122) |
 
 - **The values are sized for a workstation with about 32 GiB of RAM.** On a different machine,
   change them in both `systemd/checks.slice` and `lib/config.sh`.
@@ -421,8 +444,15 @@ exec checks [options] -- "$@"
     one set on purpose.
   - Taking the directories from the account is planned for v0.2.0. The seams and the hand-set
     admission have no fix yet.
-- **An unknown command admitted at 3.5 GiB can grow to the slice's 8G plus 2G of swap** before
-  anything stops it.
+- **An unknown command admitted at 3.5 GiB can grow to the slice's 8G plus 2G of swap** before it
+  is killed. Only one that starves on the way is stopped sooner.
+- **A starved run is not told apart where swap is missing,** or fills before the slice has used its
+  2G. It holds the slot until the run limit.
+- **Only a heavy run in a scope is stopped as starved.** An exclusive run has no limits to starve
+  at, and a run in place has no cgroup to read. A starving run whose `checks` was killed is
+  bounded only by systemd, at the run limit plus 300 s.
+- **What ended runs left in memory counts against the next one.** A file left in a `/tmp` held in
+  memory stays charged to `checks.slice`, so a later run reaches the swap limit sooner.
 - **A `checks` killed with SIGKILL journals nothing.** systemd stops its scope at the run limit
   plus 300 s. A run in place is bounded by nothing.
 - **`scripts/test-checks-systemd.sh` is never run through `checks`**, so it is not gated itself.
@@ -430,7 +460,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (151 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (174 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 
@@ -445,8 +475,8 @@ processes, with stubs for `systemd-run` and `systemctl`. The stub models both ca
 - **Its sections:** arguments, settings and labels; the queue; windows and holds; admission and
   running in place (the floor, the slot, both witnesses, giving up, signals, timers and
   descriptors, the run limit, leftovers); running in a scope (nesting, never rerunning, the
-  placement check, leftovers, OOM kills); `--status`; and a row that fails when the sentence
-  above does not name the table's total.
+  placement check, leftovers, OOM kills); a run starved of memory; `--status`; and a row that
+  fails when the sentence above does not name the table's total.
 
 **The real check, `scripts/test-checks-systemd.sh` (11 rows), runs against the user manager and
 the kernel's files.** Run it directly, never through `checks`: inside a run it would find
