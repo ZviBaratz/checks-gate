@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **The gate's files are a documented format, version 1,** for a program that shows what runs and what
+  waits: the guide's "Reading the gate's state". A ticket has two new keys: `format=1`, and
+  `waits_on`, which is `turn`, `run`, `memory`, `window` or `unknown`. Everything that read a ticket
+  before still can.
+- **A label looks past `timeout`, `systemd-run`, `bash` and `python -m`** to the command they start,
+  as it did past `env`: `timeout 600 npm test` is `npm test`. When `checks` cannot tell for certain,
+  the label is the wrapper's own name. A command's need is looked up as before.
 - **A heavy run starved of memory is stopped, with exit status 122,** instead of crawling until the
   two-hour run limit with every other call waiting behind it (#14). It is starved when, for ten
   minutes in a row, `checks.slice` is at its `MemoryHigh` with its `MemorySwapMax` used up, and the
@@ -23,8 +30,17 @@ All notable changes to this project are documented here. The format follows
 - **A run stopped as starved by what ended runs left is told which folders:** the largest three that
   the journal records and that still hold a file from then.
 
+### Changed
+
+- **A label leaves out a second word that has a digit or a `:` in it,** as a token or a
+  `user:password` has: `make e2e` is now `make`. It also leaves out the second word of `echo` and `printf`, and a first
+  word that is an assignment or a whole command line.
+
 ### Fixed
 
+- **The argument of an `env` option that `checks` does not know no longer reaches the label.**
+- **A call interrupted as its run was about to start is journaled before its run record goes,** as
+  every other run is.
 - **The docs no longer say that running out of swap ends in a kill.** Between `MemoryHigh` and
   `MemoryMax` the kernel throttles a run and leaves it alive.
 

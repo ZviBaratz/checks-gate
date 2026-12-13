@@ -1,0 +1,620 @@
+#!/usr/bin/env bash
+#
+# scripts/test-checks-format.sh
+# =============================
+#
+# State table for what other programs read of bin/checks: the files of
+# docs/guide.md, "Reading the gate's state", and the labels in them. A program
+# that shows the queue has only these, so a row fails when a documented key goes
+# from a file the gate writes, or from the guide.
+#
+# HERMETIC, as scripts/test-checks.sh is: every row runs under a fresh
+# CHECKS_TEST_ROOT (newroot), with a stand-in for systemd-run that runs the
+# in-scope stage with no scope, and CHECKS_ADMITTED unset. The tickets, records
+# and journal lines read here are written by the real command.
+#
+# "Could not run" is exit 2, never a pass. The suite asserts its own row total.
+#
+# Requires: bash >= 5.1, awk, cat, cut, env, flock, grep, mktemp, mv, paste, sed, sort, stat, tail,
+# tr. No sudo, no network.
+#
+# Usage: systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-format.sh
+
+set -uo pipefail
+
+REPOSITORY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+CHECKS_COMMAND="$REPOSITORY_DIR/bin/checks"
+CHECKS_LIB_DIR="$REPOSITORY_DIR/lib"
+GUIDE_PATH="$REPOSITORY_DIR/docs/guide.md"
+
+PASS=0; FAIL=0
+ok()    { printf '  \033[0;32m✓\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
+bad()   { printf '  \033[1;31m✗\033[0m %s\n' "$*"; FAIL=$((FAIL+1)); }
+# check NAME ACTUAL EXPECTED — one row: passes when ACTUAL is EXPECTED, byte for byte.
+check() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1 — expected '$3', got '$2'"; fi; }
+# cannot_run REASON — the table could not run: says why on stderr and exits 2.
+# Never called inside $(…), where the exit would end only the substitution.
+cannot_run() { printf '\033[1;31mCANNOT RUN\033[0m: %s\n' "$*" >&2; exit 2; }
+# section TITLE — prints a section heading.
+section() { printf '\n%s\n' "$1"; }
+
+readonly MINIMUM_BASH_MAJOR=5 MINIMUM_BASH_MINOR=1
+if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
+      (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
+    cannot_run "bash $BASH_VERSION is older than $MINIMUM_BASH_MAJOR.$MINIMUM_BASH_MINOR"
+fi
+for tool in awk cat cut env flock grep mktemp mv paste sed sort stat tail tr; do
+    command -v "$tool" >/dev/null || cannot_run "$tool is required"
+done
+[[ -r $GUIDE_PATH ]] || cannot_run "$GUIDE_PATH cannot be read"
+
+# unset_seams — unsets every CHECKS_TEST_* seam, so none the caller exported
+# steers a row that did not set it.
+unset_seams() {
+    local seam_name
+    while IFS= read -r seam_name; do
+        unset "$seam_name"
+    done < <(compgen -v CHECKS_TEST_)
+}
+unset_seams
+unset CHECKS_ADMITTED
+
+T="$(mktemp -d)" || cannot_run "mktemp"
+# The calls a row started, each the leader of its own group.
+background_pids=()
+# cleanup_table — kills what a row left running, then removes the temp dir.
+cleanup_table() {
+    local background_pid
+    for background_pid in "${background_pids[@]}"; do
+        # A group that has ended is the usual case, not a fault.
+        kill -KILL -- "-$background_pid" 2>/dev/null
+    done
+    rm -rf -- "${T:?}"
+}
+trap cleanup_table EXIT
+
+# shellcheck source=SCRIPTDIR/../lib/config.sh
+source "$CHECKS_LIB_DIR/config.sh"
+# shellcheck source=SCRIPTDIR/../lib/journal.sh
+source "$CHECKS_LIB_DIR/journal.sh"
+# shellcheck source=SCRIPTDIR/../lib/words.sh
+source "$CHECKS_LIB_DIR/words.sh"
+# shellcheck source=SCRIPTDIR/../lib/queue.sh
+source "$CHECKS_LIB_DIR/queue.sh"
+
+# --- the contract, written down here -------------------------------------------
+# Version 1, as the guide lists it and never read from the code: a key that goes
+# from the code or from the guide fails a row. A key may be added to both; it is
+# then added here.
+readonly EXPECTED_FORMAT=1
+readonly -a DOCUMENTED_TICKET_KEYS=(format pid start_time kind label need_mib reason waits_on since)
+readonly -a DOCUMENTED_WAITS_ON=(window turn run memory unknown)
+readonly -a DOCUMENTED_RECORD_KEYS=(format kind label need_mib outer_pid started_at child_pid child_start
+                                    scope_dir in_place)
+readonly -a DOCUMENTED_JOURNAL_COLUMNS=(time event kind label checkout pid need_mib waited_s reason exit
+                                        contained run_s peak_mib leftovers detail)
+readonly -a DOCUMENTED_EVENTS=(started ended gave-up interrupted nested stale-admission run-limit
+                               starved oom-kill)
+
+# --- the harness ----------------------------------------------------------------
+readonly KIB_PER_MIB=1024
+readonly PLENTY_AVAILABLE_MIB=16384   # above the floor plus the largest need
+readonly LITTLE_AVAILABLE_MIB=1000    # below the floor
+readonly ROW_POLL_S=0.1
+readonly WAIT_FOR_POLL_S=0.05
+readonly WAIT_FOR_TIMEOUT_S=20
+readonly EARLY_ARRIVAL_US=1
+readonly LONG_AGO_EPOCH=1
+readonly LONG_STRING_WORDS=100000
+# Read whole, such a string takes many times this; the part read takes some 30 ms.
+readonly LONG_STRING_LIMIT_MS=3000
+# Made up: one in the shape of a token, and one of letters alone, as a password
+# can be.
+readonly MADE_UP_TOKEN=madeup5token7
+readonly MADE_UP_PASSWORD=swordfish
+
+NO_SCOPE_STUB="$T/systemd-run"
+# The options end at `--`; what follows is the in-scope stage, run as it is.
+cat >"$NO_SCOPE_STUB" <<'STUB' || cannot_run "writing $NO_SCOPE_STUB"
+#!/usr/bin/env bash
+while [[ $1 != -- ]]; do
+    [[ $1 != --description=* ]] || printf '%s\n' "$1" >>"$CHECKS_TEST_ROOT/descriptions"
+    shift
+done
+shift
+exec "$@"
+STUB
+chmod +x "$NO_SCOPE_STUB" || cannot_run "chmod $NO_SCOPE_STUB"
+
+# set_available_mib N — rewrites the root's meminfo so MemAvailable reads N MiB.
+set_available_mib() {
+    printf 'MemAvailable:   %d kB\n' "$(( $1 * KIB_PER_MIB ))" >"$ROOT/meminfo" ||
+        cannot_run "writing $ROOT/meminfo"
+}
+
+# newroot — a fresh CHECKS_TEST_ROOT, exported as ROOT and CHECKS_TEST_ROOT,
+# with an empty runtime/, state/ and windows.d/, an idle checks.slice, plenty of
+# memory, and the stand-in for systemd-run. Loads the settings in this shell
+# too, so QUEUE_DIR and RUNS_DIR are the root's.
+newroot() {
+    unset_seams
+    ROOT_MADE_AT=$EPOCHSECONDS
+    ROOT="$(mktemp -d "$T/root.XXXXXX")" || cannot_run "mktemp for a test root"
+    mkdir -p "$ROOT/state" "$ROOT/windows.d" "$ROOT/cgroup/checks.slice" || cannot_run "making $ROOT"
+    mkdir -m 0700 "$ROOT/runtime" || cannot_run "making $ROOT/runtime"
+    printf 'populated 0\n' >"$ROOT/cgroup/checks.slice/cgroup.events" || cannot_run "writing the slice"
+    printf '0::/test.scope\n' >"$ROOT/self_cgroup" || cannot_run "writing $ROOT/self_cgroup"
+    export CHECKS_TEST_ROOT="$ROOT" CHECKS_TEST_USER_CGROUP_DIR="$ROOT/cgroup"
+    export CHECKS_TEST_MEMINFO="$ROOT/meminfo" CHECKS_TEST_SELF_CGROUP="$ROOT/self_cgroup"
+    export CHECKS_TEST_SYSTEMD_RUN="$NO_SCOPE_STUB" CHECKS_TEST_SYSTEMCTL=true
+    export CHECKS_TEST_POLL_S=$ROW_POLL_S
+    set_available_mib "$PLENTY_AVAILABLE_MIB"
+    checks_load_settings || cannot_run "loading the settings under $ROOT"
+    ensure_runtime_dir || cannot_run "making the runtime directory under $ROOT"
+}
+
+# start_call ARGS... — starts `checks ARGS...` in the background, in a process
+# group of its own, and sets call_pid.
+start_call() {
+    set -m
+    "$CHECKS_COMMAND" "$@" </dev/null >"$ROOT/call_out" 2>&1 &
+    call_pid=$!
+    set +m
+    disown "$call_pid"
+    background_pids+=("$call_pid")
+}
+
+# wait_for WHAT COMMAND... — polls COMMAND until it succeeds; a table that waits
+# in vain for WHAT could not run.
+wait_for() {
+    local awaited=$1 deadline_s=$(( EPOCHSECONDS + WAIT_FOR_TIMEOUT_S ))
+    shift
+    until "$@" >/dev/null 2>&1; do
+        (( EPOCHSECONDS < deadline_s )) ||
+            cannot_run "no $awaited within $WAIT_FOR_TIMEOUT_S s; the call said: $(cat "$ROOT/call_out")"
+        sleep "$WAIT_FOR_POLL_S"
+    done
+}
+
+# find_call_file DIRECTORY NAME_PATTERN — sets call_file to the first file of
+# DIRECTORY whose name matches NAME_PATTERN; returns 1 when there is none.
+find_call_file() {
+    local candidate_path
+    for candidate_path in "$1"/*; do
+        [[ ${candidate_path##*/} =~ $2 && -r $candidate_path ]] || continue
+        call_file=$candidate_path
+        return 0
+    done
+    return 1
+}
+
+# waits_with_reason REASON_START — succeeds when the ticket of call_pid, which
+# it sets call_file to, gives a reason that starts with REASON_START.
+waits_with_reason() {
+    find_call_file "$QUEUE_DIR" "^[0-9]+-$call_pid\$" || return 1
+    [[ $(ticket_field "$call_file" reason) == "$1"* ]]
+}
+
+# run_is_recorded — succeeds when the run of call_pid has a record that names
+# its child, and sets call_file to it.
+run_is_recorded() {
+    find_call_file "$RUNS_DIR" "^$call_pid-[0-9]+\$" && [[ -n $(ticket_field "$call_file" child_pid) ]]
+}
+
+# run_is_in_place — succeeds when that record says the run is in place.
+run_is_in_place() { run_is_recorded && [[ -n $(ticket_field "$call_file" in_place) ]]; }
+
+# call_is_gone — succeeds when the call call_pid has ended.
+call_is_gone() { ! kill -0 "$call_pid" 2>/dev/null; }
+
+# end_call — stops the call call_pid and waits until it is gone.
+end_call() {
+    kill -TERM "$call_pid"
+    wait_for "end of the stopped call" call_is_gone
+}
+
+# field_values FILE KEY... — prints the value of each KEY in FILE, each followed
+# by a bar.
+field_values() {
+    local key_file=$1 key
+    shift
+    for key in "$@"; do
+        printf '%s|' "$(ticket_field "$key_file" "$key")"
+    done
+}
+
+# time_is_recent FILE KEY — prints `recent` when the value of KEY in FILE is a
+# time in whole seconds since the current root was made, else the value.
+time_is_recent() {
+    local recorded_time
+    recorded_time=$(ticket_field "$1" "$2")
+    if [[ $recorded_time =~ ^[0-9]+$ ]] && (( recorded_time >= ROOT_MADE_AT && recorded_time <= EPOCHSECONDS )); then
+        recorded_time=recent
+    fi
+    printf '%s' "$recorded_time"
+}
+
+# missing_keys FILE KEY... — prints each KEY with no line of its own in FILE.
+missing_keys() {
+    local key_file=$1 key
+    shift
+    for key in "$@"; do
+        grep -q "^$key=" "$key_file" || printf '%s ' "$key"
+    done
+}
+
+# guide_names HEADING COLUMN_NAME — prints, on one line, the first column of the
+# guide's table whose first column is headed COLUMN_NAME, under HEADING.
+guide_names() {
+    awk -F'|' -v heading="$1" -v column_name="$2" '
+        /^#/ { in_section = ($0 == heading); table_row = 0; next }
+        !in_section { next }
+        !/^\|/ { table_row = 0; next }
+        { name = $2; gsub(/[ `]/, "", name); table_row++ }
+        table_row == 1 { is_wanted = (name == column_name); next }
+        is_wanted && name !~ /^-+$/ { print name }' "$GUIDE_PATH" | paste -sd' ' -
+}
+
+# ==============================================================================
+section "a waiting call"
+
+newroot
+printf 'hold %s\n' "$ROOT/HOLD" >"$ROOT/windows.d/lane" || cannot_run "writing a registry entry"
+printf 'measuring\n' >"$ROOT/HOLD" || cannot_run "writing a hold"
+start_call --needs-mib 100 -- timeout 60 make test
+wait_for "ticket behind the hold" waits_with_reason "hold "
+check "a waiting call's ticket has every documented key" \
+      "$(missing_keys "$call_file" "${DOCUMENTED_TICKET_KEYS[@]}")" ""
+check "its values: the format, the process, the kind, the label, the need and since when" \
+      "$(field_values "$call_file" format pid start_time kind label need_mib)$(time_is_recent "$call_file" since)" \
+      "$EXPECTED_FORMAT|$call_pid|$(pid_start_time "$call_pid")|heavy|make test|100|recent"
+check "a hold: it waits on window" "$(ticket_field "$call_file" waits_on)" window
+# The reason's age is set back first: a ticket written again would have a new one.
+aged_ticket=$(sed "s/^since=.*/since=$LONG_AGO_EPOCH/" "$call_file")
+# Renamed into place, as the gate's own writes are: the call reads it meanwhile.
+{ printf '%s\n' "$aged_ticket" >"$ROOT/aged" && mv -f -- "$ROOT/aged" "$call_file"; } ||
+    cannot_run "ageing the ticket's reason"
+ticket_time=$(stat -c %.9Y "$call_file")
+ticket_was_touched() { [[ $(stat -c %.9Y "$call_file") != "$ticket_time" ]]; }
+wait_for "heartbeat" ticket_was_touched
+check "the heartbeat changes the ticket's time and nothing else" "$(cat "$call_file")" "$aged_ticket"
+printf 'neither a hold nor a window\n' >"$ROOT/windows.d/lane" || cannot_run "spoiling the registry entry"
+wait_for "ticket behind a registry that cannot be read" waits_with_reason "$ROOT/windows.d/lane:1: unparsable"
+check "a registry that cannot be read still counts as window" "$(ticket_field "$call_file" waits_on)" window
+# Nothing is registered any more, and the next condition in line is memory.
+set_available_mib "$LITTLE_AVAILABLE_MIB"
+: >"$ROOT/windows.d/lane" || cannot_run "emptying the registry entry"
+wait_for "ticket waiting for memory" waits_with_reason "memory: needs"
+check "too little memory: the word changes with the reason" "$(ticket_field "$call_file" waits_on)" memory
+check "a ticket written again for a new reason still has every documented key" \
+      "$(missing_keys "$call_file" "${DOCUMENTED_TICKET_KEYS[@]}")" ""
+: >"$ROOT/meminfo" || cannot_run "emptying the meminfo"
+wait_for "ticket that cannot read the memory" waits_with_reason "memory: MemAvailable cannot be read"
+check "memory that cannot be read still counts as memory" "$(ticket_field "$call_file" waits_on)" memory
+first_pid=$call_pid
+start_call -- true
+wait_for "ticket behind another" waits_with_reason "not next: "
+check "another call goes first: it waits on turn" "$(ticket_field "$call_file" waits_on)" turn
+end_call
+call_pid=$first_pid
+end_call
+
+# A record whose child is this table; emptied, it names no live run.
+newroot
+planted_record="$RUNS_DIR/$$-1"
+printf 'format=1\nkind=heavy\nlabel=planted\nneed_mib=1\nchild_pid=%s\nchild_start=%s\n' \
+    "$$" "$(pid_start_time "$$")" >"$planted_record" || cannot_run "planting a run record"
+start_call -- true
+wait_for "ticket behind a run" waits_with_reason "live run: "
+check "an earlier run is alive: it waits on run" "$(ticket_field "$call_file" waits_on)" run
+printf 'populated unclear\n' >"$ROOT/cgroup/checks.slice/cgroup.events" || cannot_run "spoiling the slice"
+: >"$planted_record" || cannot_run "emptying the planted record"
+wait_for "ticket behind a slice that cannot be read" waits_with_reason "cannot tell whether a run is alive"
+check "a run that cannot be ruled out still counts as run" "$(ticket_field "$call_file" waits_on)" run
+printf 'populated 0\n' >"$ROOT/cgroup/checks.slice/cgroup.events" || cannot_run "writing the slice"
+wait_for "end of the call" call_is_gone
+
+newroot
+exec {slot_fd}>>"$SLOT_LOCK_PATH" || cannot_run "opening the slot lock"
+flock -n "$slot_fd" || cannot_run "taking the slot lock"
+start_call -- true
+wait_for "ticket behind the slot" waits_with_reason "slot busy"
+check "another call holds the slot: it waits on run" "$(ticket_field "$call_file" waits_on)" run
+flock -u "$slot_fd"
+exec {slot_fd}>&-
+wait_for "end of the call" call_is_gone
+
+newroot
+mkdir "$SLOT_LOCK_PATH" || cannot_run "putting a directory in the slot lock's place"
+start_call --exclusive -- true
+wait_for "ticket that cannot use the slot lock" waits_with_reason "cannot open the slot lock"
+check "a slot lock that cannot be used: an exclusive call's ticket says so, and waits on unknown" \
+      "$(field_values "$call_file" kind waits_on)" "exclusive|unknown|"
+end_call
+
+newroot
+new_ticket=$(ticket_create heavy fresh 100) || cannot_run "making a ticket"
+check "a ticket not looked at yet waits on unknown, has no reason, and has every documented key" \
+      "$(field_values "$new_ticket" waits_on reason)$(missing_keys "$new_ticket" "${DOCUMENTED_TICKET_KEYS[@]}")" \
+      "unknown||"
+arrival_before_us=${EPOCHREALTIME/[.,]/}
+later_ticket=$(ticket_create heavy later 100) || cannot_run "making a ticket"
+later_name=${later_ticket##*/}
+later_arrival_us=${later_name%-*}
+check "a ticket is named by its arrival in microseconds and its pid" \
+      "$(( later_arrival_us >= arrival_before_us && later_arrival_us <= ${EPOCHREALTIME/[.,]/} )):${later_name#*-}" "1:$$"
+
+# Tickets of two versions meet in one queue while a checkout is being updated.
+newroot
+newer_ticket=$(ticket_create heavy newer 100) || cannot_run "making a ticket"
+printf 'key_of_a_later_version=1\n' >>"$newer_ticket" || cannot_run "adding a key"
+older_ticket="$QUEUE_DIR/$EARLY_ARRIVAL_US-$$"
+printf 'pid=%s\nstart_time=%s\nkind=heavy\nlabel=older\nneed_mib=100\nreason=a run is live\nsince=0\n' \
+    "$$" "$(pid_start_time "$$")" >"$older_ticket" || cannot_run "planting a 0.1.0 ticket"
+"$CHECKS_COMMAND" --status >"$ROOT/status_out" 2>&1
+check "a 0.1.0 ticket without the new keys, and one with a key not known, keep their places" \
+      "$(queue_head):$(grep -o "[0-9]\. heavy '[a-z]*'" "$ROOT/status_out" | paste -sd, -)" \
+      "$older_ticket:1. heavy 'older',2. heavy 'newer'"
+
+# ==============================================================================
+section "a run"
+
+# A command that runs until the file after it exists.
+# shellcheck disable=SC2016  # the words are the inner shell's, by design
+UNTIL_FILE=(bash -c 'until [[ -e $1 ]]; do sleep 0.05; done' _)
+RECORD_KEYS_WITH_KNOWN_VALUES=(format kind label need_mib outer_pid in_place)
+
+newroot
+start_call --needs-mib 100 --label 'in a scope' -- "${UNTIL_FILE[@]}" "$ROOT/end"
+wait_for "run record" run_is_recorded
+check "the record of a run in a scope has every documented key but in_place" \
+      "$(missing_keys "$call_file" "${DOCUMENTED_RECORD_KEYS[@]}")" "in_place "
+check "its values: the format, the kind, the label, the need, the process and when it started" \
+      "$(field_values "$call_file" "${RECORD_KEYS_WITH_KNOWN_VALUES[@]}")$(time_is_recent "$call_file" started_at)" \
+      "$EXPECTED_FORMAT|heavy|in a scope|100|$call_pid||recent"
+recorded_child=$(ticket_field "$call_file" child_pid)
+check "its child is a live process with the start time it gives" \
+      "$(ticket_field "$call_file" child_start)" "$(pid_start_time "$recorded_child")"
+check "its scope_dir is the scope's directory in the slice" \
+      "$(ticket_field "$call_file" scope_dir)" "$ROOT/cgroup/checks.slice/checks-${call_file##*/}.scope"
+: >"$ROOT/end"
+wait_for "end of the run" call_is_gone
+check "a run that ended leaves no record, and its last line in the journal" \
+      "$(find_call_file "$RUNS_DIR" . && echo left):$(tail -n 1 "$JOURNAL_PATH" | cut -f2,4)" $':ended\tin a scope'
+
+newroot
+export CHECKS_TEST_SYSTEMD_RUN=false
+start_call --exclusive --needs-mib 100 --label 'in place' -- "${UNTIL_FILE[@]}" "$ROOT/end"
+wait_for "record of a run in place" run_is_in_place
+check "the record of an exclusive run in place has every documented key, with in_place=1" \
+      "$(missing_keys "$call_file" "${DOCUMENTED_RECORD_KEYS[@]}"):$(field_values "$call_file" "${RECORD_KEYS_WITH_KNOWN_VALUES[@]}")" \
+      ":$EXPECTED_FORMAT|exclusive|in place|100|$call_pid|1|"
+: >"$ROOT/end"
+wait_for "end of the run" call_is_gone
+
+# A signal between the record's writing and the command's start. The window is
+# too short to hit from outside, so the trap's function is called here, with a
+# journal that says whether the record was still there.
+newroot
+interrupted_record="$RUNS_DIR/$$-2"
+: >"$interrupted_record" || cannot_run "planting a run record"
+(
+    # shellcheck source=SCRIPTDIR/../lib/records.sh
+    source "$CHECKS_LIB_DIR/records.sh"
+    # shellcheck source=SCRIPTDIR/../lib/timer.sh
+    source "$CHECKS_LIB_DIR/timer.sh"
+    # shellcheck source=SCRIPTDIR/../lib/run.sh
+    source "$CHECKS_LIB_DIR/run.sh"
+    # shellcheck disable=SC2317,SC2329  # interrupt_call calls it
+    journal_append() { [[ ! -e $interrupted_record ]] || printf there >"$ROOT/record_when_journaled"; }
+    # shellcheck disable=SC2034  # interrupt_call reads them
+    CALL_RECORD=$interrupted_record CALL_TICKET='' RUN_CHILD_PID='' RUN_END_STATUS='' \
+        ACTIVE_TIMER_PID='' WAITED_MS=0 CALL_JOURNAL_FIELDS=()
+    interrupt_call TERM
+)
+interrupted_status=$?
+record_after=there
+[[ -e $interrupted_record ]] || record_after=gone
+check "a call interrupted before its command started is journaled, then its record goes" \
+      "$interrupted_status:$(cat "$ROOT/record_when_journaled"):$record_after" "143:there:gone"
+
+# ==============================================================================
+section "the journal and the guide"
+
+newroot
+"$CHECKS_COMMAND" --needs-mib 100 --label columns -- true >"$ROOT/call_out" 2>&1
+# event, kind, label, need_mib and exit, by their documented numbers.
+check "a journal line's columns stand where they are documented" \
+      "$(tail -n 1 "$JOURNAL_PATH" | cut -f2,3,4,7,10)" $'ended\theavy\tcolumns\t100\t0'
+check "the journal's first columns are the documented ones, in order" \
+      "${JOURNAL_COLUMNS[*]:0:${#DOCUMENTED_JOURNAL_COLUMNS[@]}}" "${DOCUMENTED_JOURNAL_COLUMNS[*]}"
+
+check "the guide lists every key of a ticket" \
+      "$(guide_names '### A waiting call' Key)" "${DOCUMENTED_TICKET_KEYS[*]}"
+check "the guide lists every word of waits_on" \
+      "$(guide_names '### A waiting call' waits_on)" "${DOCUMENTED_WAITS_ON[*]}"
+check "the guide lists every key of a run" "$(guide_names '### A run' Key)" "${DOCUMENTED_RECORD_KEYS[*]}"
+check "the guide lists every column of the journal" \
+      "$(guide_names '## The journal' Column)" "${DOCUMENTED_JOURNAL_COLUMNS[*]}"
+
+# The sentence wraps, so the guide is made one line, and each event is followed
+# by a comma but the last.
+# shellcheck disable=SC2016  # the guide's own backticks
+printf -v event_list '`%s`, ' "${DOCUMENTED_EVENTS[@]}"
+check "the guide lists every event of the journal" \
+      "$(tr -s '[:space:]' ' ' <"$GUIDE_PATH" | grep -c -F "**Events:** ${event_list%, }.")" 1
+
+# ==============================================================================
+section "labels see through what only starts another command"
+
+# In a directory with one script in it, so that no file of the caller's is named
+# like a second word.
+mkdir "$T/labels" || cannot_run "making $T/labels"
+cd "$T/labels" || cannot_run "cd $T/labels"
+: >script-file || cannot_run "writing a script"
+
+# check_label EXPECTED ARGV... — one row: the label of ARGV is EXPECTED.
+check_label() {
+    local expected_label=$1 command_text
+    shift
+    printf -v command_text '%q ' "$@"
+    check "$command_text" "$(command_label "$@")" "$expected_label"
+}
+
+check_label "npm test" timeout 600 npm test
+check_label "cargo test" timeout -vk 5 --signal=KILL --foreground 1.5h cargo test
+check_label "make test" env -iu HOME --chdir=/ - A=b make test
+check_label "make test" env --default-signal=PIPE make test
+check_label "make test" bash -o posix -c 'make test'
+check_label timeout timeout 60 -- make test
+check_label timeout timeout --not-an-option word 60 make
+check_label "make test" systemd-run --user --scope --quiet -p CPUWeight=20 --unit one make test
+check_label "make test" systemd-run -qGpMemoryMax=1G --setenv=A=b -- env C=d make test
+check_label systemd-run systemd-run --not-an-option word make
+check_label systemd-run systemd-run -z word make
+check_label pytest python3 -m pytest -q
+check_label "pip install" .venv/bin/python3.12 -X dev -Im pip install thing
+check_label "python sweep.py" python -u -W ignore tools/sweep.py now
+check_label "python script-file" python script-file
+check_label python3 python3 -c 'import make'
+check_label python3 python3 word
+check_label "bash test-x.sh" bash -eux scripts/test-x.sh all
+check_label "npm test" bash -c 'npm test 2>&1 | tail -n 5'
+check_label "cargo test" bash -euo pipefail -c 'cd web && A=b exec cargo test; make'
+check_label "go test" sh -lc $'set -e\ncd web || exit 1\ngo test ./...'
+check_label pytest systemd-run --scope timeout 60 bash -c 'timeout 50 python -m pytest'
+check_label "make test" bash -c 'mkdir -p out && rm -f out/log; make test'
+check_label bash bash -rcfile settings scripts/test-x.sh
+check_label bash bash -c 'for word in a b; do make; done'
+check_label bash bash
+
+# A string can be a whole script, and the call is not in the queue until its
+# label is made.
+# Made before the clock starts: making it takes longer than labelling it.
+printf -v long_string '%*s' "$LONG_STRING_WORDS" ''
+long_string="npm test ${long_string// /a }"
+label_start_us=${EPOCHREALTIME/[.,]/}
+long_string_label=$(command_label bash -c "$long_string")
+label_ms=$(( (${EPOCHREALTIME/[.,]/} - label_start_us) / 1000 ))
+check "a bash -c string of $LONG_STRING_WORDS words is labelled in under $LONG_STRING_LIMIT_MS ms" \
+      "$long_string_label:$(( label_ms < LONG_STRING_LIMIT_MS ))" "npm test:1"
+
+# ==============================================================================
+section "a label never carries a secret"
+
+leaking_labels='' leak_case_count=0
+# expect_no_leak ARGV... — counts a case, and adds its label to leaking_labels
+# when the made-up token or password is in it.
+expect_no_leak() {
+    local case_label
+    case_label=$(command_label "$@")
+    leak_case_count=$(( leak_case_count + 1 ))
+    if [[ $case_label == *"$MADE_UP_TOKEN"* || $case_label == *"$MADE_UP_PASSWORD"* ]]; then
+        leaking_labels+="[$case_label] "
+    fi
+}
+# Every place a command line could carry one: an assignment, an option's
+# argument, quoted text, a pipe, a comment, code, and a first word that is a
+# whole command line.
+for secret in "$MADE_UP_TOKEN" "$MADE_UP_PASSWORD"; do
+    expect_no_leak "TOKEN=$secret" make
+    expect_no_leak "TOKEN=a/$secret make test"
+    expect_no_leak "curl -u me:a/$secret"
+    expect_no_leak env "TOKEN=$secret" timeout 5 make
+    expect_no_leak env -a "$secret" make
+    expect_no_leak env -S "TOKEN=$secret make"
+    expect_no_leak env --arg "$secret" make
+    expect_no_leak env --not-an-option "$secret" make
+    expect_no_leak curl "me:$secret"
+    expect_no_leak "login<<<$secret"
+    expect_no_leak timeout 5 "login<<<$secret"
+    expect_no_leak "login<<<a/$secret"
+    expect_no_leak timeout 5 "login<<<a/$secret"
+    expect_no_leak "curl\${IFS}example.invalid/$secret"
+    expect_no_leak timeout 5 "a;b/$secret"
+    expect_no_leak "curl\${IFS}-ume:$secret"
+    expect_no_leak "https://me:$secret@example.invalid"
+    expect_no_leak timeout 5 "https://me:$secret@example.invalid"
+    expect_no_leak bash -rcfile "$secret" script-file
+    expect_no_leak timeout 5 -- "$secret" make
+    expect_no_leak echo "$secret"
+    expect_no_leak timeout --password "$secret" 5 make
+    expect_no_leak timeout -z "$secret" 5 make
+    expect_no_leak timeout "$secret" make
+    expect_no_leak timeout 5 "TOKEN=$secret make"
+    expect_no_leak systemd-run --setenv "TOKEN=$secret" make
+    expect_no_leak systemd-run -E "TOKEN=$secret" -p "Environment=TOKEN=$secret" make
+    expect_no_leak systemd-run --token "$secret" make
+    expect_no_leak systemd-run -z "$secret" make
+    expect_no_leak systemd-run --description "$secret" make
+    expect_no_leak python3 -c "login('$secret')"
+    expect_no_leak python3 -W "$secret" -m "$secret/x"
+    expect_no_leak python3 script-file "$secret"
+    expect_no_leak python3 - "$secret"
+    expect_no_leak bash -s "$secret"
+    expect_no_leak bash script-file "$secret"
+    expect_no_leak bash -c "TOKEN=$secret make"
+    expect_no_leak bash -c "export TOKEN='a; $secret b' && make"
+    expect_no_leak bash -c "export TOKEN=\"a; $secret b\" && make"
+    expect_no_leak bash -c "export TOKEN=a\\;$secret; make"
+    expect_no_leak bash -c "TOKEN=\$(cat; $secret) make"
+    expect_no_leak bash -c "TOKEN=\`cat; $secret\` make"
+    expect_no_leak bash -c "echo $secret | login --stdin"
+    expect_no_leak bash -c "echo $secret"
+    expect_no_leak bash -c "printf $secret | login"
+    expect_no_leak bash -c "cd web # ; $secret"
+    expect_no_leak bash -c $'cat <<EOF\n'"$secret"$'\nEOF'
+    expect_no_leak bash -c $'cd web <<EOF\n'"$secret"$'\nEOF'
+    expect_no_leak bash -c "curl -u me:$secret https://example.invalid"
+    expect_no_leak bash -c "curl https://me:$secret@example.invalid/x"
+    expect_no_leak bash -c make "$secret"
+done
+check "$leak_case_count command lines with a made-up secret: none of the labels has it" "$leaking_labels" ""
+check "a first argument with a digit in it, as a token has, is no subcommand" \
+      "$(command_label login "$MADE_UP_TOKEN")" login
+
+# From end to end: in everything the gate writes while the call waits, while it
+# runs, and after.
+newroot
+set_available_mib "$LITTLE_AVAILABLE_MIB"
+# gate_lines_with_token — prints how many lines of all that the gate has written
+# under the root hold the token: tickets, records, journal and descriptions.
+gate_lines_with_token() {
+    : >>"$ROOT/descriptions"
+    cat "$QUEUE_DIR"/* "$RUNS_DIR"/* "$STATE_DIR"/* "$ROOT/descriptions" 2>/dev/null |
+        grep -c -F -- "$MADE_UP_TOKEN"
+}
+start_call -- env "TOKEN=$MADE_UP_TOKEN" timeout 60 bash -c \
+    "TOKEN=$MADE_UP_TOKEN date +%s; until [[ -e $ROOT/end ]]; do sleep 0.05; done # $MADE_UP_TOKEN"
+wait_for "ticket waiting for memory" waits_with_reason "memory: "
+label_waiting=$(ticket_field "$call_file" label)
+token_line_counts=$(gate_lines_with_token)
+set_available_mib "$PLENTY_AVAILABLE_MIB"
+wait_for "run record" run_is_recorded
+label_running=$(ticket_field "$call_file" label)
+token_line_counts+=":$(gate_lines_with_token)"
+: >"$ROOT/end"
+wait_for "end of the run" call_is_gone
+token_line_counts+=":$(gate_lines_with_token)"
+check "a token in a command line is in nothing the gate writes: waiting, running and ended" \
+      "$token_line_counts" "0:0:0"
+check "the ticket, the record, the journal and the scope's description have the same label" \
+      "$label_waiting|$label_running|$(tail -n 1 "$JOURNAL_PATH" | cut -f4)|$(sort -u "$ROOT/descriptions")" \
+      "date|date|date|--description=checks: date"
+
+# --- the row total ------------------------------------------------------------
+# The total catches a row that VANISHED: every row that still ran would pass in
+# silence and the suite would print a green total.
+EXPECTED_ROWS=62
+
+check "docs/guide.md says $EXPECTED_ROWS rows" \
+      "$(grep -c -F "**\`scripts/test-checks-format.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1
+
+if (( PASS + FAIL != EXPECTED_ROWS )); then
+    printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \
+        "$EXPECTED_ROWS" "$((PASS + FAIL))"
+    FAIL=$((FAIL + 1))
+fi
+
+printf '\n=== %d passed, %d failed ===\n' "$PASS" "$FAIL"
+(( FAIL == 0 )) || exit 1
