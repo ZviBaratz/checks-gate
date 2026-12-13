@@ -62,7 +62,7 @@ that would rather not wait would set a knob if there were one. The only override
 directories follow `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `HOME`, and the seams apply whenever
 `CHECKS_TEST_ROOT` names an existing directory, so a caller can get a private queue and slot,
 and with the seams blind the slice witness. Taking the directories from the account is planned
-for v0.2.0.
+for a later version.
 
 ## Admission: a queue, then one slot
 
@@ -224,7 +224,7 @@ gate's journal, the peaks systemd logs for each scope, and `sysstat`'s pressure 
 
 | Run | Time at both limits | `full avg60`, machine-wide |
 |---|---|---|
-| starved, 12-08 | up to 35 min | 7.0 to 8.1 |
+| starved, 12-08 | up to 35 min | 0.46 a minute and a half in, then 7.0 to 8.1 |
 | starved, 12-08 | up to 66 min | 6.02 seven minutes in, then 11.9 to 13.9 |
 | healthy, 12-03 | at most 4 min 18 s, its whole length | not kept |
 | healthy, 12-09, the starved build rerun as one job | at most 4 min 10 s | 6.5, its one sample |
@@ -232,7 +232,8 @@ gate's journal, the peaks systemd logs for each scope, and `sysstat`'s pressure 
 
 - **Ten minutes** is more than twice the longest healthy run known to have stalled there, and
   under a third of the shortest starved one.
-- **3%** is half the lowest reading of a starved run, 6.02.
+- **3%** is half the lowest reading of a starved run once it had stalled, 6.02. The 0.46 is from
+  before that: the machine's last ten seconds then read 0.06.
 - **Pressure is needed** because of the last run: the two limits alone could have killed it.
 - **The limits are needed** because pressure alone does not tell the two apart: ordinary work
   on 12-07 averaged 9.4 over ten minutes.

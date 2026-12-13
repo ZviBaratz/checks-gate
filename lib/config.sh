@@ -32,8 +32,9 @@ if [[ $(declare -p SLOTS 2>/dev/null) != 'declare -r'* ]]; then
     # This much of a limit counts as at it.
     readonly STARVED_AT_LIMIT_PERCENT=98
     # The least `full avg60` of memory pressure that counts as stalled: half the
-    # lowest reading of a starved run. With those the whole machine read 6.02 to
-    # 13.9; with a healthy run of 1 h 53 min that had reached both limits, 0.2.
+    # lowest reading of a starved run once it had stalled. From then on the whole
+    # machine read 6.02 to 13.9; with a healthy run of 1 h 53 min that had
+    # reached both limits, 0.2.
     # Time is what spares a healthy run that stalls for a few minutes: one read 6.5.
     readonly STARVED_MIN_FULL_PRESSURE_PERCENT=3
     # A heavy run that leaves this much in memory is told so

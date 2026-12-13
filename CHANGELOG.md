@@ -34,12 +34,12 @@ All notable changes to this project are documented here. The format follows
 - **A call interrupted as its run was about to start is journaled before its run record goes,** as
   every other run is.
 - **A `starved` line's `detail` holds `memory.high=` and `memory.swap.max=` once,** as read when the
-  run was stopped, on a slice with the wrong limits too. They were there twice.
-- **The docs give the lowest pressure read during a starved run as it was:** 6.02, so the 3% that
-  counts as stalled is half of it. They also say that a stall from outside the slice counts, and
-  that one that has ended counts for up to three and a half minutes more.
+  run was stopped. On a slice with the wrong limits they were there twice.
+- **The docs give the lowest pressure read once a starved run had stalled as it was:** 6.02, so the
+  3% that counts as stalled is half of it. They also say that a stall from outside the slice
+  counts, and that one that has ended counts for up to three and a half minutes more.
 
-## 0.2.0 - 2026-12-12
+## 0.2.0 - 2026-12-13
 
 ### Added
 
