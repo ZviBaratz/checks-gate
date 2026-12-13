@@ -49,7 +49,8 @@ load_known_needs() {
 # `bash` or `sh`, and `python -m`: the program's name, the script an
 # interpreter runs, then the program's first argument. So
 # `timeout 600 pre-commit run` needs what `pre-commit run` does. A `-c` string
-# that runs more after its first command needs UNKNOWN_NEED_MIB, as does a
+# that runs more than its labelled command (after it, or by `source`, `.`,
+# `command` or `trap` before it) needs UNKNOWN_NEED_MIB, as does a
 # wrapper whose command cannot be told for certain: a need too small for what
 # runs is the fault to avoid, a need too large only waits longer. A table that
 # cannot be read is said on stderr and counts as no match, so the call waits

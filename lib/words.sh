@@ -71,6 +71,9 @@ if [[ $(declare -p SUBCOMMAND_PATTERN 2>/dev/null) != 'declare -r'* ]]; then
     # Commands that only prepare the one the string is for.
     readonly SHELL_SETUP_COMMANDS=' cd pushd popd set shopt export declare readonly unset source . ulimit umask
  trap command test mkdir rm sleep : true echo exit '
+    # Of those, the ones that can run a program or a script of their own: a
+    # string that uses one runs more than the command its label names.
+    readonly SHELL_SETUP_COMMANDS_THAT_RUN_CODE=' source . command trap '
     readonly SHELL_RESERVED_WORDS=' if then elif else fi for while until do done case esac in select function time coproc '
 fi
 
@@ -145,11 +148,12 @@ read_options() {
 # `$`, a redirection, a comment, or the end of MAX_SHELL_STRING_CHARS. So it
 # never takes a piece of a quoted text for a command. Sets SHELL_STRING_IS_WHOLE
 # to 1 when that command is the last thing in STRING, so it is all STRING runs
-# but for what only prepares it; else to 0, as when it goes on past a separator
-# or stops at a character it does not read. Returns 1 when it stops before it
-# has found the command's name.
+# but for what only prepares it; else to 0, as when it goes on past a separator,
+# stops at a character it does not read, or skipped a setup command that can
+# run code of its own (SHELL_SETUP_COMMANDS_THAT_RUN_CODE). Returns 1 when it
+# stops before it has found the command's name.
 read_shell_string_command() {
-    local rest=${1:0:MAX_SHELL_STRING_CHARS} word
+    local rest=${1:0:MAX_SHELL_STRING_CHARS} word skipped_code_runner=0
     # The quote makes a word that is cut short one that is not whole.
     (( ${#1} <= MAX_SHELL_STRING_CHARS )) || rest+='"'
     SHELL_STRING_WORDS=()
@@ -159,6 +163,8 @@ read_shell_string_command() {
             rest=${rest:${#BASH_REMATCH[0]}}
             (( ${#SHELL_STRING_WORDS[@]} > 0 )) || continue
             [[ $SHELL_SETUP_COMMANDS == *" ${SHELL_STRING_WORDS[0]} "* ]] || break
+            [[ $SHELL_SETUP_COMMANDS_THAT_RUN_CODE != *" ${SHELL_STRING_WORDS[0]} "* ]] ||
+                skipped_code_runner=1
             SHELL_STRING_WORDS=()
             continue
         fi
@@ -174,7 +180,7 @@ read_shell_string_command() {
     done
     [[ $rest =~ $SHELL_BLANKS_PATTERN ]] && rest=${rest:${#BASH_REMATCH[0]}}
     SHELL_STRING_IS_WHOLE=0
-    [[ -n $rest ]] || SHELL_STRING_IS_WHOLE=1
+    [[ -n $rest ]] || (( skipped_code_runner )) || SHELL_STRING_IS_WHOLE=1
     word=${SHELL_STRING_WORDS[0]-}
     [[ $word =~ $PROGRAM_WORD_PATTERN && $SHELL_SETUP_COMMANDS != *" $word "* &&
        $SHELL_RESERVED_WORDS != *" $word "* ]]

@@ -163,8 +163,9 @@ and 0.06 of a core for twenty.
   program's first argument. A wrapper in front of a known command must not make it claim more
   than it needs, since with two runs at once the need decides whether a second one starts.
 - **When the command cannot be told for certain, the need is 1536 MiB.** That covers a wrapper
-  option the label does not know and a `bash -c` string that runs more after its first command:
-  the label names that first command, but the need must not be its alone. A need too large only
+  option the label does not know and a `bash -c` string that runs more than the command its label
+  names: after it, or through `source`, `.`, `command` or `trap` before it. The need must not be
+  that command's alone. A need too large only
   waits longer; one too small admits a run the machine has no room for.
 - **A need above 8192 MiB is refused with 64.** That is the slice's `MemoryMax`: a contained run
   cannot use more, and a call waiting for memory the machine rarely has would hold the head of

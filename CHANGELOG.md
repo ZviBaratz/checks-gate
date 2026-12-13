@@ -55,8 +55,8 @@ All notable changes to this project are documented here. The format follows
   word that is an assignment or a whole command line.
 - **A command's need is looked up past the same wrappers as its label,** where it stopped at `env`:
   `timeout 600 pre-commit run` now needs 1088 MiB, as `pre-commit run` does, not the default 1536,
-  and `bash -x scripts/test-x.sh` matches `test-x.sh`. A `bash -c` string that runs more after its
-  first command needs the default, as does a wrapper option the label does not know.
+  and `bash -x scripts/test-x.sh` matches `test-x.sh`. A `bash -c` string that runs more than the
+  command its label names needs the default, as does a wrapper option the label does not know.
 
 ### Fixed
 

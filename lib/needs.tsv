@@ -4,7 +4,7 @@
 # `timeout`, `systemd-run`, `bash` or `sh`, and `python -m`: the basename of
 # the program, then of the script an interpreter runs, then of the program's
 # first argument. A command that matches no line needs UNKNOWN_NEED_MIB, as
-# does a `bash -c` string that runs more after its first command; --needs-mib
+# does a `bash -c` string that runs more than that command; --needs-mib
 # overrides both.
 #
 # One line per name: NAME<TAB>MiB. Lines starting with # are comments.

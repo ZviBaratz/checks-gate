@@ -535,8 +535,9 @@ window /home/me/work/plan/window.lock
   an interpreter runs, then of the program's first argument. `pre-commit run` and
   `timeout 600 pre-commit run` match `pre-commit`; `bash -x scripts/test-x.sh` matches `test-x.sh`.
 - **A command that cannot be told for certain needs 1536 MiB:** behind a wrapper option the label
-  does not know, or in a `bash -c` string that runs more after its first command
-  (`bash -c 'pre-commit run | tee log'`). Give such a call `--needs-mib`.
+  does not know, or in a `bash -c` string that runs more than the command its label names: after
+  it (`bash -c 'pre-commit run | tee log'`), or through `source`, `.`, `command` or `trap` before
+  it. Give such a call `--needs-mib`.
 - **A table that cannot be read, or holds a bad line,** is ignored whole, with a line on stderr.
   Every command then needs 1536 MiB.
 - **`--needs-mib` above 8192 is refused at once with 64.** That is the slice's `MemoryMax`, so a

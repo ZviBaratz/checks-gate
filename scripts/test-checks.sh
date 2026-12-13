@@ -1221,6 +1221,10 @@ check "behind a wrapper option that is not known, the need is 1536" \
       "$(need_for_command timeout --bogus 600 pre-commit run)" 1536
 check "a bash -c string that goes on past its first command needs 1536" \
       "$(need_for_command bash -c 'pre-commit run; frobnicate')" 1536
+check "a bash -c string that sources a script before its command needs 1536" \
+      "$(need_for_command bash -c '. ./heavy.sh && pre-commit run')" 1536
+check "a bash -c string that runs a program through command before its own needs 1536" \
+      "$(need_for_command bash -c 'command frobnicate; pre-commit run')" 1536
 check "a bash -c string piped on needs 1536" \
       "$(need_for_command bash -c 'pre-commit run | tee log')" 1536
 check "a bash -c string past its first command, inside another wrapper, needs 1536" \
