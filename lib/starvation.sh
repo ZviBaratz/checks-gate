@@ -24,6 +24,12 @@
 # never shows the second sign: such a run is not told apart, and holds the slot
 # until the run limit.
 #
+# Two heavy runs share the slice, and both limits. When both are starved, only
+# the one admitted later is stopped: the time a run has starved counts towards
+# its stop (STARVED_DUE_MS) only while no run admitted after it is stalled too
+# (later_run_is_stalled). Stopping the later one gives the earlier one its
+# memory back, and its time towards a stop starts again.
+#
 # Doubt is never starvation: a file that cannot be read or parsed, or a limit
 # of `max`, makes a poll that is not starved, and prints nothing, since it would
 # repeat at every poll. The run limit still bounds such a run.
@@ -31,9 +37,11 @@
 # Reads from config.sh: SLICE_CGROUP_DIR, STARVED_AT_LIMIT_PERCENT and
 # STARVED_MIN_FULL_PRESSURE_PERCENT; POLL_ELAPSED_MS, milliseconds_as_seconds
 # and milliseconds_as_age from timer.sh; BYTES_PER_MIB from in-scope.sh;
-# recorded_left_folders_text from left-in-memory.sh. Sets STARVED_MS, how long
-# the run has starved without a break; LONGEST_STARVED_MS, its longest such
-# stretch; and the STARVED_* readings of the last poll.
+# recorded_left_folders_text from left-in-memory.sh; record_paths, record_field
+# and record_is_claim from records.sh. Sets STARVED_MS, how long the run has
+# starved without a break; STARVED_DUE_MS, how much of that counts towards
+# stopping it; LONGEST_STARVED_MS, its longest starved stretch; and the
+# STARVED_* readings of the last poll.
 
 readonly MEMORY_PRESSURE_FILE=memory.pressure
 readonly WHOLE_PERCENT=100
@@ -99,21 +107,69 @@ run_is_starved() {
 
 # reset_starved_time — starts the count for a new run.
 reset_starved_time() {
-    STARVED_MS=0 LONGEST_STARVED_MS=0
+    STARVED_MS=0 STARVED_DUE_MS=0 LONGEST_STARVED_MS=0
 }
 
-# count_starved_poll SCOPE_DIR — counts the poll that just ended
+# run_was_admitted_later STARTED_AT NAME OTHER_STARTED_AT OTHER_NAME — succeeds
+# when the run of the first pair was admitted after the run of the second: a
+# later started_at, or the same second and a record name that sorts after. The
+# order is total, so of two runs exactly one is the later.
+run_was_admitted_later() {
+    [[ $1 =~ ^[0-9]+$ && $3 =~ ^[0-9]+$ ]] || return 1
+    (( $1 > $3 )) && return 0
+    (( $1 < $3 )) && return 1
+    [[ $2 > $4 ]]
+}
+
+# later_run_is_stalled RECORD — succeeds when a heavy run admitted after
+# RECORD's claims a slot and its own tasks are stalled on memory too, by the
+# third sign (the first two are the slice's, and so the same for both): that
+# run is the one to stop. Fails, without a RECORD, when there is none such, or
+# when its memory.pressure cannot be read: doubt about another run never
+# spares this one. Leaves this run's own STARVED_FULL_AVG60 readings as they
+# were.
+later_run_is_stalled() {
+    local own_record=${1-} record_path other_scope_dir found_later_stalled_run=1
+    local own_full_avg60=${STARVED_FULL_AVG60-} own_full_avg60_hundredths=${STARVED_FULL_AVG60_HUNDREDTHS-}
+    [[ -n $own_record ]] || return 1
+    local own_started_at
+    own_started_at=$(record_field "$own_record" started_at)
+    while IFS= read -r record_path; do
+        [[ -n $record_path && $record_path != "$own_record" && -r $record_path ]] || continue
+        [[ $(record_field "$record_path" kind) == "$TICKET_KIND_HEAVY" ]] || continue
+        run_was_admitted_later "$(record_field "$record_path" started_at)" "${record_path##*/}" \
+            "$own_started_at" "${own_record##*/}" || continue
+        record_is_claim "$record_path" || continue
+        other_scope_dir=$(record_field "$record_path" scope_dir)
+        read_full_stall "$other_scope_dir" || continue
+        if (( STARVED_FULL_AVG60_HUNDREDTHS >= STARVED_MIN_FULL_PRESSURE_PERCENT * HUNDREDTHS_PER_PERCENT )); then
+            found_later_stalled_run=0
+            break
+        fi
+    done < <(record_paths)
+    STARVED_FULL_AVG60=$own_full_avg60 STARVED_FULL_AVG60_HUNDREDTHS=$own_full_avg60_hundredths
+    return "$found_later_stalled_run"
+}
+
+# count_starved_poll SCOPE_DIR [RECORD] — counts the poll that just ended
 # (POLL_ELAPSED_MS): adds it to STARVED_MS when the run in SCOPE_DIR is starved,
 # else sets STARVED_MS back to 0. Keeps the longest stretch in
-# LONGEST_STARVED_MS.
+# LONGEST_STARVED_MS. STARVED_DUE_MS, what the run is stopped on, grows with
+# STARVED_MS only while no run admitted after RECORD's is stalled too
+# (later_run_is_stalled), and goes back to 0 while one is.
 count_starved_poll() {
     if ! run_is_starved "$1"; then
-        STARVED_MS=0
+        STARVED_MS=0 STARVED_DUE_MS=0
         return 0
     fi
     STARVED_MS=$(( STARVED_MS + POLL_ELAPSED_MS ))
     if (( STARVED_MS > LONGEST_STARVED_MS )); then
         LONGEST_STARVED_MS=$STARVED_MS
+    fi
+    if later_run_is_stalled "${2-}"; then
+        STARVED_DUE_MS=0
+    else
+        STARVED_DUE_MS=$(( STARVED_DUE_MS + POLL_ELAPSED_MS ))
     fi
 }
 

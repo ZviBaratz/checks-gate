@@ -60,11 +60,11 @@ the wait and run limits and the slice's limits are `readonly` in `lib/config.sh`
 that would rather not wait would set a knob if there were one. The only overrides are
 `CHECKS_TEST_*` seams for the tables. **Not yet watertight:** the runtime and registry
 directories follow `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and `HOME`, and the seams apply whenever
-`CHECKS_TEST_ROOT` names an existing directory, so a caller can get a private queue and slot,
+`CHECKS_TEST_ROOT` names an existing directory, so a caller can get a private queue and slots,
 and with the seams blind the slice witness. Taking the directories from the account is planned
 for a later version.
 
-## Admission: a queue, then one slot
+## Admission: a queue, then two slots
 
 - **Every call but a nested one writes a ticket**, named by arrival and pid, holding the pid's
   start time so a reused pid is told apart. A stale ticket is removed by whoever finds it.
@@ -72,24 +72,65 @@ for a later version.
   and would otherwise hold the head of the queue while its pid stays valid.
 
 Every 10 s a ticket is admitted when, in this order: no window or hold blocks it; it is next
-(exclusive tickets first, then the oldest); no earlier run is alive; and `MemAvailable` is at
-least the floor plus its need.
+(exclusive tickets first, then the oldest), or may pass the one that is; there is room for it
+beside the runs that are alive; and `MemAvailable` is at least the floor plus its need.
 
 **Why live `MemAvailable`, and no load average:** memory is what runs out, and `MemAvailable` is
 the kernel's estimate of what new work can use without swapping. The load average counts tasks
 blocked on I/O, swap-in included: under memory pressure, with many resident processes, it stays
 high, and a load gate would admit nothing. CPU is shared by the slice's weight instead.
 
-**The slot is one lock file, taken by the admitted call itself:**
-- **Nothing holds it while waiting.** `flock -n` is tried only once all four conditions hold, and
-  windows and live runs are checked again under it. Otherwise a waiter at the memory floor would
-  block a measurement that arrived behind it.
+### Two runs at once
+
+One run at a time was the first rule, since memory is what runs out. Measured over 2026-12-01 to
+12-13 on the machine it was built for, it cost 589 hours of waiting for 145 hours of runs, while
+84% of 5,779 runs peaked under 1 GiB.
+
+- **Room is counted in memory, against one budget of 6144 MiB.** That is the slice's `MemoryHigh`,
+  the line at which the kernel starts to throttle what is in it. Both runs live in the one slice,
+  so its limits bound the two together as they bound one: the rest of the machine sees no change.
+- **A live run counts at the larger of its need and its scope's `memory.peak` so far.** Needs alone
+  do not see the large runs: of 268 runs that reached 3 GiB, 232 had stated the default of 1536.
+  The peak includes page cache, so it counts too much, never too little.
+- **With nothing live, any run has room.** A need above the budget is not refused. It runs alone,
+  as every run did before.
+- **Doubt blocks.** Nothing starts beside a run in place, which has no scope to read, or beside
+  one whose peak cannot be read. A call that has been admitted and has not started its command
+  yet counts at its need: its record is written before the next call is admitted.
+- **An exclusive run stays alone,** both ways. It is a measurement.
+- **Replayed over those days:** with the budget at 6144 the waiting falls from 471 hours to between
+  73 and 132, with the two recorded peaks adding to more than 6 GiB for 5 to 8 hours. At 4096 it
+  falls to between 99 and 194, with 1 to 6 such hours. Those hours are upper estimates: two peaks
+  rarely fall together.
+
+**A call that fits may pass a head that cannot start.** A head that claims more memory than the
+machine has free holds everything behind it in strict order: on 2026-12-07 one did for 41 minutes,
+with 7 calls waiting.
+- **Only a head that waits on memory or on a run, and could not start now, is passed.** The call
+  that passes must itself have room and memory. A head that could start is never passed: it starts
+  at its next poll.
+- **For the head's first 10 minutes of such waiting, counted once.** After them nothing passes
+  it, so a large run is not starved by a stream of small ones. Every wait on memory that ended in
+  a start, over those twelve days, cleared within 6 minutes.
+- **The head says since when, in its ticket** (`head_waits_since`). The calls behind it read that
+  and decide for themselves: there is no daemon to decide for them.
+- **An exclusive head is never passed.** It goes ahead of every heavy call so that nothing new
+  starts while it waits.
+
+**A slot is a lock file, taken by the admitted call itself.** There are two, `slot.lock` and
+`slot-2.lock`, and a third lock, `admission.lock`, that makes admission one call at a time:
+- **Nothing holds a lock while waiting.** `flock -n` is tried only once all four conditions hold:
+  first the admission lock, then the first free slot. Windows and room are checked again under
+  them. Otherwise a waiter at the memory floor would block a measurement that arrived behind it.
+- **The admission lock is held until the call's run record is written.** The record is what the
+  next call counts. Without the lock two calls could each see room for one more run, and both take
+  it.
 - **Why `flock`:** the kernel releases it when its holder dies, so a killed gate leaves no stale
   lock. It is per open file description, so a call opening a lock its ancestor holds is refused
   by that ancestor; nested calls never take it.
-- **The `checks` process holds it for the whole run**, and releases it on exit, after leftovers
-  are stopped. The command, `systemd-run`, `systemctl` and every timer start with its descriptor
-  closed, so nothing a run leaves behind can keep the slot.
+- **The `checks` process holds its slot for the whole run**, and releases it on exit, after
+  leftovers are stopped. The command, `systemd-run`, `systemctl` and every timer start with the
+  locks' descriptors closed, so nothing a run leaves behind can keep a slot.
 
 **When the gate is killed, the lock goes and the run stays.** The kernel releases the lock of a
 `checks` killed by SIGKILL or the OOM killer, while its run keeps going. Two witnesses outlive it:
@@ -98,7 +139,9 @@ high, and a load gate would admit nothing. CPU is shared by the slice's weight i
   populated, and of a run in place, which has no scope;
 - **`checks.slice/cgroup.events` reading `populated 1` with no live record to explain it:** a
   heavy run whose record is gone, or was written where this call does not look. A witness file
-  that cannot be read blocks.
+  that cannot be read blocks. With two runs the slice is read scope by scope: each populated
+  cgroup in it must be the scope of a live record, so one recorded run does not explain another
+  that is not.
 
 **Waiting is counted poll by poll**, each poll clamped to between 0 and three intervals. On the
 wall clock alone, every waiter would give up on waking from a long suspend. As the sum of the
@@ -259,6 +302,12 @@ fewer parallel jobs do not help a run starved by what others left.
 **Doubt never stops a run.** A file that cannot be read, or a limit of `max`, reads as not starved.
 The run limit still bounds such a run.
 
+**Of two starved runs the one admitted later is stopped first.** The first two signs are the
+slice's, so both runs show them together. The earlier run's time towards its stop does not count
+while a later run is stalled too, by its own scope's pressure. Stopping the later one gives the
+earlier one the slice it was admitted to, and its ten minutes start again. A later run that gets
+on while the earlier one stalls spares nothing: the earlier one's time counts.
+
 **Not chosen:**
 - **A `MemoryHigh` near `MemoryMax`,** so that the kernel kills instead. Every heavy run could then
   take 2G more from the desktop before anything stopped it.
@@ -286,7 +335,9 @@ held 764 MiB of the 852 MiB that ended runs had in the slice.
 - **Swap and files in RAM are added up.** The kernel moves the pages between the two while the files
   stay: that folder went from 57 MiB in swap to 434 in six minutes, and the sum did not change.
 - **The slice is read, not the scope.** A run that is stopped takes its scope with it, and that is the
-  run most likely to leave something. One heavy run is live at a time, so the difference is its own.
+  run most likely to leave something. What the other live run's scope holds is taken off, before and
+  after. When another heavy run ended while this one ran, nothing is said: the difference may be
+  either's.
 - **The folder is a guess, kept honest by the size.** The kernel does not say whose a page is. Two
   other folders, of 475 and 262 MiB, were written to `/tmp` while a run was live, and were not its:
   the slice held too little for them. So a folder that holds more than was left is never named, nor one
@@ -344,7 +395,8 @@ inner call would wait on its own run until it gave up.
   `flock` and real child processes. Its `systemd-run` stub models both exit-1 cases and a scope
   that stays populated while anything it started lives, both probed on a real user manager.
 - **A real table** checks what only a real user manager can show: placement, limits read back,
-  unexpanded words, dispositions, stops, leftovers, a real OOM kill, a slice with no unit file.
+  two runs live at once, unexpanded words, dispositions, stops, leftovers, a real OOM kill, a slice
+  with no unit file.
 - **"Could not run" is exit 2, never a pass,** and each table asserts its own row total.
 - **Mutation sweeps,** run before 0.1.0 with a harness that is not in this repository: 39 mutants
   of the code, the guide and the table, put in one at a time, each failed at least one row of the
@@ -354,8 +406,12 @@ inner call would wait on its own run until it gave up.
 
 ## Decided
 
-- **One slot.** Decided 2026-11-30: memory is what runs out. `SLOTS` is a named constant, but
-  nothing reads it yet: the one lock file is the slot, and more slots need new admission code.
+- **One slot.** Decided 2026-11-30: memory is what runs out. Replaced on 2026-12-13.
+- **Two slots, within a budget of 6144 MiB counted at real use, and ten minutes of passing.**
+  Decided 2026-12-13, from the measurements in "Two runs at once". The budget goes down to 4096
+  if, two weeks after it goes live, the journal counts more than 3 runs stopped as starved or
+  OOM-killed while two were live (`beside=` in their `detail`). The slice's limits, the exclusive
+  run and the hour's give-up stay as they were.
 - **6G high, 8G max, 2G of swap, weight 20.** Decided 2026-11-30: containment ships with the
   gate, and the journal's peaks tune the values.
 - **A floor of 2048 MiB, and 1536 MiB for an unknown command.** Decided 2026-11-30: on the machine
@@ -374,4 +430,5 @@ inner call would wait on its own run until it gave up.
 
 **Asked for, not built:** the holder exemption, windows opened through `checks`, a per-call load
 cap that can only tighten, a need learned from anonymous memory, a per-run `MemoryHigh`,
-admission by memory pressure, more than one slot, offloading to a build machine.
+admission by memory pressure, more than two slots, a budget set per machine, offloading to a
+build machine.

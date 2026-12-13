@@ -221,7 +221,8 @@ call_gave_up() {
 # (admission_is_inherited) runs at once (run_nested_call); a stale
 # CHECKS_ADMITTED is journaled and the call goes on as a fresh one. A fresh
 # call takes a ticket, waits to be admitted (admission_wait), writes the run
-# record, journals `started` and runs the command in a transient scope
+# record and only then lets the next call be admitted (admission_release_turn),
+# journals `started` and runs the command in a transient scope
 # (run_contained), or once in place when no scope ran it. The traps for
 # SIGTERM, SIGINT and SIGHUP are set before the ticket exists. Returns the
 # command's status; 75 when it gave up without running it (waited too long, or
@@ -258,9 +259,12 @@ run_call() {
     CALL_TICKET=''
     if ! CALL_RECORD=$(record_create "$RUN_KIND" "$RUN_LABEL" "$RUN_NEED_MIB"); then
         CALL_RECORD=''
+        admission_release_turn
         call_gave_up 'run record' "could not write the run record in $RUNS_DIR"
         return "$EX_TEMPFAIL"
     fi
+    # The record is what the next call counts: only now may it be admitted.
+    admission_release_turn
     local waited_seconds
     milliseconds_as_seconds waited_seconds "$WAITED_MS"
     journal_append started "${CALL_JOURNAL_FIELDS[@]}" "waited_s=$waited_seconds" \

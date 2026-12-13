@@ -137,6 +137,8 @@ source "$CHECKS_LIB_DIR/queue.sh"
 source "$CHECKS_LIB_DIR/windows.sh"
 # shellcheck source=SCRIPTDIR/../lib/needs.sh
 source "$CHECKS_LIB_DIR/needs.sh"
+# shellcheck source=SCRIPTDIR/../lib/records.sh
+source "$CHECKS_LIB_DIR/records.sh"
 # shellcheck source=SCRIPTDIR/../lib/starvation.sh
 source "$CHECKS_LIB_DIR/starvation.sh"
 
@@ -1226,6 +1228,8 @@ readonly NEED_UNDER_FLOOR_ROW_MIB=900
 readonly NEED_OVER_FLOOR_ROW_MIB=1000
 readonly EXCLUSIVE_ROW_NEED_MIB=100
 readonly LARGE_AVAILABLE_MIB=20000
+# More than half the budget of 6144 MiB: two such runs never fit it together.
+readonly OVER_HALF_BUDGET_NEED_MIB=4096
 readonly LARGEST_NEED_MIB=8192
 readonly TRIGGER_TIMEOUT_S=10
 readonly GONE_TIMEOUT_S=5
@@ -1691,11 +1695,17 @@ check "the command holds no descriptor of the slot, in place" \
 
 admission_root
 export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
-# The holder is one process (flock -F execs sleep, which keeps the lock) and a
-# job of its own, so its group is $!. SIGTERM, since bash prints a job notice
-# for a SIGKILLed job; `wait` returns once it is gone, and the lock with it.
+# The holder is one process (each flock -F execs the next, and the last execs
+# sleep, which keeps every lock) and a job of its own, so its group is $!.
+# SIGTERM, since bash prints a job notice for a SIGKILLed job; `wait` returns
+# once it is gone, and the locks with it. It holds every slot: with one held, a
+# call takes another.
+slot_holder_command=(sleep "$LONG_SLEEP_S")
+for slot_lock_path in "${SLOT_LOCK_PATHS[@]}"; do
+    slot_holder_command=(flock -F "$slot_lock_path" "${slot_holder_command[@]}")
+done
 set -m
-flock -F "$SLOT" sleep "$LONG_SLEEP_S" </dev/null >/dev/null 2>&1 &
+"${slot_holder_command[@]}" </dev/null >/dev/null 2>&1 &
 slot_holder_pid=$!
 set +m
 wait_for "$TRIGGER_TIMEOUT_S" slot_is_held
@@ -1703,7 +1713,7 @@ slot_held_seen=$?
 rc=$(run_checks -- "${MARK_RAN[@]}")
 kill -TERM -- "-$slot_holder_pid"
 wait "$slot_holder_pid"
-check "a held slot is waited on as slot busy and given up at 75, not run" \
+check "with every slot held, a call waits on slot busy and gives up at 75, not run" \
       "$slot_held_seen:$rc:$(out_has 'slot busy'):$(ran_marker)" "0:75:1:not-run"
 
 admission_root
@@ -1783,13 +1793,17 @@ check "what a run in place leaves in its group is said on stderr, with the label
       "$(out_has "checks: $LEFTOVER_ROW_LABEL — stopped 1 process the command left running when it returned")" 1
 
 # --- Review Focus 3: two calls arriving together -------------------------------
+# Each needs more than half the budget, so the two never fit it together.
 admission_root
-env -u CHECKS_ADMITTED "$CHECKS_COMMAND" -- "$RECORD_SPAN" "$T/spans" >"$T/first_call_out" 2>&1 &
+env -u CHECKS_ADMITTED "$CHECKS_COMMAND" --needs-mib "$OVER_HALF_BUDGET_NEED_MIB" -- "$RECORD_SPAN" "$T/spans" \
+    >"$T/first_call_out" 2>&1 &
 first_call_pid=$!
-env -u CHECKS_ADMITTED "$CHECKS_COMMAND" -- "$RECORD_SPAN" "$T/spans" >"$T/second_call_out" 2>&1 &
+env -u CHECKS_ADMITTED "$CHECKS_COMMAND" --needs-mib "$OVER_HALF_BUDGET_NEED_MIB" -- "$RECORD_SPAN" "$T/spans" \
+    >"$T/second_call_out" 2>&1 &
 second_call_pid=$!
 wait "$first_call_pid" "$second_call_pid"
-check "two concurrent calls never overlap, and both run" "$(spans_overlap "$T/spans"):$(wc -l < "$T/spans")" "no:2"
+check "two concurrent calls that do not fit the budget together never overlap, and both run" \
+      "$(spans_overlap "$T/spans"):$(wc -l < "$T/spans")" "no:2"
 
 # ==============================================================================
 section "running in a scope"
@@ -2399,7 +2413,8 @@ export CHECKS_TEST_MAX_STARVED_S=$OUTLASTS_STARVED_LIMIT_S
 start_checks_background --label starving -- "${READY_THEN_SLEEP[@]}"
 wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/ready" || cannot_run "the starving run never started"
 export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
-rc=$(run_checks -- "${MARK_RAN[@]}")
+# It claims the largest need, so that it does not fit beside the starving run.
+rc=$(run_checks --needs-mib "$LARGEST_NEED_MIB" -- "${MARK_RAN[@]}")
 wait "$background_checks_pid"
 check "a call queued behind a starved run is admitted once that run is stopped" \
       "$?:$rc:$(ran_marker):$(out_has "waiting: live run: heavy 'starving'")" "122:0:yes:1"
@@ -2671,6 +2686,749 @@ rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
 check "a run starved by its own swap is told to do less at once, and no folder" \
       "$rc:$(out_has 'fewer parallel jobs'):$(out_has left-large)" "122:1:0"
 
+# ==============================================================================
+# --- two runs at once -----------------------------------------------------------
+section "two runs at once"
+
+# The settings of the rule, written down here as the slice values are.
+readonly EXPECTED_SLOTS=2
+readonly EXPECTED_RUNS_BUDGET_MIB=6144
+readonly EXPECTED_MAX_PASSED_MS=600000
+# Needs around the budget of 6144 MiB. Two of the first pass it; the first and
+# the second fill it to the MiB; the stub's scopes peak at 512 MiB, under each.
+readonly LARGE_NEED_MIB=4096
+readonly FILLS_BUDGET_NEED_MIB=2048
+readonly SMALL_NEED_MIB=512
+# A peak above a holder's default need of 1536 MiB: with it counted, a second
+# default need passes the budget (5000 + 1536), and by need alone it would not.
+readonly GROWN_PEAK_MIB=5000
+readonly BYTES_IN_A_MIB=$(( 1024 * 1024 ))
+# With this much available a need of 512 MiB clears the floor (2560), and the
+# largest need (10240) does not.
+readonly PASSING_ROW_AVAILABLE_MIB=3000
+# How long a planted head has waited: inside the ten minutes by two seconds, so
+# a second that ticks during the row cannot end them, and at them exactly.
+readonly HEAD_WAITED_INSIDE_LIMIT_S=598
+readonly HEAD_WAITED_AT_LIMIT_S=600
+readonly HEAD_WAITED_FOR_STATUS_S=125
+# The arrival of a planted head: before any call's, and any other planted one.
+readonly PLANTED_HEAD_ARRIVAL=1000000000000000
+# Two starved runs: each may starve this long, and they start further apart
+# than the second their records are dated to.
+readonly TWO_STARVED_LIMIT_S=3
+readonly BETWEEN_TWO_STARTS_S=1.1
+# How long the admission lock is watched while a call is stopped at its record.
+readonly LOCK_STAYS_HELD_FOR_S=1
+# Longer than the second a ticket's times are written to.
+readonly PAST_ONE_SECOND_S=1.1
+# What a live neighbour holds in files in RAM.
+readonly NEIGHBOUR_HELD_BYTES=$(( 200 * BYTES_IN_A_MIB ))
+# The polls the modelled starved run is given, and how long each took.
+readonly MODELLED_POLL_MS=10000
+readonly TWO_MODELLED_POLLS_MS=$(( 2 * MODELLED_POLL_MS ))
+
+declare -A HOLDER_PIDS=()
+# start_holder NAME [CHECKS_OPTION...] — starts `checks --label NAME OPTION...`
+# on a command that touches $T/ready-NAME and then sleeps until stopped, and
+# waits for that file: the holder is a live run. Its pid is HOLDER_PIDS[NAME],
+# its output $T/holder-NAME.out.
+start_holder() {
+    local holder_name=$1
+    shift
+    rm -f "${T:?}/ready-${holder_name:?}"
+    # shellcheck disable=SC2016  # $1 is the inner shell's, by design
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" --label "$holder_name" "$@" -- \
+        bash -c ': >"$1"; exec sleep 30' _ "$T/ready-$holder_name" >"$T/holder-$holder_name.out" 2>&1 &
+    HOLDER_PIDS[$holder_name]=$!
+    wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/ready-$holder_name" ||
+        cannot_run "the holder $holder_name never started its command"
+}
+# start_waiter NAME [CHECKS_OPTION...] — as start_holder, for a call that is to
+# wait in the queue: it runs MARK_RAN, and nothing waits for its command.
+start_waiter() {
+    local waiter_name=$1
+    shift
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" --label "$waiter_name" "$@" -- "${MARK_RAN[@]}" \
+        >"$T/holder-$waiter_name.out" 2>&1 &
+    HOLDER_PIDS[$waiter_name]=$!
+}
+# start_run_until_ended NAME [CHECKS_OPTION...] — as start_holder, for a run that
+# end_run ends: its command runs until $T/end-NAME exists.
+start_run_until_ended() {
+    local run_name=$1
+    shift
+    rm -f "${T:?}/ready-${run_name:?}" "${T:?}/end-${run_name:?}"
+    # shellcheck disable=SC2016  # the words are the inner shell's, by design
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" --label "$run_name" "$@" -- \
+        bash -c ': >"$1"; until [[ -e $2 ]]; do sleep 0.05; done' _ "$T/ready-$run_name" "$T/end-$run_name" \
+        >"$T/holder-$run_name.out" 2>&1 &
+    HOLDER_PIDS[$run_name]=$!
+    wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/ready-$run_name" ||
+        cannot_run "the run $run_name never started its command"
+}
+# end_run NAME — lets the run start_run_until_ended started end, waits for it
+# and forgets it. Returns its checks' status.
+end_run() {
+    local run_status
+    : >"$T/end-$1" || cannot_run "ending the run $1"
+    wait "${HOLDER_PIDS[$1]}"
+    run_status=$?
+    unset "HOLDER_PIDS[$1]"
+    return "$run_status"
+}
+# stop_holder NAME — ends one holder, waits for it and forgets it.
+stop_holder() {
+    kill -TERM "${HOLDER_PIDS[$1]}" 2>/dev/null
+    wait "${HOLDER_PIDS[$1]}" 2>/dev/null
+    unset "HOLDER_PIDS[$1]"
+}
+# stop_holders — ends every holder and waiter still running, and forgets them.
+stop_holders() {
+    local holder_name
+    for holder_name in "${!HOLDER_PIDS[@]}"; do
+        kill -TERM "${HOLDER_PIDS[$holder_name]}" 2>/dev/null
+    done
+    for holder_name in "${!HOLDER_PIDS[@]}"; do
+        wait "${HOLDER_PIDS[$holder_name]}" 2>/dev/null
+    done
+    HOLDER_PIDS=()
+}
+# holder_alive NAME — prints `yes` while the holder's checks is alive, else `no`.
+holder_alive() {
+    if kill -0 "${HOLDER_PIDS[$1]}" 2>/dev/null; then printf yes; else printf no; fi
+}
+# holder_scope_dir NAME — prints the scope directory the holder's run record
+# names; a holder with no record is a harness fault.
+holder_scope_dir() {
+    local record_path
+    for record_path in "$RUNS_DIR/${HOLDER_PIDS[$1]}"-*; do
+        [[ -f $record_path && $record_path != *.inner ]] || continue
+        ticket_field "$record_path" scope_dir
+        return 0
+    done
+    cannot_run "the holder $1 has no run record"
+}
+# waiter_ticket NAME — prints the path of the waiter's ticket; fails when it
+# has none.
+waiter_ticket() {
+    compgen -G "$QUEUE_DIR/[0-9]*-${HOLDER_PIDS[$1]}"
+}
+# waiter_head_wait NAME — prints the head_waits_since of the waiter's ticket.
+waiter_head_wait() {
+    local ticket_path
+    ticket_path=$(waiter_ticket "$1") || return 0
+    ticket_field "$ticket_path" head_waits_since
+}
+# waiter_noted_head_wait NAME — succeeds once the waiter's ticket says since
+# when it has waited at the head.
+waiter_noted_head_wait() {
+    [[ $(waiter_head_wait "$1") =~ ^[0-9]+$ ]]
+}
+# waiter_has_reason NAME — succeeds once the waiter's ticket says why it waits.
+waiter_has_reason() {
+    local ticket_path
+    ticket_path=$(waiter_ticket "$1") || return 1
+    [[ -n $(ticket_field "$ticket_path" reason) ]]
+}
+# plant_head KIND NEED_MIB WAITS_ON HEAD_WAITED_S — plants a ticket that arrived
+# before any call's, owned by a sleep of the table's (PLANTED_HEAD_PID, so no
+# call prunes it), saying what it waits on and that it has waited at the head
+# for HEAD_WAITED_S seconds; with HEAD_WAITED_S empty it says nothing of that.
+plant_head() {
+    local head_waits_since=''
+    [[ -n $4 ]] && head_waits_since=$(ago_epoch "$4")
+    start_sleeper
+    PLANTED_HEAD_PID=$SLEEPER_PID
+    local head_start_time
+    head_start_time=$(pid_start_time "$PLANTED_HEAD_PID")
+    printf 'pid=%s\nstart_time=%s\nkind=%s\nlabel=planted-head\nneed_mib=%s\nreason=planted\nwaits_on=%s\nsince=0\nhead_waits_since=%s\n' \
+        "$PLANTED_HEAD_PID" "$head_start_time" "$1" "$2" "$3" "$head_waits_since" \
+        >"$QUEUE_DIR/$PLANTED_HEAD_ARRIVAL-$PLANTED_HEAD_PID" || cannot_run "planting the head's ticket"
+}
+# remove_planted_head — ends the planted head's sleep.
+remove_planted_head() {
+    kill "$PLANTED_HEAD_PID" 2>/dev/null
+    wait "$PLANTED_HEAD_PID" 2>/dev/null
+}
+# detail_fields NAME... — prints the fields named NAME (NAME=value) of the last
+# journal line's detail, in the order given, separated by spaces.
+detail_fields() {
+    local detail_text wanted_name detail_field found_fields=''
+    detail_text=$(journal_field detail)
+    for wanted_name in "$@"; do
+        for detail_field in $detail_text; do
+            [[ $detail_field == "$wanted_name="* ]] && found_fields+="${found_fields:+ }$detail_field"
+        done
+    done
+    printf '%s' "$found_fields"
+}
+# short_wait — makes every later call of the row give up after SHORT_MAX_WAIT_S.
+short_wait() {
+    export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
+}
+# lock_probe LOCK_PATH — prints 0 when the lock is free, and
+# SLOT_PROBE_CONFLICT_STATUS when another process holds it.
+lock_probe() {
+    flock -n -E "$SLOT_PROBE_CONFLICT_STATUS" "$1" true
+    printf '%s' "$?"
+}
+# admission_lock_is_held — succeeds while another process holds the admission
+# lock.
+admission_lock_is_held() {
+    [[ $(lock_probe "$ADMISSION_LOCK_PATH") == "$SLOT_PROBE_CONFLICT_STATUS" ]]
+}
+# A flock that, on its first call, copies STUB_RECORD_TO_PLANT to
+# STUB_PLANTED_RECORD_PATH, then runs the real one: alone in FLOCK_PLANT_BIN, as
+# the logging flock is in its directory.
+FLOCK_PLANT_BIN="$T/flock-plant-bin"
+mkdir -p "$FLOCK_PLANT_BIN" || cannot_run "making $FLOCK_PLANT_BIN"
+cat >"$FLOCK_PLANT_BIN/flock" <<'STUB' || cannot_run "writing $FLOCK_PLANT_BIN/flock"
+#!/usr/bin/env bash
+if [[ ! -e $STUB_PLANTED_RECORD_PATH ]]; then
+    cp -- "$STUB_RECORD_TO_PLANT" "$STUB_PLANTED_RECORD_PATH" || exit 2
+fi
+exec "$STUB_FLOCK_REAL" "$@"
+STUB
+chmod +x "$FLOCK_PLANT_BIN/flock" || cannot_run "making $FLOCK_PLANT_BIN/flock executable"
+
+# --- the settings ---
+scope_root
+# shellcheck disable=SC2153  # MAX_PASSED_MS is set by config.sh
+check "two slots, a budget of 6144 MiB, and ten minutes of passing" \
+      "$SLOTS:$RUNS_BUDGET_MIB:$MAX_PASSED_MS" "$EXPECTED_SLOTS:$EXPECTED_RUNS_BUDGET_MIB:$EXPECTED_MAX_PASSED_MS"
+slot_lock_names=''
+for slot_lock_path in "${SLOT_LOCK_PATHS[@]}"; do
+    slot_lock_names+="${slot_lock_names:+ }${slot_lock_path##*/}"
+done
+check "each slot has a lock of its own, the first under the one slot's name, and admission a third" \
+      "$slot_lock_names:${ADMISSION_LOCK_PATH##*/}" "slot.lock slot-2.lock:admission.lock"
+
+# --- two runs side by side, and the third ---
+scope_root
+start_holder first
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a second run that fits starts beside a live one, and its journal says so" \
+      "$rc:$(ran_marker):$(holder_alive first):$(detail_fields beside passed_head)" "0:yes:yes:beside=1"
+stop_holders
+
+scope_root
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a run that had the slice to itself and went in its turn journals neither" \
+      "$rc:$(detail_fields beside passed_head)" "0:"
+
+# The first run starts alone and ends while the second, started after it, lives.
+scope_root
+start_run_until_ended started-alone
+start_holder second
+end_run started-alone
+check "a run that another started beside, after it, journals that when it ends" \
+      "$?:$(journal_field label):$(detail_fields beside)" "0:started-alone:beside=1"
+stop_holders
+
+# The other way round: the run it started beside has ended by the time it ends.
+scope_root
+start_holder first
+start_run_until_ended started-beside
+stop_holder first
+end_run started-beside
+check "a run that started beside another, which ended first, still journals that it did" \
+      "$?:$(journal_field label):$(detail_fields beside)" "0:started-beside:beside=1"
+
+scope_root
+start_holder first
+start_holder second
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a third call waits while two runs are live: 75, not run, naming both" \
+      "$rc:$(ran_marker):$(out_has "waiting: live run: heavy 'first'"):$(out_has "heavy 'second'"):$(holder_alive first)$(holder_alive second)" \
+      "75:not-run:1:1:yesyes"
+stop_holders
+
+scope_root
+flock -F "$SLOT" sleep "$LONG_SLEEP_S" </dev/null >/dev/null 2>&1 &
+slot_holder_pid=$!
+wait_for "$TRIGGER_TIMEOUT_S" slot_is_held || cannot_run "the first slot was never held"
+rc=$(run_checks -- "${MARK_RAN[@]}")
+kill -TERM "$slot_holder_pid"
+wait "$slot_holder_pid" 2>/dev/null
+check "with the first slot held, a call takes the second" "$rc:$(ran_marker)" "0:yes"
+
+# --- the budget ---
+scope_root
+start_holder large --needs-mib "$LARGE_NEED_MIB"
+rc=$(run_checks --needs-mib "$FILLS_BUDGET_NEED_MIB" -- "${MARK_RAN[@]}")
+fills_budget="$rc:$(ran_marker)"
+rm -f "${T:?}/ran"
+short_wait
+rc=$(run_checks --needs-mib "$(( FILLS_BUDGET_NEED_MIB + 1 ))" -- "${MARK_RAN[@]}")
+check "a need that fills the budget to the MiB starts beside a live run, and one MiB more waits" \
+      "$fills_budget $rc:$(ran_marker):$(out_has "no room beside it for this run's need of $(( FILLS_BUDGET_NEED_MIB + 1 )) MiB in the budget of $EXPECTED_RUNS_BUDGET_MIB MiB")" \
+      "0:yes 75:not-run:1"
+stop_holders
+
+scope_root
+start_holder grown
+grown_scope_dir=$(holder_scope_dir grown)
+printf '%s\n' "$(( GROWN_PEAK_MIB * BYTES_IN_A_MIB ))" >"$grown_scope_dir/memory.peak" ||
+    cannot_run "writing the holder's peak"
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a live run counts at what it has used, when that is more than its need" \
+      "$rc:$(ran_marker):$(out_has "($GROWN_PEAK_MIB MiB counted)")" "75:not-run:1"
+stop_holders
+
+scope_root
+rc=$(run_checks --needs-mib "$LARGEST_NEED_MIB" -- "${MARK_RAN[@]}")
+check "with nothing live, a need above the budget still runs, alone" "$rc:$(ran_marker)" "0:yes"
+
+scope_root
+start_holder small --needs-mib "$SMALL_NEED_MIB"
+short_wait
+rc=$(run_checks --needs-mib "$LARGEST_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a need above the budget waits for the live run to end" "$rc:$(ran_marker)" "75:not-run"
+stop_holders
+
+# --- what cannot be counted lets nothing start beside it ---
+scope_root
+export STUB_SCOPE_FAIL=1
+start_holder in-place
+unset STUB_SCOPE_FAIL
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "nothing starts beside a run in place" \
+      "$rc:$(ran_marker):$(out_has 'nothing starts beside a run whose memory cannot be counted')" "75:not-run:1"
+stop_holders
+
+scope_root
+start_holder unreadable
+unreadable_scope_dir=$(holder_scope_dir unreadable)
+rm -f "${unreadable_scope_dir:?}/memory.peak" || cannot_run "removing the holder's peak"
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "nothing starts beside a run whose peak cannot be read" \
+      "$rc:$(ran_marker):$(out_has 'nothing starts beside a run whose memory cannot be counted')" "75:not-run:1"
+stop_holders
+
+# A call that has been admitted and has not started its command yet: its record
+# is there, its outer checks alive, no child and no scope. It counts at its need.
+scope_root
+start_sleeper
+about_to_start_time=$(pid_start_time "$SLEEPER_PID")
+plant_record "$SLEEPER_PID-$about_to_start_time" format=1 kind=heavy label=about-to-start \
+    need_mib="$LARGE_NEED_MIB" outer_pid="$SLEEPER_PID" outer_start="$about_to_start_time" \
+    started_at="$EPOCHSECONDS" unit=about-to-start.scope scope_dir="$ROOT/cgroup/checks.slice/about-to-start.scope"
+rc=$(run_checks --needs-mib "$FILLS_BUDGET_NEED_MIB" -- "${MARK_RAN[@]}")
+fits_beside_starting="$rc:$(ran_marker)"
+rm -f "${T:?}/ran"
+short_wait
+rc=$(run_checks --needs-mib "$LARGE_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a run about to start counts at its need, before its command has started" \
+      "$fits_beside_starting $rc:$(ran_marker):$(out_has "heavy 'about-to-start', its checks (pid $SLEEPER_PID) is starting or ending it")" \
+      "0:yes 75:not-run:1"
+kill "$SLEEPER_PID"
+wait "$SLEEPER_PID" 2>/dev/null
+
+# --- exclusive runs stay alone ---
+scope_root
+start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "no heavy run starts beside an exclusive one" \
+      "$rc:$(ran_marker):$(out_has "waiting: live run: exclusive 'measurement'")" "75:not-run:1"
+stop_holders
+
+scope_root
+start_holder first --needs-mib "$SMALL_NEED_MIB"
+short_wait
+rc=$(run_checks --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB" -- "${MARK_RAN[@]}")
+check "an exclusive call waits for every heavy run to end, however small" \
+      "$rc:$(ran_marker):$(out_has "waiting: live run: heavy 'first'")" "75:not-run:1"
+stop_holders
+
+# --- the locks ---
+scope_root
+start_holder first
+check "a live run holds one slot, and not the admission lock" \
+      "$(lock_probe "$SLOT"):$(lock_probe "${SLOT_LOCK_PATHS[1]}"):$(lock_probe "$ADMISSION_LOCK_PATH")" \
+      "$SLOT_PROBE_CONFLICT_STATUS:0:0"
+# shellcheck disable=SC2016  # $$ and $1 are the inner shell's, by design
+rc=$(run_checks -- bash -c 'ls -l "/proc/$$/fd/" >"$1"' _ "$T/fds")
+check "a command started beside a live run holds no descriptor of a slot or of the admission lock" \
+      "$rc:$(( $(grep -c ' -> ' "$T/fds") >= 3 )):$(grep -c -F -e 'slot.lock' -e 'slot-2.lock' -e 'admission.lock' "$T/fds")" \
+      "0:1:0"
+stop_holders
+
+scope_root
+set -m
+flock -F "$ADMISSION_LOCK_PATH" sleep "$LONG_SLEEP_S" </dev/null >/dev/null 2>&1 &
+admission_holder_pid=$!
+set +m
+wait_for "$TRIGGER_TIMEOUT_S" admission_lock_is_held || cannot_run "the admission lock was never held"
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+kill -TERM -- "-$admission_holder_pid"
+wait "$admission_holder_pid" 2>/dev/null
+check "while another call is being admitted, a call waits: 75, not run" \
+      "$rc:$(ran_marker):$(out_has 'slot busy: another call is being admitted')" "75:not-run:1"
+
+# The record is what the next call counts, so the admission lock is held until
+# it is written. A FIFO in the place of the record's half-written file stops the
+# call at that write: it has its slot by then, and must still have the lock for
+# as long as the write is stopped.
+scope_root
+# shellcheck disable=SC2016  # $$ and the words are the inner shell's, by design
+env -u CHECKS_ADMITTED bash -c 'mkfifo "$1/.tmp-$$" && exec "$2" -- true' _ "$RUNS_DIR" "$CHECKS_COMMAND" \
+    >"$T/background_out" 2>&1 &
+stopped_call_pid=$!
+# Either slot: a probe of the first, as the call tries it, sends the call to
+# the second.
+a_slot_is_held() {
+    local slot_lock_path
+    for slot_lock_path in "${SLOT_LOCK_PATHS[@]}"; do
+        [[ $(lock_probe "$slot_lock_path") == "$SLOT_PROBE_CONFLICT_STATUS" ]] && return 0
+    done
+    return 1
+}
+wait_for "$TRIGGER_TIMEOUT_S" a_slot_is_held || cannot_run "the call stopped at its record never took a slot"
+admission_lock_is_free() { ! admission_lock_is_held; }
+lock_until_the_record=held
+wait_for "$LOCK_STAYS_HELD_FOR_S" admission_lock_is_free && lock_until_the_record=released
+kill -TERM "$stopped_call_pid"
+wait_for "$GONE_TIMEOUT_S" pid_is_gone "$stopped_call_pid" || kill -KILL "$stopped_call_pid"
+wait "$stopped_call_pid" 2>/dev/null
+check "the admission lock is held until the call's run record is written" "$lock_until_the_record" held
+
+# A run that arrives between a call's look at the room and its locks: this
+# flock plants the record of one, on its first call, and then runs the real
+# flock. Under the locks the call looks again, and waits.
+scope_root
+start_sleeper
+arrived_start_time=$(pid_start_time "$SLEEPER_PID")
+printf '%s\n' format=1 kind=heavy label=arrived-meanwhile need_mib="$EXPECTED_RUNS_BUDGET_MIB" \
+    outer_pid="$SLEEPER_PID" outer_start="$arrived_start_time" started_at="$EPOCHSECONDS" \
+    unit=arrived.scope scope_dir="$ROOT/cgroup/checks.slice/arrived.scope" >"$T/arrived_record" ||
+    cannot_run "writing the record to plant"
+export STUB_FLOCK_REAL=$REAL_FLOCK_PATH STUB_RECORD_TO_PLANT="$T/arrived_record"
+export STUB_PLANTED_RECORD_PATH="$RUNS_DIR/$SLEEPER_PID-$arrived_start_time"
+short_wait
+env -u CHECKS_ADMITTED PATH="$FLOCK_PLANT_BIN:$PATH" "$CHECKS_COMMAND" -- "${MARK_RAN[@]}" >"$T/out" 2>&1
+check "a run that arrives between a call's look and its locks is seen under them, and the call waits" \
+      "$?:$(ran_marker):$(out_has "live run: heavy 'arrived-meanwhile'")" "75:not-run:1"
+kill "$SLEEPER_PID"
+wait "$SLEEPER_PID" 2>/dev/null
+
+# --- the second witness, scope by scope ---
+scope_root
+start_holder first
+unrecorded_scope_dir="$ROOT/cgroup/$CONTAINED_SLICE_NAME/checks-9-9.scope"
+{ mkdir "$unrecorded_scope_dir" && printf 'populated 1\n' >"$unrecorded_scope_dir/cgroup.events"; } ||
+    cannot_run "making a scope no record names"
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a populated scope no record explains blocks, though the slice's other run is recorded" \
+      "$rc:$(ran_marker):$(out_has 'holds a run that no run record explains (checks-9-9.scope in it is populated)')" \
+      "75:not-run:1"
+printf 'populated 0\n' >"$unrecorded_scope_dir/cgroup.events" || cannot_run "emptying the unrecorded scope"
+export CHECKS_TEST_MAX_WAIT_S=$WIDE_MAX_WAIT_S
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a scope that is there and not populated blocks nothing" "$rc:$(ran_marker)" "0:yes"
+stop_holders
+
+# --- passing a head that cannot start ---
+# ZviBaratz/checks-gate#13: a head that claims more memory than is available,
+# with nothing live, and a call behind it that fits.
+scope_root
+set_available_mib "$PASSING_ROW_AVAILABLE_MIB"
+plant_head heavy "$LARGEST_NEED_MIB" memory 0
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a run that fits goes past a head waiting on memory, and its journal says so" \
+      "$rc:$(ran_marker):$(detail_fields beside passed_head)" "0:yes:passed_head=1"
+remove_planted_head
+
+scope_root
+set_available_mib "$PASSING_ROW_AVAILABLE_MIB"
+plant_head heavy "$LARGEST_NEED_MIB" memory "$HEAD_WAITED_INSIDE_LIMIT_S"
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+passed_inside_limit="$rc:$(ran_marker)"
+remove_planted_head
+scope_root
+set_available_mib "$PASSING_ROW_AVAILABLE_MIB"
+plant_head heavy "$LARGEST_NEED_MIB" memory "$HEAD_WAITED_AT_LIMIT_S"
+short_wait
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a head is passed until it has waited ten minutes, and not at ten" \
+      "$passed_inside_limit $rc:$(ran_marker):$(out_has "not next: the heavy call 'planted-head'")" \
+      "0:yes 75:not-run:1"
+remove_planted_head
+
+scope_root
+plant_head heavy "$SMALL_NEED_MIB" run 0
+short_wait
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a head that could start now is not passed, whatever its ticket says" \
+      "$rc:$(ran_marker):$(out_has "not next: the heavy call 'planted-head'")" "75:not-run:1"
+remove_planted_head
+
+scope_root
+set_available_mib "$PASSING_ROW_AVAILABLE_MIB"
+plant_head exclusive "$LARGEST_NEED_MIB" memory 0
+short_wait
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+check "an exclusive head is never passed" "$rc:$(ran_marker)" "75:not-run"
+remove_planted_head
+
+scope_root
+set_available_mib "$PASSING_ROW_AVAILABLE_MIB"
+plant_head heavy "$LARGEST_NEED_MIB" turn 0
+short_wait
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+passed_a_head_waiting_its_turn="$rc:$(ran_marker)"
+remove_planted_head
+scope_root
+set_available_mib "$PASSING_ROW_AVAILABLE_MIB"
+plant_head heavy "$LARGEST_NEED_MIB" memory ''
+short_wait
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a head that does not say it waits on memory or a run, or since when, is not passed" \
+      "$passed_a_head_waiting_its_turn $rc:$(ran_marker)" "75:not-run 75:not-run"
+remove_planted_head
+
+# The same through real calls: a head that does not fit beside the live run,
+# and a small call behind it that does.
+scope_root
+start_holder large --needs-mib "$LARGE_NEED_MIB"
+start_waiter head --needs-mib "$LARGE_NEED_MIB"
+head_said_since_when=no
+wait_for "$TRIGGER_TIMEOUT_S" waiter_noted_head_wait head && head_said_since_when=yes
+head_wait_first=$(waiter_head_wait head)
+short_wait
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a run that fits goes past a head that does not fit beside the live run, which waits on" \
+      "$head_said_since_when:$rc:$(ran_marker):$(detail_fields beside passed_head):$(holder_alive head)" \
+      "yes:0:yes:beside=1 passed_head=1:yes"
+start_waiter behind --needs-mib "$LARGE_NEED_MIB"
+behind_said_why=no
+wait_for "$TRIGGER_TIMEOUT_S" waiter_has_reason behind && behind_said_why=yes
+# Past a second and several polls: a time written again would be a later one.
+sleep "$PAST_ONE_SECOND_S"
+head_wait_is_unchanged=no
+[[ -n $head_wait_first && $(waiter_head_wait head) == "$head_wait_first" ]] && head_wait_is_unchanged=yes
+check "the head says once since when it waits, and a call behind it says nothing of that" \
+      "$head_wait_is_unchanged:$behind_said_why:$(waiter_head_wait behind)" "yes:yes:"
+stop_holders
+
+# --- two starved runs: the later one is stopped ---
+modelled_scope_root
+set_slice_use "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES"
+set_full_avg60 "$STARVED_CASE_FULL_AVG60"
+other_scope_dir="$ROOT/cgroup/$CONTAINED_SLICE_NAME/other-run.scope"
+mkdir "$other_scope_dir" || cannot_run "making $other_scope_dir"
+# The modelled run's record, and the other run's.
+OWN_RECORD_NAME=100-1
+OTHER_RECORD_NAME=200-1
+# write_other_run STARTED_AT FULL_AVG60 — the other run's record, owned by this
+# shell (so it claims a slot), and its scope's memory.pressure.
+write_other_run() {
+    plant_record "$OTHER_RECORD_NAME" format=1 kind=heavy label=other need_mib=100 outer_pid=$$ \
+        outer_start="$(pid_start_time "$$")" started_at="$1" unit=other-run.scope scope_dir="$other_scope_dir"
+    printf 'some avg10=99.00 avg60=99.00 avg300=99.00 total=1\nfull avg10=99.00 avg60=%s avg300=99.00 total=1\n' \
+        "$2" >"$other_scope_dir/memory.pressure" || cannot_run "writing the other run's pressure"
+}
+# due_after_two_polls — prints STARVED_MS/STARVED_DUE_MS/STARVED_FULL_AVG60 (the
+# run's own reading, whatever another run's is) after two polls of
+# MODELLED_POLL_MS of the modelled run, whose record is OWN_RECORD_NAME.
+due_after_two_polls() {
+    reset_starved_time
+    # shellcheck disable=SC2034  # count_starved_poll reads it
+    POLL_ELAPSED_MS=$MODELLED_POLL_MS
+    count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+    count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+    printf '%s/%s/%s' "$STARVED_MS" "$STARVED_DUE_MS" "$STARVED_FULL_AVG60"
+}
+# What due_after_two_polls prints when the starved time counts, and when not.
+readonly STARVED_TIME_COUNTS="$TWO_MODELLED_POLLS_MS/$TWO_MODELLED_POLLS_MS/$STARVED_CASE_FULL_AVG60"
+readonly STARVED_TIME_WAITS="$TWO_MODELLED_POLLS_MS/0/$STARVED_CASE_FULL_AVG60"
+plant_record "$OWN_RECORD_NAME" format=1 kind=heavy label=own need_mib=100 started_at=1000 \
+    unit="$ADMITTED_UNIT" scope_dir="$MODELLED_SCOPE_DIR"
+write_other_run 2000 "$STARVED_CASE_FULL_AVG60"
+check "starved beside a later run that is stalled too: its time is measured, and none counts towards its stop" \
+      "$(due_after_two_polls)" "$STARVED_TIME_WAITS"
+write_other_run 2000 "$HEALTHY_CASE_FULL_AVG60"
+check "starved beside a later run that gets on: its time counts towards its stop, and its reading stays its own" \
+      "$(due_after_two_polls)" "$STARVED_TIME_COUNTS"
+# A record whose checks is gone and whose scope has emptied claims no slot.
+plant_record "$OTHER_RECORD_NAME" format=1 kind=heavy label=other need_mib=100 outer_pid="$(gone_pid)" \
+    outer_start="$ANY_START_TIME" started_at=2000 unit=other-run.scope scope_dir="$other_scope_dir"
+printf 'some avg10=99.00 avg60=99.00 avg300=99.00 total=1\nfull avg10=99.00 avg60=%s avg300=99.00 total=1\n' \
+    "$STARVED_CASE_FULL_AVG60" >"$other_scope_dir/memory.pressure" || cannot_run "writing the ended run's pressure"
+printf 'populated 0\n' >"$other_scope_dir/cgroup.events" || cannot_run "emptying the ended run's scope"
+check "a later run that has ended, its record and its scope's files still there, spares nothing" \
+      "$(due_after_two_polls)" "$STARVED_TIME_COUNTS"
+write_other_run 500 "$STARVED_CASE_FULL_AVG60"
+check "starved beside an earlier run: this one is the later, and its time counts" \
+      "$(due_after_two_polls)" "$STARVED_TIME_COUNTS"
+write_other_run 1000 "$STARVED_CASE_FULL_AVG60"
+due_beside_the_later_name=$(due_after_two_polls)
+rm -f "${RUNS_DIR:?}/${OTHER_RECORD_NAME:?}"
+OTHER_RECORD_NAME=050-1
+write_other_run 1000 "$STARVED_CASE_FULL_AVG60"
+check "admitted in the same second: the record's name decides, so one of the two is the later" \
+      "$due_beside_the_later_name $(due_after_two_polls)" "$STARVED_TIME_WAITS $STARVED_TIME_COUNTS"
+rm -f "${RUNS_DIR:?}/${OTHER_RECORD_NAME:?}"
+check "starved alone: its time counts, as before" \
+      "$(due_after_two_polls)" "$STARVED_TIME_COUNTS"
+
+starved_run_root
+export CHECKS_TEST_MAX_STARVED_S=$TWO_STARVED_LIMIT_S
+start_holder earlier
+sleep "$BETWEEN_TWO_STARTS_S"
+start_holder later
+wait "${HOLDER_PIDS[later]}"
+later_status=$?
+earlier_alive_then=$(holder_alive earlier)
+first_starved_label=$(awk -F'\t' '$2 == "starved" { print $4; exit }' "$JOURNAL")
+wait "${HOLDER_PIDS[earlier]}"
+check "of two starved runs the later is stopped first, with 122; the earlier only once it starves alone" \
+      "$later_status:$earlier_alive_then:$first_starved_label:$?" "122:yes:later:122"
+HOLDER_PIDS=()
+
+# --- what a run left in memory, beside another run ---
+# A command that changes what the neighbour's scope and the slice hold while it
+# runs: SCOPE_DIR SCOPE_SHMEM_BYTES SLICE_DIR SLICE_SHMEM_BYTES.
+# shellcheck disable=SC2016  # the words are the inner shell's, by design
+SET_NEIGHBOUR_AND_SLICE=(bash -c '
+    printf "anon 4096\nshmem %s\n" "$2" >"$1/memory.stat" &&
+    printf "anon 4096\nshmem %s\nshmem_thp 1\n" "$4" >"$3/memory.stat"' _)
+# neighbour_holds BYTES — the live holder `neighbour` holds BYTES in files in
+# RAM, and the slice that much more than ended runs left.
+neighbour_holds() {
+    local neighbour_scope_dir
+    neighbour_scope_dir=$(holder_scope_dir neighbour)
+    printf 'anon 4096\nshmem %s\n' "$1" >"$neighbour_scope_dir/memory.stat" ||
+        cannot_run "writing what the neighbour holds"
+    set_slice_held 0 "$(( ALREADY_HELD_BYTES + $1 ))"
+}
+
+left_root
+start_holder neighbour
+neighbour_holds "$NEIGHBOUR_HELD_BYTES"
+rc=$(run_checks --label "$LEFT_ROW_LABEL" -- "${SET_NEIGHBOUR_AND_SLICE[@]}" "$(holder_scope_dir neighbour)" \
+    "$(( NEIGHBOUR_HELD_BYTES + LEFT_BYTES ))" "$ROOT/cgroup/$CONTAINED_SLICE_NAME" \
+    "$(( ALREADY_HELD_BYTES + NEIGHBOUR_HELD_BYTES + LEFT_BYTES ))")
+check "what a live neighbour came to hold while a run ran is not counted as left by that run" \
+      "$rc:$(said_left):$(detail_fields left_mib)" "0:0:"
+stop_holders
+
+left_root
+start_holder neighbour
+neighbour_holds "$NEIGHBOUR_HELD_BYTES"
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + NEIGHBOUR_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/beside/file" "$LEFT_MIB")
+check "a run that leaves files beside a live neighbour is told how much, the neighbour's own left out" \
+      "$rc:$(said_left):$(detail_fields left_mib)" "0:1:left_mib=$LEFT_MIB"
+stop_holders
+
+left_root
+start_holder neighbour
+set_slice_held 0 "$(( ALREADY_HELD_BYTES + NEIGHBOUR_HELD_BYTES ))"
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + NEIGHBOUR_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/beside/file" "$LEFT_MIB")
+check "beside a neighbour whose scope cannot be read, a run is told nothing of what it left" \
+      "$rc:$(said_left):$(detail_fields left_mib)" "0:0:"
+stop_holders
+
+# A command that journals another call's end event, dated now, then makes the
+# slice hold more, as LEAVE_FILES does: JOURNAL KIND PID RUN_SECONDS, then
+# SLICE_DIR SWAP_BYTES SHMEM_BYTES.
+# shellcheck disable=SC2016  # the words are the inner shell's, by design
+JOURNAL_ANOTHER_END_THEN_LEAVE=(bash -c '
+    journal_path=$1 kind=$2 pid=$3 run_seconds=$4 slice_dir=$5 swap_bytes=$6 shmem_bytes=$7
+    printf "%s\tended\t%s\tanother\tcheckout\t%s\t100\t0.000\t\t0\tyes\t%s\t5\t0\t\n" \
+        "$(date +%Y-%m-%dT%H:%M:%S%z)" "$kind" "$pid" "$run_seconds" >>"$journal_path" || exit 2
+    printf "%s\n" "$swap_bytes" >"$slice_dir/memory.swap.current"
+    printf "anon 4096\nshmem %s\nshmem_thp 1\n" "$shmem_bytes" >"$slice_dir/memory.stat"' _)
+# The pid the other call's end event names: no call of the table has it.
+readonly ANOTHER_CALL_PID=1
+# run_leaving_after_another_end KIND RUN_SECONDS — a run that leaves LEFT_BYTES,
+# during which the journal gets the end event of another call of KIND that ran
+# RUN_SECONDS (empty: it only waited); prints the exit status.
+run_leaving_after_another_end() {
+    run_checks --label "$LEFT_ROW_LABEL" -- "${JOURNAL_ANOTHER_END_THEN_LEAVE[@]}" "$JOURNAL" "$1" \
+        "$ANOTHER_CALL_PID" "$2" "$ROOT/cgroup/$CONTAINED_SLICE_NAME" 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))"
+}
+left_root
+rc=$(run_leaving_after_another_end heavy 1.000)
+check "a run during which another heavy run ended is told nothing: what was left may be the other's" \
+      "$rc:$(said_left):$(detail_fields left_mib)" "0:0:"
+left_root
+rc=$(run_leaving_after_another_end exclusive 1.000)
+left_after_an_exclusive_end="$rc:$(said_left):$(detail_fields left_mib)"
+left_root
+rc=$(run_leaving_after_another_end heavy '')
+check "an exclusive run's end, or a heavy call that only waited, takes nothing from what a run is told" \
+      "$left_after_an_exclusive_end $rc:$(said_left):$(detail_fields left_mib)" \
+      "0:1:left_mib=$LEFT_MIB 0:1:left_mib=$LEFT_MIB"
+
+# The journal's time is to the second: the earlier run ends more than one before
+# the next starts.
+left_root
+earlier_status=$(run_checks --label earlier-run -- true)
+sleep "$PAST_ONE_SECOND_S"
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/after an earlier run/file" "$LEFT_MIB")
+check "a heavy run that ended before this one started takes nothing from what it is told" \
+      "$earlier_status:$rc:$(said_left):$(detail_fields left_mib)" "0:0:1:left_mib=$LEFT_MIB"
+
+# --- --status ---
+scope_root
+start_holder large --needs-mib "$LARGE_NEED_MIB"
+run_checks --status >/dev/null
+check "--status says what the budget counts and how many slots are held" \
+      "$(out_has "budget: $LARGE_NEED_MIB of $EXPECTED_RUNS_BUDGET_MIB MiB counted, 1 of $EXPECTED_SLOTS slots held")" 1
+stop_holders
+run_checks --status >/dev/null
+check "--status says nothing of the budget when nothing is live" "$(out_has 'budget:')" 0
+
+scope_root
+export STUB_SCOPE_FAIL=1
+start_holder in-place
+unset STUB_SCOPE_FAIL
+run_checks --status >/dev/null
+check "--status says when a live run cannot be counted" \
+      "$(out_has "budget: a live run's memory cannot be counted, so nothing starts beside it (1 of $EXPECTED_SLOTS slots held)")" 1
+stop_holders
+
+scope_root
+plant_head heavy "$LARGEST_NEED_MIB" memory "$HEAD_WAITED_FOR_STATUS_S"
+own_start_time=$(pid_start_time "$$")
+plant_ticket "$OLD_ARRIVAL-$$" "$$" "$own_start_time" heavy
+plant_ticket "$YOUNG_ARRIVAL-$$" "$$" "$own_start_time" heavy
+run_checks --status >/dev/null
+check "--status says how long the head has waited on memory, how many are behind it, and that it may be passed" \
+      "$(out_has 'the head has waited on memory for 2m, with 2 behind it; a call that fits may pass it for another 7m')" 1
+remove_planted_head
+
+scope_root
+plant_head heavy "$LARGEST_NEED_MIB" run "$HEAD_WAITED_AT_LIMIT_S"
+run_checks --status >/dev/null
+status_head_past_limit=$(out_has 'the head has waited on a run for 10m, with 0 behind it; nothing passes it now')
+remove_planted_head
+scope_root
+plant_head exclusive "$EXCLUSIVE_ROW_NEED_MIB" run "$HEAD_WAITED_FOR_STATUS_S"
+run_checks --status >/dev/null
+check "--status says when nothing passes the head: after ten minutes, and an exclusive one ever" \
+      "$status_head_past_limit:$(out_has 'with 0 behind it; nothing passes an exclusive call')" "1:1"
+remove_planted_head
+
+scope_root
+plant_head heavy "$LARGEST_NEED_MIB" turn "$HEAD_WAITED_FOR_STATUS_S"
+run_checks --status >/dev/null
+status_head_waiting_turn=$(out_has 'the head has waited')
+remove_planted_head
+scope_root
+plant_head heavy "$LARGEST_NEED_MIB" memory ''
+run_checks --status >/dev/null
+check "--status has no such line for a head that waits on its turn, or has not said since when" \
+      "$status_head_waiting_turn:$(out_has 'the head has waited')" "0:0"
+remove_planted_head
+
 # --- --status ------------------------------------------------------------------
 section "--status"
 
@@ -2839,7 +3597,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=193
+EXPECTED_ROWS=243
 
 # ==============================================================================
 section "the count this table is documented as running"

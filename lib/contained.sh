@@ -304,7 +304,8 @@ finish_contained_run() {
 # OOM count, starts the scope (start_scope_stage), records the child in RECORD
 # and waits poll by poll, adding each poll to RUN_MS; at MAX_RUN_MS it stops
 # the scope (contained_run_limit_reached), and so it does once a heavy run has
-# starved for MAX_STARVED_MS (contained_run_starved); an exclusive run is
+# starved for MAX_STARVED_MS with no later run starved beside it
+# (contained_run_starved; starvation.sh's STARVED_DUE_MS); an exclusive run is
 # outside the slice whose limits starve. When the child returns, a run whose
 # inner stage never wrote `started` is run once in place (run_in_place, its
 # reason journaled as the detail); any other ends with finish_contained_run.
@@ -346,13 +347,13 @@ run_contained() {
         RUN_MS=$(( RUN_MS + POLL_ELAPSED_MS ))
         (( RUN_CHILD_REAPED )) && break
         if [[ $run_kind == "$TICKET_KIND_HEAVY" ]]; then
-            count_starved_poll "$scope_dir"
+            count_starved_poll "$scope_dir" "$record_path"
         fi
         if (( RUN_MS >= MAX_RUN_MS )); then
             contained_run_limit_reached "$record_path"
             return "$RUN_LIMIT_STATUS"
         fi
-        if (( STARVED_MS >= MAX_STARVED_MS )); then
+        if (( STARVED_DUE_MS >= MAX_STARVED_MS )); then
             contained_run_starved "$record_path"
             return "$STARVED_STATUS"
         fi

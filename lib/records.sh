@@ -37,6 +37,15 @@
 # its scope's cgroup.events reads `populated 1` (or cannot be read: a file that
 # cannot be read blocks). A record whose outer checks and run are both gone is
 # stale, and whoever finds it removes it.
+#
+# A record CLAIMS a slot from the moment it is written until it is removed or
+# stale: while its run is alive, and while its outer checks is, which is
+# starting the run or ending it. Claims are what the budget counts
+# (read_claimed_runs): a run about to start has no live child yet, and a second
+# call must still find it. A claim counts for the larger of its need and its
+# scope's memory.peak so far; one that cannot be counted lets nothing start
+# beside it. Uses read_byte_count (starvation.sh) and MEMORY_PEAK_FILE and
+# BYTES_PER_MIB (in-scope.sh).
 
 readonly RECORD_NAME_PATTERN='^[0-9]+-[0-9]+$'
 readonly RECORD_INNER_SUFFIX=.inner
@@ -275,6 +284,80 @@ live_runs() {
     return "$found_live_run"
 }
 
+# record_is_claim RECORD — succeeds when RECORD claims a slot: its outer checks
+# is alive, or its run is (live_run_line). A record that cannot be read is a
+# claim, as it is a live run.
+record_is_claim() {
+    local record_path=$1
+    [[ -r $record_path ]] || return 0
+    pid_lives_with_start "$(record_field "$record_path" outer_pid)" \
+        "$(record_field "$record_path" outer_start)" && return 0
+    live_run_line "$record_path" 0 >/dev/null
+}
+
+# claim_line RECORD INCLUDE_AGE — prints one line about a record that claims a
+# slot: live_run_line's when its run is alive, else its kind and label and that
+# its checks is starting or ending it.
+claim_line() {
+    local record_path=$1
+    live_run_line "$record_path" "$2" && return 0
+    printf "%s '%s', its checks (pid %s) is starting or ending it\n" \
+        "$(record_field "$record_path" kind)" "$(record_field "$record_path" label)" \
+        "$(record_field "$record_path" outer_pid)"
+}
+
+# read_run_cost_mib VARIABLE RECORD — sets VARIABLE to what RECORD's run counts
+# for in the budget, in MiB: the larger of its need and its scope's
+# memory.peak so far. A scope with no directory yet has used nothing, so the
+# run counts at its need. Returns 1, leaving VARIABLE empty, when the run
+# cannot be counted: the record cannot be read or names no need or no scope,
+# the run is exclusive or in place (nothing bounds what such a run takes), or
+# its scope is there and its peak cannot be read.
+read_run_cost_mib() {
+    local cost_variable_name=$1 record_path=$2 counted_mib scope_dir peak_bytes peak_mib
+    printf -v "$cost_variable_name" '%s' ''
+    [[ -r $record_path ]] || return 1
+    [[ $(record_field "$record_path" kind) == "$TICKET_KIND_HEAVY" ]] || return 1
+    [[ $(record_field "$record_path" in_place) == "$RECORD_IN_PLACE_MARK" ]] && return 1
+    counted_mib=$(record_field "$record_path" need_mib)
+    [[ $counted_mib =~ ^[0-9]+$ ]] || return 1
+    scope_dir=$(record_field "$record_path" scope_dir)
+    [[ -n $scope_dir ]] || return 1
+    if [[ -e $scope_dir ]]; then
+        read_byte_count peak_bytes "$scope_dir/$MEMORY_PEAK_FILE" || return 1
+        peak_mib=$(( peak_bytes / BYTES_PER_MIB ))
+        (( peak_mib > counted_mib )) && counted_mib=$peak_mib
+    fi
+    printf -v "$cost_variable_name" '%s' "$counted_mib"
+}
+
+# read_claimed_runs [EXCLUDED_RECORD] — reads every record that claims a slot
+# (record_is_claim), but EXCLUDED_RECORD, a call's own. Sets:
+#   CLAIMED_RUN_COUNT        how many there are;
+#   CLAIMED_COST_MIB         what they count for together (read_run_cost_mib);
+#   CLAIMS_ARE_COUNTABLE     0 when one of them cannot be counted, else 1;
+#   CLAIMED_RUN_LINES        one line a claim (claim_line), without its age,
+#                            and CLAIMED_RUN_LINES_SHOWN with it.
+read_claimed_runs() {
+    local excluded_record=${1-} record_path run_cost_mib
+    # shellcheck disable=SC2034  # CLAIMS_ARE_COUNTABLE is read by admission.sh and status.sh
+    CLAIMED_RUN_COUNT=0 CLAIMED_COST_MIB=0 CLAIMS_ARE_COUNTABLE=1
+    CLAIMED_RUN_LINES='' CLAIMED_RUN_LINES_SHOWN=''
+    while IFS= read -r record_path; do
+        [[ -n $record_path && $record_path != "$excluded_record" ]] || continue
+        record_is_claim "$record_path" || continue
+        CLAIMED_RUN_COUNT=$(( CLAIMED_RUN_COUNT + 1 ))
+        if read_run_cost_mib run_cost_mib "$record_path"; then
+            CLAIMED_COST_MIB=$(( CLAIMED_COST_MIB + run_cost_mib ))
+        else
+            # shellcheck disable=SC2034  # read by admission.sh and status.sh
+            CLAIMS_ARE_COUNTABLE=0
+        fi
+        CLAIMED_RUN_LINES+="${CLAIMED_RUN_LINES:+; }$(claim_line "$record_path" 0)"
+        CLAIMED_RUN_LINES_SHOWN+="${CLAIMED_RUN_LINES_SHOWN:+; }$(claim_line "$record_path" 1)"
+    done < <(record_paths)
+}
+
 # heavy_scope_run_is_live — succeeds when a live record of a heavy run that is
 # not in place exists: a run whose scope is in the slice, which explains the
 # slice being populated.
@@ -289,13 +372,56 @@ heavy_scope_run_is_live() {
     return 1
 }
 
+# live_heavy_scope_dirs — prints the scope directory of each live heavy run
+# that is not in place, one per line: the scopes the run records explain.
+live_heavy_scope_dirs() {
+    local record_path
+    while IFS= read -r record_path; do
+        [[ -n $record_path && -r $record_path ]] || continue
+        [[ $(record_field "$record_path" kind) == "$TICKET_KIND_HEAVY" ]] || continue
+        [[ $(record_field "$record_path" in_place) == "$RECORD_IN_PLACE_MARK" ]] && continue
+        live_run_line "$record_path" 0 >/dev/null || continue
+        record_field "$record_path" scope_dir
+        printf '\n'
+    done < <(record_paths)
+}
+
+# slice_unexplained_child — succeeds, printing its name, at the first cgroup
+# directly inside SLICE_CGROUP_DIR that is populated, or whose cgroup.events
+# cannot be read, and is no live heavy record's scope: with two runs at once,
+# one explained scope must not hide another that nobody records. Returns 1,
+# printing nothing, when every such cgroup is explained; 2 when the slice has
+# no populated cgroup inside it at all, so that its own cgroup.events decides.
+slice_unexplained_child() {
+    local child_events_path child_dir explained_dir found_populated_child=0
+    local -A is_explained_scope_dir=()
+    while IFS= read -r explained_dir; do
+        [[ -n $explained_dir ]] && is_explained_scope_dir[$explained_dir]=1
+    done < <(live_heavy_scope_dirs)
+    for child_events_path in "$SLICE_CGROUP_DIR"/*/"$CGROUP_EVENTS_FILE"; do
+        [[ -e $child_events_path ]] || continue
+        child_dir=${child_events_path%/*}
+        cgroup_populated_state "$child_events_path"
+        (( $? == 1 )) && continue
+        found_populated_child=1
+        if [[ -z ${is_explained_scope_dir[$child_dir]-} ]]; then
+            printf '%s' "${child_dir##*/}"
+            return 0
+        fi
+    done
+    (( found_populated_child )) && return 1
+    return 2
+}
+
 # slice_unexplained_run — the second witness. Returns 0, naming the slice,
-# when SLICE_CGROUP_DIR's cgroup.events reads `populated 1` and no live heavy
-# record explains it (a run whose checks was killed, record and all); 1,
-# printing nothing, when the slice has no directory or is not populated, or a
-# live record explains it; 2, printing why, when the file cannot be read.
+# when SLICE_CGROUP_DIR's cgroup.events reads `populated 1` and a cgroup inside
+# it is populated that no live heavy record explains (a run whose checks was
+# killed, record and all), or none inside it is and no live heavy record
+# explains the slice; 1, printing nothing, when the slice has no directory or
+# is not populated, or live records explain all of it; 2, printing why, when
+# the file cannot be read.
 slice_unexplained_run() {
-    local events_path="$SLICE_CGROUP_DIR/$CGROUP_EVENTS_FILE" populated_state
+    local events_path="$SLICE_CGROUP_DIR/$CGROUP_EVENTS_FILE" populated_state unexplained_child
     [[ -e $SLICE_CGROUP_DIR ]] || return 1
     cgroup_populated_state "$events_path"
     populated_state=$?
@@ -305,6 +431,15 @@ slice_unexplained_run() {
             printf '%s cannot be read, so it blocks' "$events_path"
             return 2
             ;;
+    esac
+    unexplained_child=$(slice_unexplained_child)
+    case $? in
+        0)
+            printf '%s holds a run that no run record explains (%s in it is populated)' \
+                "$SLICE_NAME" "$unexplained_child"
+            return 0
+            ;;
+        1) return 1 ;;
     esac
     heavy_scope_run_is_live && return 1
     printf '%s holds a run that no run record explains (its %s reads populated 1)' \

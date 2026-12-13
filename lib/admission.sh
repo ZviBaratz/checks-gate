@@ -1,11 +1,24 @@
 # shellcheck shell=bash
 #
 # lib/admission.sh — the wait loop of `checks` (docs/design.md,
-# "Admission: a queue, then one slot"). Every poll a ticket is admitted when,
-# in this order, no window or hold blocks it, it is next in the queue, no run
-# is alive (both witnesses), and MemAvailable is at least MIN_AVAILABLE_MIB
-# plus its need. Only then is the slot tried, without waiting, and the windows
-# and live runs checked again under it: NOTHING HOLDS THE SLOT WHILE WAITING.
+# "Admission: a queue, then two slots"). Every poll a ticket is admitted when,
+# in this order, no window or hold blocks it, it is next in the queue or may
+# pass the head, there is room for it beside the live runs (both witnesses,
+# and the budget), and MemAvailable is at least MIN_AVAILABLE_MIB plus its
+# need. Only then are the admission lock and a slot tried, without waiting, and
+# the windows and the room checked again under them: NOTHING HOLDS A LOCK
+# WHILE WAITING.
+#
+# Room: nothing live, any run fits. An exclusive run needs nothing live, and
+# nothing starts beside one. A heavy run starts beside live ones while there
+# are fewer than SLOTS, each can be counted (records.sh), and what they count
+# for plus its need is within RUNS_BUDGET_MIB.
+#
+# Passing: a call that is not the head may start ahead of a heavy head that
+# waits on memory or on a run and cannot start now, for MAX_PASSED_MS from the
+# head's first such wait. After that nothing passes the head. An exclusive
+# head is never passed, and an exclusive call never passes: the queue puts it
+# before every heavy one.
 #
 # A waiter says why it waits, on stderr, when it first waits, whenever the
 # reason changes, and each time NOTICE_MS passes on an unchanged one; it gives
@@ -18,14 +31,20 @@
 #
 # Reads from the entry (bin/checks): RUN_KIND, RUN_LABEL and
 # CALL_JOURNAL_FIELDS; sets SLOT_FD (the slot lock's descriptor, held on
-# return 0), WAITED_MS and WAIT_REASON_SHOWN (the last reason shown), which
-# run.sh journals.
+# return 0) and ADMISSION_FD (the admission lock's, held until the entry has
+# written the run record: admission_release_turn); WAITED_MS and
+# WAIT_REASON_SHOWN (the last reason shown), which run.sh journals; and
+# ADMITTED_BESIDE_COUNT (how many runs were live when it was admitted) and
+# ADMITTED_PAST_HEAD (1 when it passed the head), for the end event's detail.
 
 # windows_blocking_reason's age suffix on an open window, left out of the
 # stable form of the reason.
 readonly WINDOW_AGE_SUFFIX_PATTERN=' (open for *)'
 # flock(1)'s status when -n finds the lock taken.
 readonly FLOCK_CONFLICT_STATUS=1
+# What admission_try_lock returns when it does not get the lock.
+readonly TRY_LOCK_HELD_BY_ANOTHER=1
+readonly TRY_LOCK_UNUSABLE=2
 
 # admission_set_reason WAITS_ON STABLE [SHOWN] — sets ADMISSION_WAITS_ON to
 # WAITS_ON, ADMISSION_REASON to STABLE and ADMISSION_REASON_SHOWN to SHOWN, or
@@ -47,37 +66,97 @@ admission_window_reason() {
     admission_set_reason "$WAITS_ON_WINDOW" "${blocking_text%$WINDOW_AGE_SUFFIX_PATTERN}" "$blocking_text"
 }
 
+# admission_head_is_passable HEAD — succeeds when a call behind HEAD may start
+# ahead of it, as far as HEAD's ticket says: HEAD is heavy, waits on memory or
+# on a run, and has done so at the head for less than MAX_PASSED_MS. A ticket
+# that says none of it, or is gone, is not passed. Only a heavy call is ever
+# behind a heavy head: the queue puts every exclusive call before it.
+admission_head_is_passable() {
+    local head_path=$1 head_waits_on head_waits_since
+    [[ $(ticket_field "$head_path" kind) == "$TICKET_KIND_HEAVY" ]] || return 1
+    head_waits_on=$(ticket_field "$head_path" waits_on)
+    [[ $head_waits_on == "$WAITS_ON_MEMORY" || $head_waits_on == "$WAITS_ON_RUN" ]] || return 1
+    head_waits_since=$(ticket_field "$head_path" head_waits_since)
+    [[ $head_waits_since =~ ^[0-9]+$ ]] || return 1
+    (( (EPOCHSECONDS - head_waits_since) * MILLISECONDS_PER_SECOND < MAX_PASSED_MS ))
+}
+
+# admission_head_can_start HEAD — succeeds when HEAD's own call would be
+# admitted now, by its ticket's kind and need: there is room for it and memory
+# enough. Then it goes first, and nothing passes it. A need that cannot be read
+# is a head that can start: doubt does not pass.
+admission_head_can_start() {
+    local head_path=$1 head_need_mib
+    head_need_mib=$(ticket_field "$head_path" need_mib)
+    [[ $head_need_mib =~ ^[0-9]+$ ]] || return 0
+    admission_live_run_reason "$head_need_mib" "$(ticket_field "$head_path" kind)" && return 1
+    admission_memory_reason "$head_need_mib" && return 1
+    return 0
+}
+
 # admission_queue_reason TICKET — condition 2: succeeds, setting the reason,
-# when TICKET is not the head of the queue.
+# when TICKET is not the head of the queue and may not pass it. Sets
+# ADMISSION_IS_HEAD to 1 when TICKET is the head, and ADMISSION_PASSES_HEAD to
+# 1 when it is not and may start ahead of it (admission_head_is_passable, and
+# the head cannot start now).
 admission_queue_reason() {
     local ticket_path=$1 head_path head_text
+    ADMISSION_IS_HEAD=0 ADMISSION_PASSES_HEAD=0
     head_path=$(queue_head)
-    [[ $head_path == "$ticket_path" ]] && return 1
+    if [[ $head_path == "$ticket_path" ]]; then
+        ADMISSION_IS_HEAD=1
+        return 1
+    fi
     if [[ -z $head_path ]]; then
         admission_set_reason "$WAITS_ON_TURN" "not next: this call's ticket $ticket_path is not in the queue"
         return 0
+    fi
+    if admission_head_is_passable "$head_path" && ! admission_head_can_start "$head_path"; then
+        ADMISSION_PASSES_HEAD=1
+        return 1
     fi
     head_text="$(ticket_field "$head_path" kind) call '$(ticket_field "$head_path" label)' (pid $(ticket_field "$head_path" pid))"
     admission_set_reason "$WAITS_ON_TURN" "not next: the $head_text goes first"
 }
 
-# admission_live_run_reason — condition 3, both witnesses: succeeds, setting
-# the reason, when a run record's run is alive, or checks.slice holds a run no
-# live record explains, or the slice's cgroup.events cannot be read.
+# admission_live_run_reason NEED_MIB [KIND] — condition 3, both witnesses and
+# the budget: succeeds, setting the reason, when there is no room for a run of
+# KIND (this call's, when not given) needing NEED_MIB. That is when
+# checks.slice holds a run no live record explains, or its cgroup.events cannot
+# be read; or when runs claim a slot (read_claimed_runs) and the run is
+# exclusive, or one of them is, or they hold every slot, or one of them cannot
+# be counted, or what they count for plus NEED_MIB passes RUNS_BUDGET_MIB.
+# With nothing live any run has room. Sets ADMISSION_CLAIMED_RUN_COUNT to how
+# many runs claim a slot.
 admission_live_run_reason() {
-    local stable_lines shown_lines slice_text slice_status
-    if stable_lines=$(live_runs --no-age); then
-        shown_lines=$(live_runs) || shown_lines=$stable_lines
-        admission_set_reason "$WAITS_ON_RUN" "live run: ${stable_lines//$'\n'/; }" "live run: ${shown_lines//$'\n'/; }"
-        return 0
-    fi
+    local need_mib=$1 run_kind=${2:-$RUN_KIND} slice_text slice_status
+    read_claimed_runs
+    ADMISSION_CLAIMED_RUN_COUNT=$CLAIMED_RUN_COUNT
     slice_text=$(slice_unexplained_run)
     slice_status=$?
-    case $slice_status in
-        1) return 1 ;;
-        0) admission_set_reason "$WAITS_ON_RUN" "live run: $slice_text" ;;
-        *) admission_set_reason "$WAITS_ON_RUN" "cannot tell whether a run is alive: $slice_text" ;;
-    esac
+    if (( slice_status == 0 )); then
+        admission_set_reason "$WAITS_ON_RUN" "live run: $slice_text"
+        return 0
+    elif (( slice_status != 1 )); then
+        admission_set_reason "$WAITS_ON_RUN" "cannot tell whether a run is alive: $slice_text"
+        return 0
+    fi
+    (( CLAIMED_RUN_COUNT == 0 )) && return 1
+    local stable_reason="live run: $CLAIMED_RUN_LINES" shown_reason="live run: $CLAIMED_RUN_LINES_SHOWN"
+    local budget_text
+    if [[ $run_kind != "$TICKET_KIND_HEAVY" ]] || (( CLAIMED_RUN_COUNT >= SLOTS )); then
+        admission_set_reason "$WAITS_ON_RUN" "$stable_reason" "$shown_reason"
+        return 0
+    fi
+    if (( ! CLAIMS_ARE_COUNTABLE )); then
+        budget_text='nothing starts beside a run whose memory cannot be counted'
+        admission_set_reason "$WAITS_ON_RUN" "$stable_reason; $budget_text" "$shown_reason; $budget_text"
+        return 0
+    fi
+    (( CLAIMED_COST_MIB + need_mib <= RUNS_BUDGET_MIB )) && return 1
+    budget_text="no room beside it for this run's need of $need_mib MiB in the budget of $RUNS_BUDGET_MIB MiB"
+    admission_set_reason "$WAITS_ON_RUN" "$stable_reason; $budget_text" \
+        "$shown_reason; $budget_text ($CLAIMED_COST_MIB MiB counted)"
     return 0
 }
 
@@ -101,36 +180,100 @@ admission_memory_reason() {
 # succeeds, setting the reason, at the first that does not hold. Returns 1, with
 # the reason empty, when all hold.
 admission_find_reason() {
+    ADMISSION_IS_HEAD=0 ADMISSION_PASSES_HEAD=0
     admission_set_reason "$WAITS_ON_UNKNOWN" ''
     admission_window_reason && return 0
     admission_queue_reason "$1" && return 0
-    admission_live_run_reason && return 0
+    # The head's own check, in admission_queue_reason, may have left a reason.
+    admission_set_reason "$WAITS_ON_UNKNOWN" ''
+    admission_live_run_reason "$2" && return 0
     admission_memory_reason "$2" && return 0
     return 1
 }
 
-# admission_take_slot — tries the slot lock once, without waiting, opening
-# SLOT_LOCK_PATH on SLOT_FD the first time; then checks the windows and live
-# runs again under it. Returns 0 holding the slot. Otherwise releases it, sets
-# the reason (`slot busy`, or what the re-check found) and returns 1.
-admission_take_slot() {
-    local flock_status
-    if [[ -z ${SLOT_FD-} ]] && ! exec {SLOT_FD}>>"$SLOT_LOCK_PATH"; then
+# admission_try_lock VARIABLE LOCK_PATH — opens LOCK_PATH on a new descriptor
+# and tries its lock once, without waiting. Returns 0 with the lock held and the
+# descriptor in VARIABLE. Otherwise closes the descriptor, leaves VARIABLE
+# empty and returns TRY_LOCK_HELD_BY_ANOTHER when another holds the lock, or
+# TRY_LOCK_UNUSABLE when the file cannot be opened or locked, with why in
+# TRY_LOCK_FAULT.
+admission_try_lock() {
+    local lock_variable_name=$1 lock_path=$2 lock_fd flock_status
+    printf -v "$lock_variable_name" '%s' ''
+    TRY_LOCK_FAULT=''
+    if ! exec {lock_fd}>>"$lock_path"; then
+        TRY_LOCK_FAULT="cannot open $lock_path"
+        return "$TRY_LOCK_UNUSABLE"
+    fi
+    flock -n "$lock_fd"
+    flock_status=$?
+    if (( flock_status == 0 )); then
+        printf -v "$lock_variable_name" '%s' "$lock_fd"
+        return 0
+    fi
+    exec {lock_fd}>&-
+    (( flock_status == FLOCK_CONFLICT_STATUS )) && return "$TRY_LOCK_HELD_BY_ANOTHER"
+    TRY_LOCK_FAULT="cannot lock $lock_path (flock exit $flock_status)"
+    return "$TRY_LOCK_UNUSABLE"
+}
+
+# admission_release_turn — closes the admission lock's descriptor, which lets
+# the next call be admitted. The entry calls it once its run record is written:
+# that record is what the next call counts.
+admission_release_turn() {
+    [[ -n ${ADMISSION_FD-} ]] || return 0
+    exec {ADMISSION_FD}>&-
+    ADMISSION_FD=''
+}
+
+# admission_release_locks — closes the slot's and the admission lock's
+# descriptors, for a call that was not admitted after all.
+admission_release_locks() {
+    if [[ -n ${SLOT_FD-} ]]; then
+        exec {SLOT_FD}>&-
         SLOT_FD=''
-        admission_set_reason "$WAITS_ON_UNKNOWN" "cannot open the slot lock $SLOT_LOCK_PATH"
+    fi
+    admission_release_turn
+}
+
+# admission_take_slot NEED_MIB — tries the admission lock, then each slot's
+# lock in turn, once and without waiting; then checks the windows and the room
+# for NEED_MIB again under them. One call at a time decides, so two calls
+# cannot both take the last room. Returns 0 holding a slot on SLOT_FD and the
+# admission lock on ADMISSION_FD. Otherwise holds neither, has no descriptor
+# of them open, sets the reason (`slot busy`, a lock that cannot be used, or
+# what the re-check found) and returns 1.
+admission_take_slot() {
+    local need_mib=$1 slot_lock_path try_status
+    SLOT_FD=''
+    admission_try_lock ADMISSION_FD "$ADMISSION_LOCK_PATH"
+    try_status=$?
+    if (( try_status == TRY_LOCK_HELD_BY_ANOTHER )); then
+        admission_set_reason "$WAITS_ON_RUN" "slot busy: another call is being admitted"
+        return 1
+    elif (( try_status != 0 )); then
+        admission_set_reason "$WAITS_ON_UNKNOWN" "the admission lock cannot be used: $TRY_LOCK_FAULT"
         return 1
     fi
-    flock -n "$SLOT_FD"
-    flock_status=$?
-    if (( flock_status == FLOCK_CONFLICT_STATUS )); then
+    for slot_lock_path in "${SLOT_LOCK_PATHS[@]}"; do
+        admission_try_lock SLOT_FD "$slot_lock_path"
+        try_status=$?
+        (( try_status == 0 )) && break
+        # A slot that cannot be used is not passed over for the next: it may
+        # be the one a run holds.
+        if (( try_status != TRY_LOCK_HELD_BY_ANOTHER )); then
+            admission_release_locks
+            admission_set_reason "$WAITS_ON_UNKNOWN" "a slot's lock cannot be used: $TRY_LOCK_FAULT"
+            return 1
+        fi
+    done
+    if [[ -z $SLOT_FD ]]; then
+        admission_release_locks
         admission_set_reason "$WAITS_ON_RUN" "slot busy: another call is starting or running its command"
         return 1
-    elif (( flock_status != 0 )); then
-        admission_set_reason "$WAITS_ON_UNKNOWN" "cannot lock the slot $SLOT_LOCK_PATH (flock exit $flock_status)"
-        return 1
     fi
-    if admission_window_reason || admission_live_run_reason; then
-        flock -u "$SLOT_FD"
+    if admission_window_reason || admission_live_run_reason "$need_mib"; then
+        admission_release_locks
         return 1
     fi
     return 0
@@ -202,15 +345,28 @@ admission_give_up() {
     give_up_line "$RUN_LABEL — gave up after waiting $waited_age, on: $WAIT_REASON_SHOWN (that reason for $reason_age)"
 }
 
+# admission_note_head_waits TICKET — when TICKET is the head and waits on memory
+# or on a run, records in it since when it has (ticket_set_head_waits_since):
+# the first such poll, kept for as long as the call waits, so the time others
+# may pass it is counted once and never starts again.
+admission_note_head_waits() {
+    (( ADMISSION_IS_HEAD )) || return 0
+    [[ $ADMISSION_WAITS_ON == "$WAITS_ON_MEMORY" || $ADMISSION_WAITS_ON == "$WAITS_ON_RUN" ]] || return 0
+    [[ -n $HEAD_WAITS_SINCE ]] || HEAD_WAITS_SINCE=$EPOCHSECONDS
+    ticket_set_head_waits_since "$1" "$HEAD_WAITS_SINCE"
+}
+
 # admission_wait TICKET NEED_MIB — waits until TICKET is admitted. Each poll:
 # prunes stale tickets and records, touches TICKET (written again under its
 # arrival if it was removed), prints the registry's missing directories on the
 # first poll, finds the first condition that does not hold, and only when all
-# hold tries the slot. Returns 0 admitted, holding the slot on SLOT_FD, with
-# TICKET removed; 75 when it gave up at MAX_WAIT_MS.
+# hold tries the slot. Returns 0 admitted, holding the slot on SLOT_FD and the
+# admission lock on ADMISSION_FD, with TICKET removed; 75 when it gave up at
+# MAX_WAIT_MS.
 admission_wait() {
     local ticket_path=$1 need_mib=$2 poll_start_us poll_seconds is_first_poll=1
     WAITED_MS=0 WAIT_REASON='' WAIT_REASON_SHOWN='' WAIT_REASON_SINCE_MS=0 WAIT_REASON_NOTICES=0
+    HEAD_WAITS_SINCE='' ADMITTED_BESIDE_COUNT=0 ADMITTED_PAST_HEAD=0
     milliseconds_as_seconds poll_seconds "$POLL_MS"
     while true; do
         poll_start_us=${EPOCHREALTIME/[.,]/}
@@ -223,12 +379,15 @@ admission_wait() {
             admission_print_missing_dirs
             is_first_poll=0
         fi
-        if ! admission_find_reason "$ticket_path" "$need_mib" && admission_take_slot; then
+        if ! admission_find_reason "$ticket_path" "$need_mib" && admission_take_slot "$need_mib"; then
+            # shellcheck disable=SC2034  # both are read by run.sh
+            ADMITTED_BESIDE_COUNT=$ADMISSION_CLAIMED_RUN_COUNT ADMITTED_PAST_HEAD=$ADMISSION_PASSES_HEAD
             ticket_remove "$ticket_path"
             return 0
         fi
         # After every touch: a ticket written again has lost its reason.
         ticket_set_reason "$ticket_path" "$ADMISSION_REASON" "$ADMISSION_WAITS_ON"
+        admission_note_head_waits "$ticket_path"
         admission_track_reason
         if (( WAITED_MS >= MAX_WAIT_MS )); then
             admission_give_up "$ticket_path"

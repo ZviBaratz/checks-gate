@@ -45,7 +45,7 @@ status_dir_state() {
 
 # status_live_runs — prints each live run (live_run_line, with its need), and a
 # line for a slice populated by a run no record explains. `none` when there is
-# nothing. Reads RUNS_DIR. Returns 2, saying so, when RUNS_DIR exists and cannot
+# nothing. Then what the budget counts (status_budget). Reads RUNS_DIR. Returns 2, saying so, when RUNS_DIR exists and cannot
 # be read; else 0.
 status_live_runs() {
     local record_path run_line need_mib found_any=0 unexplained_text runs_dir_state
@@ -71,7 +71,49 @@ status_live_runs() {
         found_any=1
     fi
     (( found_any )) || status_item none
+    status_budget
     return 0
+}
+
+# status_budget — prints, when a run claims a slot, how much of the budget the
+# claims count for and how many of the slots they hold (read_claimed_runs); or
+# that one of them cannot be counted, so that nothing starts beside it. Nothing
+# when no run claims a slot.
+status_budget() {
+    read_claimed_runs
+    (( CLAIMED_RUN_COUNT > 0 )) || return 0
+    if (( ! CLAIMS_ARE_COUNTABLE )); then
+        status_item "budget: a live run's memory cannot be counted, so nothing starts beside it ($CLAIMED_RUN_COUNT of $SLOTS slots held)"
+        return 0
+    fi
+    status_item "budget: $CLAIMED_COST_MIB of $RUNS_BUDGET_MIB MiB counted, $CLAIMED_RUN_COUNT of $SLOTS slots held"
+}
+
+# status_head_wait HEAD_TICKET BEHIND_COUNT — prints, for a head of the queue
+# that waits on memory or on a run, for how long it has (its head_waits_since),
+# how many calls are behind it, and whether a call that fits may still pass it
+# (for MAX_PASSED_MS from then, and only a heavy head). Nothing for a head that
+# waits on anything else, or has not said since when.
+status_head_wait() {
+    local head_path=$1 behind_count=$2 head_waits_on head_waits_since waited_s waited_on_text passing_text
+    head_waits_on=$(ticket_field "$head_path" waits_on)
+    case $head_waits_on in
+        "$WAITS_ON_MEMORY") waited_on_text=memory ;;
+        "$WAITS_ON_RUN") waited_on_text='a run' ;;
+        *) return 0 ;;
+    esac
+    head_waits_since=$(ticket_field "$head_path" head_waits_since)
+    [[ $head_waits_since =~ ^[0-9]+$ ]] || return 0
+    waited_s=$(( EPOCHSECONDS - head_waits_since ))
+    local max_passed_s=$(( MAX_PASSED_MS / MILLISECONDS_PER_SECOND ))
+    if [[ $(ticket_field "$head_path" kind) != "$TICKET_KIND_HEAVY" ]]; then
+        passing_text='nothing passes an exclusive call'
+    elif (( waited_s < max_passed_s )); then
+        passing_text="a call that fits may pass it for another $(window_age_text "$(( max_passed_s - waited_s ))")"
+    else
+        passing_text='nothing passes it now'
+    fi
+    status_item "the head has waited on $waited_on_text for $(window_age_text "$waited_s"), with $behind_count behind it; $passing_text"
 }
 
 # status_ticket_line POSITION TICKET IS_STALLED — prints one queue line: the
@@ -97,7 +139,9 @@ status_ticket_line() {
 }
 
 # status_queue — prints the queue in admission order (ticket_goes_before): the
-# tickets queue_head would consider, then the stalled ones, which it passes over.
+# tickets queue_head would consider, then the stalled ones, which it passes
+# over; then, for a head stuck on memory or on a run, how long it has waited
+# and how many are behind it (status_head_wait).
 # `empty` when there is none. A ticket that exists but cannot be read is named,
 # never dropped; one gone since the glob is skipped. Reads QUEUE_DIR; touches
 # nothing. Returns 2, saying so, when QUEUE_DIR exists and cannot be read.
@@ -135,7 +179,7 @@ status_queue() {
     fi
     # Selection by repeated minimum: the queue is a handful of tickets.
     local -a already_listed=()
-    local position candidate best_index
+    local position candidate best_index head_index=''
     for (( position = 1; position <= ${#ticket_paths[@]}; position++ )); do
         best_index=''
         for candidate in "${!ticket_paths[@]}"; do
@@ -148,8 +192,10 @@ status_queue() {
             fi
         done
         already_listed[best_index]=1
+        (( position == 1 && ! ticket_stalled_flags[best_index] )) && head_index=$best_index
         status_ticket_line "$position" "${ticket_paths[best_index]}" "${ticket_stalled_flags[best_index]}"
     done
+    [[ -n $head_index ]] && status_head_wait "${ticket_paths[head_index]}" "$(( ${#ticket_paths[@]} - 1 ))"
     for entry_name in "${unreadable_names[@]}"; do
         status_item "ticket $entry_name cannot be read, so its place in the queue is not known"
     done
