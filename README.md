@@ -31,13 +31,13 @@ belong to one user: another user's calls have their own.
 
 ## How a call is admitted
 
-- **A queue, first come first served.** An `--exclusive` call (a measurement that wants the
-  machine to itself) goes ahead of heavy ones.
+- **A queue, in order of arrival,** but for the two exceptions below. An `--exclusive` call (a
+  measurement that wants the machine to itself) goes ahead of heavy ones.
 - **Two runs at a time, within a memory budget.** A second run starts beside a live one when
   both fit 6144 MiB, each live run counted at its need or at what it has used so far, whichever
   is more. A run that needs more, and an `--exclusive` one, runs alone.
-- **A call that fits may pass a head that cannot start,** for the head's first ten minutes of
-  waiting on memory or on a run. After that nothing passes it.
+- **A call that fits may pass a head that cannot start,** for ten minutes from the head's first
+  wait on memory or on the budget. After that nothing passes it.
 - **Live free memory.** MemAvailable must be at least 2048 MiB plus the command's need:
   `--needs-mib`, else a row of the needs table, else 1536 MiB.
 - **Windows and holds.** A workflow can register files that mean "I have the machine"; while one

@@ -24,11 +24,13 @@
 # never shows the second sign: such a run is not told apart, and holds the slot
 # until the run limit.
 #
-# Two heavy runs share the slice, and both limits. When both are starved, only
-# the one admitted later is stopped: the time a run has starved counts towards
-# its stop (STARVED_DUE_MS) only while no run admitted after it is stalled too
-# (later_run_is_stalled). Stopping the later one gives the earlier one its
-# memory back, and its time towards a stop starts again.
+# Two heavy runs share the slice, and both limits. When both are starved, the
+# one admitted later is stopped first: the time a run has starved counts
+# towards its stop (STARVED_DUE_MS) only while no run admitted after it is
+# stalled too (later_run_is_stalled). Meanwhile that time is held, not lost: a
+# later run that stalls now and then must not spare the earlier one for good.
+# Stopping the later one gives the earlier one its memory back. Only a later
+# run whose own checks is alive spares: nobody else would stop it.
 #
 # Doubt is never starvation: a file that cannot be read or parsed, or a limit
 # of `max`, makes a poll that is not starved, and prints nothing, since it would
@@ -37,8 +39,9 @@
 # Reads from config.sh: SLICE_CGROUP_DIR, STARVED_AT_LIMIT_PERCENT and
 # STARVED_MIN_FULL_PRESSURE_PERCENT; POLL_ELAPSED_MS, milliseconds_as_seconds
 # and milliseconds_as_age from timer.sh; BYTES_PER_MIB from in-scope.sh;
-# recorded_left_folders_text from left-in-memory.sh; record_paths, record_field
-# and record_is_claim from records.sh. Sets STARVED_MS, how long the run has
+# recorded_left_folders_text from left-in-memory.sh; record_paths, record_field,
+# pid_lives_with_start, cgroup_populated_state and CGROUP_EVENTS_FILE from
+# records.sh. Sets STARVED_MS, how long the run has
 # starved without a break; STARVED_DUE_MS, how much of that counts towards
 # stopping it; LONGEST_STARVED_MS, its longest starved stretch; and the
 # STARVED_* readings of the last poll.
@@ -86,12 +89,38 @@ read_full_stall() {
     return 1
 }
 
+# read_other_runs_swap_bytes VARIABLE SCOPE_DIR — sets VARIABLE to the swap the
+# other live runs in the slice hold: the memory.swap.current of every populated
+# cgroup directly inside SLICE_CGROUP_DIR but SCOPE_DIR, 0 when there is none.
+# Returns 1, leaving VARIABLE empty, when such a cgroup's state or swap cannot
+# be read.
+read_other_runs_swap_bytes() {
+    local swap_variable_name=$1 own_scope_dir=$2 child_events_path child_dir child_swap_bytes
+    local other_runs_swap_bytes=0
+    printf -v "$swap_variable_name" '%s' ''
+    for child_events_path in "$SLICE_CGROUP_DIR"/*/"$CGROUP_EVENTS_FILE"; do
+        [[ -e $child_events_path ]] || continue
+        child_dir=${child_events_path%/*}
+        [[ $child_dir == "$own_scope_dir" ]] && continue
+        cgroup_populated_state "$child_events_path"
+        case $? in
+            1) continue ;;
+            2) return 1 ;;
+        esac
+        read_byte_count child_swap_bytes "$child_dir/memory.swap.current" || return 1
+        other_runs_swap_bytes=$(( other_runs_swap_bytes + child_swap_bytes ))
+    done
+    printf -v "$swap_variable_name" '%s' "$other_runs_swap_bytes"
+}
+
 # run_is_starved SCOPE_DIR — succeeds when the heavy run in SCOPE_DIR is starved
 # of memory now, by the three signs above, with the readings that say so in
 # STARVED_MEMORY_BYTES, STARVED_MEMORY_LIMIT_BYTES, STARVED_SWAP_BYTES,
-# STARVED_SWAP_LIMIT_BYTES and STARVED_FULL_AVG60; and in STARVED_OWN_SWAP_BYTES
-# how much of that swap is the run's own, empty when that cannot be read: it is
-# told to the caller, and decides nothing. Prints nothing.
+# STARVED_SWAP_LIMIT_BYTES and STARVED_FULL_AVG60; in STARVED_OWN_SWAP_BYTES
+# how much of that swap is the run's own, and in STARVED_OTHER_RUNS_SWAP_BYTES
+# how much the other live runs hold (read_other_runs_swap_bytes), each empty
+# when it cannot be read: they are told to the caller, and decide nothing.
+# Prints nothing.
 run_is_starved() {
     local scope_dir=$1
     read_byte_count STARVED_MEMORY_BYTES "$SLICE_CGROUP_DIR/memory.current" || return 1
@@ -102,6 +131,7 @@ run_is_starved() {
     is_at_limit "$STARVED_SWAP_BYTES" "$STARVED_SWAP_LIMIT_BYTES" || return 1
     read_full_stall "$scope_dir" || return 1
     read_byte_count STARVED_OWN_SWAP_BYTES "$scope_dir/memory.swap.current" || STARVED_OWN_SWAP_BYTES=''
+    read_other_runs_swap_bytes STARVED_OTHER_RUNS_SWAP_BYTES "$scope_dir"
     (( STARVED_FULL_AVG60_HUNDREDTHS >= STARVED_MIN_FULL_PRESSURE_PERCENT * HUNDREDTHS_PER_PERCENT ))
 }
 
@@ -122,12 +152,13 @@ run_was_admitted_later() {
 }
 
 # later_run_is_stalled RECORD — succeeds when a heavy run admitted after
-# RECORD's claims a slot and its own tasks are stalled on memory too, by the
-# third sign (the first two are the slice's, and so the same for both): that
-# run is the one to stop. Fails, without a RECORD, when there is none such, or
-# when its memory.pressure cannot be read: doubt about another run never
-# spares this one. Leaves this run's own STARVED_FULL_AVG60 readings as they
-# were.
+# RECORD's has its own checks alive and its own tasks stalled on memory too,
+# by the third sign (the first two are the slice's, and so the same for both):
+# that run is the one to stop, and its checks will. Fails, without a RECORD,
+# when there is none such: a later run whose checks was killed has nobody to
+# stop it, and one whose memory.pressure cannot be read is in doubt, and
+# neither spares this one. Leaves this run's own STARVED_FULL_AVG60 readings
+# as they were.
 later_run_is_stalled() {
     local own_record=${1-} record_path other_scope_dir found_later_stalled_run=1
     local own_full_avg60=${STARVED_FULL_AVG60-} own_full_avg60_hundredths=${STARVED_FULL_AVG60_HUNDREDTHS-}
@@ -139,7 +170,8 @@ later_run_is_stalled() {
         [[ $(record_field "$record_path" kind) == "$TICKET_KIND_HEAVY" ]] || continue
         run_was_admitted_later "$(record_field "$record_path" started_at)" "${record_path##*/}" \
             "$own_started_at" "${own_record##*/}" || continue
-        record_is_claim "$record_path" || continue
+        pid_lives_with_start "$(record_field "$record_path" outer_pid)" \
+            "$(record_field "$record_path" outer_start)" || continue
         other_scope_dir=$(record_field "$record_path" scope_dir)
         read_full_stall "$other_scope_dir" || continue
         if (( STARVED_FULL_AVG60_HUNDREDTHS >= STARVED_MIN_FULL_PRESSURE_PERCENT * HUNDREDTHS_PER_PERCENT )); then
@@ -154,9 +186,10 @@ later_run_is_stalled() {
 # count_starved_poll SCOPE_DIR [RECORD] — counts the poll that just ended
 # (POLL_ELAPSED_MS): adds it to STARVED_MS when the run in SCOPE_DIR is starved,
 # else sets STARVED_MS back to 0. Keeps the longest stretch in
-# LONGEST_STARVED_MS. STARVED_DUE_MS, what the run is stopped on, grows with
-# STARVED_MS only while no run admitted after RECORD's is stalled too
-# (later_run_is_stalled), and goes back to 0 while one is.
+# LONGEST_STARVED_MS. STARVED_DUE_MS, what the run is stopped on, goes back to
+# 0 with STARVED_MS, and grows with it only in a poll in which no run admitted
+# after RECORD's is stalled too (later_run_is_stalled): in one where such a run
+# is, it stays as it was.
 count_starved_poll() {
     if ! run_is_starved "$1"; then
         STARVED_MS=0 STARVED_DUE_MS=0
@@ -166,11 +199,8 @@ count_starved_poll() {
     if (( STARVED_MS > LONGEST_STARVED_MS )); then
         LONGEST_STARVED_MS=$STARVED_MS
     fi
-    if later_run_is_stalled "${2-}"; then
-        STARVED_DUE_MS=0
-    else
-        STARVED_DUE_MS=$(( STARVED_DUE_MS + POLL_ELAPSED_MS ))
-    fi
+    later_run_is_stalled "${2-}" && return 0
+    STARVED_DUE_MS=$(( STARVED_DUE_MS + POLL_ELAPSED_MS ))
 }
 
 # longest_starved_text — prints `starved_s=N`, the run's longest starved stretch
@@ -190,28 +220,58 @@ starved_readings_text() {
         "$STARVED_MEMORY_BYTES" "$STARVED_MEMORY_LIMIT_BYTES" \
         "$STARVED_SWAP_BYTES" "$STARVED_SWAP_LIMIT_BYTES" "${STARVED_OWN_SWAP_BYTES:-unreadable}" \
         "$STARVED_FULL_AVG60"
+    # Only beside another live run: alone, the detail is as it was.
+    if [[ ${STARVED_OTHER_RUNS_SWAP_BYTES-0} != 0 ]]; then
+        printf ' other_runs_swap=%s' "${STARVED_OTHER_RUNS_SWAP_BYTES:-unreadable}"
+    fi
+}
+
+# starved_outlook_text — prints what the caller of a run stopped as starved can
+# change, from whose swap it was that ran out. Most of it the run's own, or its
+# own share unknown: do less at once. Most of it not its own: the other live
+# runs hold at least as much of the rest as ended runs left, and the run may
+# well pass once they have ended; or their share cannot be read, and the line
+# blames nobody; or ended runs left most of the rest, a smaller run would
+# starve too, and the line names the folders they are recorded to have left
+# (recorded_left_folders_text).
+starved_outlook_text() {
+    local rerun_starves='rerun as it is, it would likely starve again'
+    local left_folders_text other_runs_swap_bytes=${STARVED_OTHER_RUNS_SWAP_BYTES-0}
+    if [[ -z $STARVED_OWN_SWAP_BYTES ]] || (( STARVED_OWN_SWAP_BYTES * 2 >= STARVED_SWAP_BYTES )); then
+        printf '%s: give it less to do at once, such as fewer parallel jobs' "$rerun_starves"
+        return 0
+    fi
+    if [[ -z $other_runs_swap_bytes ]]; then
+        printf 'most of that swap is not this run'"'"'s own, and how much of it another live run holds cannot be read: rerun it once that run has ended'
+        return 0
+    fi
+    local left_swap_bytes=$(( STARVED_SWAP_BYTES - STARVED_OWN_SWAP_BYTES - other_runs_swap_bytes ))
+    if (( other_runs_swap_bytes > 0 && other_runs_swap_bytes >= left_swap_bytes )); then
+        printf 'most of that swap is not this run'"'"'s own, and a run still live beside it holds %s MiB of it: rerun it once that run has ended' \
+            "$(( other_runs_swap_bytes / BYTES_PER_MIB ))"
+        return 0
+    fi
+    left_folders_text=$(recorded_left_folders_text)
+    printf '%s: most of that swap was left by runs that have ended, such as files in a /tmp held in memory: clear that first%s' \
+        "$rerun_starves" "${left_folders_text:+: $left_folders_text}"
 }
 
 # starved_run_line — prints, on stderr, the line for a run stopped as starved:
-# for how long, what was read, and what its caller can change. That is how much
-# the run does at once, unless most of the swap used up is not the run's own:
-# then runs that have ended left it there, a smaller run would starve too, and
-# the line names the folders they are recorded to have left
-# (recorded_left_folders_text).
+# for how long, what was read (how much of the swap is the run's own, and how
+# much another live run's), and what its caller can change
+# (starved_outlook_text).
 starved_run_line() {
-    local starved_age memory_text swap_text left_folders_text
-    local advice='give it less to do at once, such as fewer parallel jobs'
+    local starved_age memory_text swap_text other_runs_swap_bytes=${STARVED_OTHER_RUNS_SWAP_BYTES-0}
     starved_age=$(milliseconds_as_age "$STARVED_MS")
     memory_text="$(( STARVED_MEMORY_BYTES / BYTES_PER_MIB )) of $(( STARVED_MEMORY_LIMIT_BYTES / BYTES_PER_MIB )) MiB"
     swap_text="$(( STARVED_SWAP_BYTES / BYTES_PER_MIB )) of $(( STARVED_SWAP_LIMIT_BYTES / BYTES_PER_MIB )) MiB"
     if [[ -n $STARVED_OWN_SWAP_BYTES ]]; then
         swap_text+=", $(( STARVED_OWN_SWAP_BYTES / BYTES_PER_MIB )) of it this run's own"
-        if (( STARVED_OWN_SWAP_BYTES * 2 < STARVED_SWAP_BYTES )); then
-            advice='most of that swap was left by runs that have ended, such as files in a /tmp held in memory: clear that first'
-            left_folders_text=$(recorded_left_folders_text)
-            advice+="${left_folders_text:+: $left_folders_text}"
-        fi
     fi
-    printf 'checks: %s — stopped: starved of memory for %s at the limits of %s (memory %s; swap %s; stalled %s%% of the last minute); rerun as it is, it would likely starve again: %s\n' \
-        "$RUN_LABEL" "$starved_age" "$SLICE_NAME" "$memory_text" "$swap_text" "$STARVED_FULL_AVG60" "$advice" >&2
+    if [[ -n $other_runs_swap_bytes ]] && (( other_runs_swap_bytes > 0 )); then
+        swap_text+=", $(( other_runs_swap_bytes / BYTES_PER_MIB )) another live run's"
+    fi
+    printf 'checks: %s — stopped: starved of memory for %s at the limits of %s (memory %s; swap %s; stalled %s%% of the last minute); %s\n' \
+        "$RUN_LABEL" "$starved_age" "$SLICE_NAME" "$memory_text" "$swap_text" "$STARVED_FULL_AVG60" \
+        "$(starved_outlook_text)" >&2
 }

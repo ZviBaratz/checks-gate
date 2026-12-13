@@ -3117,6 +3117,69 @@ check "a run that arrives between a call's look and its locks is seen under them
 kill "$SLEEPER_PID"
 wait "$SLEEPER_PID" 2>/dev/null
 
+# A call turned away under the locks keeps neither: it goes on waiting, and a
+# slot it held meanwhile would be a slot nobody can take.
+scope_root
+start_sleeper
+arrived_start_time=$(pid_start_time "$SLEEPER_PID")
+printf '%s\n' format=1 kind=heavy label=arrived-meanwhile need_mib="$EXPECTED_RUNS_BUDGET_MIB" \
+    outer_pid="$SLEEPER_PID" outer_start="$arrived_start_time" started_at="$EPOCHSECONDS" \
+    unit=arrived.scope scope_dir="$ROOT/cgroup/checks.slice/arrived.scope" >"$T/arrived_record" ||
+    cannot_run "writing the record to plant"
+export STUB_FLOCK_REAL=$REAL_FLOCK_PATH STUB_RECORD_TO_PLANT="$T/arrived_record"
+export STUB_PLANTED_RECORD_PATH="$RUNS_DIR/$SLEEPER_PID-$arrived_start_time"
+env -u CHECKS_ADMITTED PATH="$FLOCK_PLANT_BIN:$PATH" "$CHECKS_COMMAND" --label turned-away -- "${MARK_RAN[@]}" \
+    >"$T/holder-turned-away.out" 2>&1 &
+HOLDER_PIDS[turned-away]=$!
+turned_away_waits=no
+wait_for "$TRIGGER_TIMEOUT_S" waiter_has_reason turned-away && turned_away_waits=yes
+locks_kept_while_waiting=none
+a_slot_is_held && locks_kept_while_waiting=a-slot
+admission_lock_is_held && locks_kept_while_waiting+=+admission
+check "a call turned away under the locks goes on waiting with no slot and no admission lock held" \
+      "$turned_away_waits:$locks_kept_while_waiting:$(ran_marker)" "yes:none:not-run"
+stop_holders
+kill "$SLEEPER_PID"
+wait "$SLEEPER_PID" 2>/dev/null
+
+# A hold that is written between a call's look and its locks: the same flock
+# plants it. Under the locks the call reads the windows again.
+scope_root
+HOLD_FILE="$ROOT/lane/HOLD"
+mkdir -p "$ROOT/lane" || cannot_run "making $ROOT/lane"
+register_lane example "hold $HOLD_FILE"
+printf '%s\n' "$HOLD_TEXT" >"$T/hold_to_plant" || cannot_run "writing the hold to plant"
+export STUB_FLOCK_REAL=$REAL_FLOCK_PATH STUB_RECORD_TO_PLANT="$T/hold_to_plant" STUB_PLANTED_RECORD_PATH=$HOLD_FILE
+short_wait
+env -u CHECKS_ADMITTED PATH="$FLOCK_PLANT_BIN:$PATH" "$CHECKS_COMMAND" -- "${MARK_RAN[@]}" >"$T/out" 2>&1
+check "a hold written between a call's look and its locks is seen under them, and the call waits" \
+      "$?:$(ran_marker):$(out_has "$HOLD_FILE")" "75:not-run:1"
+
+# A record that cannot be read may be a live run's: it holds a slot, and since
+# it cannot be counted nothing starts beside it.
+scope_root
+start_sleeper
+unreadable_record_path="$RUNS_DIR/$SLEEPER_PID-$(pid_start_time "$SLEEPER_PID")"
+plant_record "${unreadable_record_path##*/}" format=1 kind=heavy label=unreadable need_mib="$SMALL_NEED_MIB" \
+    outer_pid="$SLEEPER_PID" outer_start="$(pid_start_time "$SLEEPER_PID")"
+chmod 000 "$unreadable_record_path" || cannot_run "locking $unreadable_record_path"
+short_wait
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a run record that cannot be read holds a slot, and nothing starts beside it" "$rc:$(ran_marker)" "75:not-run"
+chmod 600 "$unreadable_record_path"
+rm -f "${unreadable_record_path:?}"
+
+# A record that names no need cannot be counted: not counted as nothing.
+plant_record "${unreadable_record_path##*/}" format=1 kind=heavy label=no-need \
+    outer_pid="$SLEEPER_PID" outer_start="$(pid_start_time "$SLEEPER_PID")" started_at="$EPOCHSECONDS" \
+    unit=no-need.scope scope_dir="$ROOT/cgroup/checks.slice/no-need.scope"
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a run whose record names no need cannot be counted, and nothing starts beside it" \
+      "$rc:$(ran_marker):$(out_has 'nothing starts beside a run whose memory cannot be counted')" "75:not-run:1"
+rm -f "${unreadable_record_path:?}"
+kill "$SLEEPER_PID"
+wait "$SLEEPER_PID" 2>/dev/null
+
 # --- the second witness, scope by scope ---
 scope_root
 start_holder first
@@ -3135,6 +3198,25 @@ rc=$(run_checks -- "${MARK_RAN[@]}")
 # end would have run too.
 check "a scope that is there and not populated blocks nothing" "$rc:$(ran_marker):$(holder_alive first)" "0:yes:yes"
 stop_holders
+
+# A run that starts between the reading of the records and of the scopes: its
+# scope is populated and on no list yet. Here the records name no scope at the
+# first reading and name it at the second, as they would for such a run.
+scope_root
+started_meanwhile_scope_dir="$ROOT/cgroup/$CONTAINED_SLICE_NAME/checks-7-7.scope"
+{ mkdir "$started_meanwhile_scope_dir" && printf 'populated 1\n' >"$started_meanwhile_scope_dir/cgroup.events"; } ||
+    cannot_run "making the scope of a run that starts meanwhile"
+unexplained_at_second_look=$(
+    rm -f "$T/records_were_read"
+    live_heavy_scope_dirs() {
+        if [[ -e $T/records_were_read ]]; then printf '%s\n' "$started_meanwhile_scope_dir"; fi
+        : >"$T/records_were_read"
+    }
+    slice_unexplained_child
+    printf ':%s' "$?"
+)
+check "a scope found populated and on no record's list is looked at again before it is called unexplained" \
+      "$unexplained_at_second_look" ":1"
 
 # --- passing a head that cannot start ---
 # ZviBaratz/checks-gate#13: a head that claims more memory than is available,
@@ -3195,6 +3277,14 @@ check "a head that does not say it waits on memory or a run, or since when, is n
       "$passed_a_head_waiting_its_turn $rc:$(ran_marker)" "75:not-run 75:not-run"
 remove_planted_head
 
+scope_root
+set_available_mib "$PASSING_ROW_AVAILABLE_MIB"
+plant_head heavy '' memory "$HEAD_WAITED_FOR_STATUS_S"
+short_wait
+rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
+check "a head whose need cannot be read is not passed: doubt does not pass" "$rc:$(ran_marker)" "75:not-run"
+remove_planted_head
+
 # The same through real calls: a head that does not fit beside the live run,
 # and a small call behind it that does.
 scope_root
@@ -3223,6 +3313,50 @@ behind_still_waits=no
 waiter_ticket behind >/dev/null && behind_still_waits=yes
 check "the head says once since when it waits, and a call behind it says nothing of that" \
       "$head_wait_is_unchanged:$behind_said_why:$behind_still_waits:$behind_head_wait" "yes:yes:yes:"
+stop_holders
+
+# ZviBaratz/checks-gate#13 again: behind two runs nothing could pass the head,
+# so its ten minutes have not begun. They begin when a slot is free and it is
+# the budget that keeps the head waiting.
+scope_root
+start_holder large --needs-mib "$LARGE_NEED_MIB"
+start_holder small --needs-mib "$SMALL_NEED_MIB"
+start_waiter head --needs-mib "$LARGE_NEED_MIB"
+wait_for "$TRIGGER_TIMEOUT_S" waiter_has_reason head || cannot_run "the head behind two runs never said why it waits"
+# Past a second and several polls: a head that noted its wait would have by now.
+sleep "$PAST_ONE_SECOND_S"
+head_wait_behind_full_slots=$(waiter_head_wait head)
+head_still_waits=no
+waiter_ticket head >/dev/null && head_still_waits=yes
+stop_holder small
+head_wait_began=no
+wait_for "$TRIGGER_TIMEOUT_S" waiter_noted_head_wait head && head_wait_began=yes
+check "behind two live runs the head's ten minutes have not begun; they begin once a slot is free" \
+      "$head_still_waits:$head_wait_behind_full_slots:$head_wait_began" "yes::yes"
+stop_holders
+
+# The ten minutes are counted once: from the budget to memory they go on.
+scope_root
+start_holder large --needs-mib "$LARGE_NEED_MIB"
+start_waiter head --needs-mib "$LARGE_NEED_MIB"
+wait_for "$TRIGGER_TIMEOUT_S" waiter_noted_head_wait head || cannot_run "the head never said since when it waits"
+head_wait_first=$(waiter_head_wait head)
+# Past a second: a time written again would be a later one.
+sleep "$PAST_ONE_SECOND_S"
+set_available_mib "$BELOW_FLOOR_MIB"
+stop_holder large
+head_waits_on_memory() {
+    local head_ticket_path
+    head_ticket_path=$(waiter_ticket head) || return 1
+    [[ $(ticket_field "$head_ticket_path" waits_on) == "$WAITS_ON_MEMORY" ]]
+}
+head_went_to_memory=no
+wait_for "$TRIGGER_TIMEOUT_S" head_waits_on_memory && head_went_to_memory=yes
+sleep "$PAST_ONE_SECOND_S"
+head_wait_went_on=no
+[[ -n $head_wait_first && $(waiter_head_wait head) == "$head_wait_first" ]] && head_wait_went_on=yes
+check "the head's ten minutes do not start again when it goes from the budget to memory" \
+      "$head_went_to_memory:$head_wait_went_on" "yes:yes"
 stop_holders
 
 # --- two starved runs: the later one is stopped ---
@@ -3286,6 +3420,87 @@ rm -f "${RUNS_DIR:?}/${OTHER_RECORD_NAME:?}"
 check "starved alone: its time counts, as before" \
       "$(due_after_two_polls)" "$STARVED_TIME_COUNTS"
 
+# One poll alone, one beside a later run that is stalled too, one alone again:
+# the first poll's time is held through the second, and the third adds to it.
+OTHER_RECORD_NAME=200-1
+reset_starved_time
+# shellcheck disable=SC2034  # count_starved_poll reads it
+POLL_ELAPSED_MS=$MODELLED_POLL_MS
+count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+write_other_run 2000 "$STARVED_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+due_while_spared=$STARVED_DUE_MS
+rm -f "${RUNS_DIR:?}/${OTHER_RECORD_NAME:?}"
+count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+check "time that counted before a later run stalled is held while it does, and goes on after" \
+      "$due_while_spared:$STARVED_MS/$STARVED_DUE_MS" "$MODELLED_POLL_MS:$(( 3 * MODELLED_POLL_MS ))/$TWO_MODELLED_POLLS_MS"
+
+# A poll that is not starved ends the stretch: what counted towards the stop
+# starts from nothing, as the stretch does.
+reset_starved_time
+count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+set_full_avg60 "$HEALTHY_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+due_after_the_break=$STARVED_DUE_MS
+set_full_avg60 "$STARVED_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+check "a poll that is not starved sets what counts towards the stop back to nothing" \
+      "$due_after_the_break:$STARVED_MS/$STARVED_DUE_MS" "0:$MODELLED_POLL_MS/$MODELLED_POLL_MS"
+
+# A later run whose checks was killed: still live in its scope, and stalled,
+# but nobody is there to stop it in this run's place.
+plant_record "$OTHER_RECORD_NAME" format=1 kind=heavy label=other need_mib=100 outer_pid="$(gone_pid)" \
+    outer_start="$ANY_START_TIME" started_at=2000 unit=other-run.scope scope_dir="$other_scope_dir"
+printf 'some avg10=99.00 avg60=99.00 avg300=99.00 total=1\nfull avg10=99.00 avg60=%s avg300=99.00 total=1\n' \
+    "$STARVED_CASE_FULL_AVG60" >"$other_scope_dir/memory.pressure" || cannot_run "writing the unwatched run's pressure"
+printf 'populated 1\n' >"$other_scope_dir/cgroup.events" || cannot_run "populating the unwatched run's scope"
+check "a later run whose checks is gone spares nothing, though it is live and stalled" \
+      "$(due_after_two_polls)" "$STARVED_TIME_COUNTS"
+rm -f "${RUNS_DIR:?}/${OTHER_RECORD_NAME:?}"
+
+# Whose swap ran out. The run's own is a twentieth of it; the rest is a live
+# neighbour's, or was left by ended runs, or cannot be told.
+readonly SMALL_OWN_SWAP_BYTES=$(( STARVED_CASE_SWAP_BYTES / 20 ))
+readonly MOST_OF_THE_SWAP_BYTES=$(( STARVED_CASE_SWAP_BYTES * 9 / 10 ))
+readonly LITTLE_OF_THE_SWAP_BYTES=$(( STARVED_CASE_SWAP_BYTES / 10 ))
+# starved_line_beside OTHER_SWAP_BYTES — prints the line a starved modelled run
+# is given when the live neighbour's scope holds OTHER_SWAP_BYTES of swap
+# (nothing readable when that is empty), then its detail. Call it in a $(…)
+# only: it loads the three modules the line is built from, which the rest of
+# the table does not call in this shell.
+starved_line_beside() {
+    local module_of_the_line
+    for module_of_the_line in timer in-scope left-in-memory; do
+        # shellcheck disable=SC1090  # each is linted as a file of its own
+        source "$CHECKS_LIB_DIR/$module_of_the_line.sh" || cannot_run "loading $module_of_the_line.sh"
+    done
+    printf '%s\n' "$SMALL_OWN_SWAP_BYTES" >"$MODELLED_SCOPE_DIR/memory.swap.current" ||
+        cannot_run "writing the modelled run's swap"
+    rm -f "$other_scope_dir/memory.swap.current"
+    if [[ -n $1 ]]; then
+        printf '%s\n' "$1" >"$other_scope_dir/memory.swap.current" || cannot_run "writing the neighbour's swap"
+    fi
+    run_is_starved "$MODELLED_SCOPE_DIR" || cannot_run "the modelled run is not starved"
+    # shellcheck disable=SC2034  # starved_run_line reads them
+    STARVED_MS=$EXPECTED_MAX_STARVED_MS RUN_LABEL=modelled
+    starved_run_line 2>&1
+    starved_readings_text
+}
+# line_says LINE NEEDLE — prints 1 when LINE holds NEEDLE, else 0.
+line_says() {
+    if [[ $1 == *"$2"* ]]; then printf 1; else printf 0; fi
+}
+readonly MOST_OF_THE_SWAP_MIB=$(( MOST_OF_THE_SWAP_BYTES / BYTES_IN_A_MIB ))
+starved_line=$(starved_line_beside "$MOST_OF_THE_SWAP_BYTES")
+check "a run starved while a live neighbour holds most of the swap is told that, and not to clear what ended runs left" \
+      "$(line_says "$starved_line" "$MOST_OF_THE_SWAP_MIB another live run's"):$(line_says "$starved_line" "a run still live beside it holds $MOST_OF_THE_SWAP_MIB MiB of it: rerun it once that run has ended"):$(line_says "$starved_line" 'left by runs that have ended'):$(line_says "$starved_line" 'it would likely starve again'):$(line_says "$starved_line" "other_runs_swap=$MOST_OF_THE_SWAP_BYTES")" \
+      "1:1:0:0:1"
+starved_line_beside_little=$(starved_line_beside "$LITTLE_OF_THE_SWAP_BYTES")
+starved_line_beside_unknown=$(starved_line_beside '')
+check "beside a neighbour that holds little of it, ended runs are named; beside one that cannot be read, nobody is" \
+      "$(line_says "$starved_line_beside_little" 'most of that swap was left by runs that have ended'):$(line_says "$starved_line_beside_unknown" 'left by runs that have ended'):$(line_says "$starved_line_beside_unknown" 'how much of it another live run holds cannot be read'):$(line_says "$starved_line_beside_unknown" 'other_runs_swap=unreadable')" \
+      "1:0:1:1"
+
 starved_run_root
 export CHECKS_TEST_MAX_STARVED_S=$TWO_STARVED_LIMIT_S
 start_holder earlier
@@ -3299,6 +3514,22 @@ wait "${HOLDER_PIDS[earlier]}"
 check "of two starved runs the later is stopped first, with 122; the earlier only once it starves alone" \
       "$later_status:$earlier_alive_then:$first_starved_label:$?" "122:yes:later:122"
 HOLDER_PIDS=()
+
+# --- an OOM kill at a ceiling two runs share ---
+scope_root
+export STUB_OOM_KILL=1
+rc=$(run_checks -- sleep 30)
+killed_alone="$rc:$(out_has '8G ceiling'):$(out_has 'another run was live beside it')"
+unset STUB_OOM_KILL
+scope_root
+start_holder neighbour
+export STUB_OOM_KILL=1
+rc=$(run_checks -- sleep 30)
+unset STUB_OOM_KILL
+check "a run killed at the ceiling beside another is told the ceiling is for the two, and that either may be killed" \
+      "$killed_alone $rc:$(out_has '8G ceiling'):$(out_has 'another run was live beside it, and the ceiling is for the two together'):$(detail_fields beside)" \
+      "137:1:0 137:1:1:beside=1"
+stop_holders
 
 # --- what a run left in memory, beside another run ---
 # A command that changes what the neighbour's scope and the slice hold while it
@@ -3410,13 +3641,13 @@ plant_ticket "$OLD_ARRIVAL-$$" "$$" "$own_start_time" heavy
 plant_ticket "$YOUNG_ARRIVAL-$$" "$$" "$own_start_time" heavy
 run_checks --status >/dev/null
 check "--status says how long the head has waited on memory, how many are behind it, and that it may be passed" \
-      "$(out_has 'the head has waited on memory for 2m, with 2 behind it; a call that fits may pass it for another 7m')" 1
+      "$(out_has 'the head first waited on memory or the budget 2m ago, with 2 behind it; a call that fits may pass it for another 7m')" 1
 remove_planted_head
 
 scope_root
 plant_head heavy "$LARGEST_NEED_MIB" run "$HEAD_WAITED_AT_LIMIT_S"
 run_checks --status >/dev/null
-status_head_past_limit=$(out_has 'the head has waited on a run for 10m, with 0 behind it; nothing passes it now')
+status_head_past_limit=$(out_has 'the head first waited on memory or the budget 10m ago, with 0 behind it; nothing passes it now')
 remove_planted_head
 scope_root
 plant_head exclusive "$EXCLUSIVE_ROW_NEED_MIB" run "$HEAD_WAITED_FOR_STATUS_S"
@@ -3428,13 +3659,13 @@ remove_planted_head
 scope_root
 plant_head heavy "$LARGEST_NEED_MIB" turn "$HEAD_WAITED_FOR_STATUS_S"
 run_checks --status >/dev/null
-status_head_waiting_turn=$(out_has 'the head has waited')
+status_head_waiting_turn=$(out_has 'the head first waited')
 remove_planted_head
 scope_root
 plant_head heavy "$LARGEST_NEED_MIB" memory ''
 run_checks --status >/dev/null
 check "--status has no such line for a head that waits on its turn, or has not said since when" \
-      "$status_head_waiting_turn:$(out_has 'the head has waited')" "0:0"
+      "$status_head_waiting_turn:$(out_has 'the head first waited')" "0:0"
 remove_planted_head
 
 # --- --status ------------------------------------------------------------------
@@ -3605,7 +3836,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=243
+EXPECTED_ROWS=257
 
 # ==============================================================================
 section "the count this table is documented as running"

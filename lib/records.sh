@@ -386,12 +386,28 @@ live_heavy_scope_dirs() {
     done < <(record_paths)
 }
 
+# scope_is_explained_now CHILD_EVENTS_FILE — the second look at a cgroup found
+# populated and on no record's list: succeeds when it is populated no more, or
+# a live heavy record names it now. The list was read before the cgroup was, so
+# a run that started in between is populated and not on it; and one that ended
+# in between was read while it emptied.
+scope_is_explained_now() {
+    local child_events_path=$1 explained_dir
+    local child_dir=${child_events_path%/*}
+    while IFS= read -r explained_dir; do
+        [[ $explained_dir == "$child_dir" ]] && return 0
+    done < <(live_heavy_scope_dirs)
+    cgroup_populated_state "$child_events_path"
+    (( $? == 1 ))
+}
+
 # slice_unexplained_child — succeeds, printing its name, at the first cgroup
 # directly inside SLICE_CGROUP_DIR that is populated, or whose cgroup.events
-# cannot be read, and is no live heavy record's scope: with two runs at once,
-# one explained scope must not hide another that nobody records. Returns 1,
-# printing nothing, when every such cgroup is explained; 2 when the slice has
-# no populated cgroup inside it at all, so that its own cgroup.events decides.
+# cannot be read, and is no live heavy record's scope, at a second look too
+# (scope_is_explained_now): with two runs at once, one explained scope must not
+# hide another that nobody records. Returns 1, printing nothing, when every
+# such cgroup is explained; 2 when the slice has no populated cgroup inside it
+# at all, so that its own cgroup.events decides.
 slice_unexplained_child() {
     local child_events_path child_dir explained_dir found_populated_child=0
     local -A is_explained_scope_dir=()
@@ -405,6 +421,7 @@ slice_unexplained_child() {
         (( $? == 1 )) && continue
         found_populated_child=1
         if [[ -z ${is_explained_scope_dir[$child_dir]-} ]]; then
+            scope_is_explained_now "$child_events_path" && continue
             printf '%s' "${child_dir##*/}"
             return 0
         fi

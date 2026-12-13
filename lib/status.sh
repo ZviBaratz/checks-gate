@@ -90,18 +90,15 @@ status_budget() {
 }
 
 # status_head_wait HEAD_TICKET BEHIND_COUNT — prints, for a head of the queue
-# that waits on memory or on a run, for how long it has (its head_waits_since),
-# how many calls are behind it, and whether a call that fits may still pass it
-# (for MAX_PASSED_MS from then, and only a heavy head). Nothing for a head that
-# waits on anything else, or has not said since when.
+# that waits on memory or on a run, how long ago it first waited on memory or
+# on the budget (its head_waits_since), how many calls are behind it, and
+# whether a call that fits may still pass it (for MAX_PASSED_MS from then, and
+# only a heavy head). Nothing for a head that waits on anything else, or has
+# not said since when: one that has only waited for a slot so far.
 status_head_wait() {
-    local head_path=$1 behind_count=$2 head_waits_on head_waits_since waited_s waited_on_text passing_text
+    local head_path=$1 behind_count=$2 head_waits_on head_waits_since waited_s passing_text
     head_waits_on=$(ticket_field "$head_path" waits_on)
-    case $head_waits_on in
-        "$WAITS_ON_MEMORY") waited_on_text=memory ;;
-        "$WAITS_ON_RUN") waited_on_text='a run' ;;
-        *) return 0 ;;
-    esac
+    [[ $head_waits_on == "$WAITS_ON_MEMORY" || $head_waits_on == "$WAITS_ON_RUN" ]] || return 0
     head_waits_since=$(ticket_field "$head_path" head_waits_since)
     [[ $head_waits_since =~ ^[0-9]+$ ]] || return 0
     waited_s=$(( EPOCHSECONDS - head_waits_since ))
@@ -113,7 +110,7 @@ status_head_wait() {
     else
         passing_text='nothing passes it now'
     fi
-    status_item "the head has waited on $waited_on_text for $(window_age_text "$waited_s"), with $behind_count behind it; $passing_text"
+    status_item "the head first waited on memory or the budget $(window_age_text "$waited_s") ago, with $behind_count behind it; $passing_text"
 }
 
 # status_ticket_line POSITION TICKET IS_STALLED — prints one queue line: the

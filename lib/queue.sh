@@ -12,9 +12,10 @@
 # of /proc/PID/stat, so a reused pid is told from its predecessor), kind (heavy
 # or exclusive), label, need_mib, reason, waits_on (a WAITS_ON_* word: what the
 # reason comes to, for a reader), since (epoch seconds the current reason
-# began) and head_waits_since (epoch seconds since which the ticket, at the head
-# of the queue, has waited on memory or on a run; empty until then: a run that
-# fits may start ahead of such a head for MAX_PASSED_S from it, admission.sh).
+# began) and head_waits_since (epoch seconds at which the ticket, at the head of
+# the queue, first waited on memory or on the budget; empty until then: a run
+# that fits may start ahead of such a head for MAX_PASSED_S from it,
+# admission.sh).
 # Its mtime is the owner's heartbeat: a ticket nobody touches is "stalled" and
 # passed over.
 #
@@ -211,7 +212,7 @@ ticket_set_reason() {
 }
 
 # ticket_set_head_waits_since TICKET EPOCH_SECONDS — records since when TICKET,
-# at the head of the queue, has waited on memory or on a run, keeping every
+# at the head of the queue, has waited on memory or on the budget, keeping every
 # other line. Does nothing when that is the value already there. Returns 1 when
 # TICKET cannot be read or written.
 ticket_set_head_waits_since() {

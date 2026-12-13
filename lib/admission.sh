@@ -15,10 +15,12 @@
 # for plus its need is within RUNS_BUDGET_MIB.
 #
 # Passing: a call that is not the head may start ahead of a heavy head that
-# waits on memory or on a run and cannot start now, for MAX_PASSED_MS from the
-# head's first such wait. After that nothing passes the head. An exclusive
-# head is never passed, and an exclusive call never passes: the queue puts it
-# before every heavy one.
+# cannot start now, for MAX_PASSED_MS from the head's first wait on memory or
+# on the budget: the two waits a smaller call does not share. A head behind
+# full slots, or beside a run nothing may start beside, has not begun that
+# time: nothing could pass it then. After the time nothing passes the head. An
+# exclusive head is never passed, and an exclusive call never passes: the queue
+# puts it before every heavy one.
 #
 # A waiter says why it waits, on stderr, when it first waits, whenever the
 # reason changes, and each time NOTICE_MS passes on an unchanged one; it gives
@@ -49,11 +51,14 @@ readonly TRY_LOCK_UNUSABLE=2
 # admission_set_reason WAITS_ON STABLE [SHOWN] — sets ADMISSION_WAITS_ON to
 # WAITS_ON, ADMISSION_REASON to STABLE and ADMISSION_REASON_SHOWN to SHOWN, or
 # to STABLE when there is none. WAITS_ON names the condition that does not hold,
-# also when it blocks because it cannot be told: STABLE says which.
+# also when it blocks because it cannot be told: STABLE says which. Sets
+# ADMISSION_WAIT_CAN_BE_PASSED to 0: the two reasons a smaller call does not
+# share, the memory floor and the budget, set it to 1 themselves.
 admission_set_reason() {
     ADMISSION_WAITS_ON=$1
     ADMISSION_REASON=$2
     ADMISSION_REASON_SHOWN=${3:-$2}
+    ADMISSION_WAIT_CAN_BE_PASSED=0
 }
 
 # admission_window_reason — condition 1: succeeds, setting the reason, when a
@@ -68,9 +73,10 @@ admission_window_reason() {
 
 # admission_head_is_passable HEAD — succeeds when a call behind HEAD may start
 # ahead of it, as far as HEAD's ticket says: HEAD is heavy, waits on memory or
-# on a run, and has done so at the head for less than MAX_PASSED_MS. A ticket
-# that says none of it, or is gone, is not passed. Only a heavy call is ever
-# behind a heavy head: the queue puts every exclusive call before it.
+# on a run, and first waited on memory or on the budget at the head less than
+# MAX_PASSED_MS ago (its head_waits_since). A ticket that says none of it, or
+# is gone, is not passed. Only a heavy call is ever behind a heavy head: the
+# queue puts every exclusive call before it.
 admission_head_is_passable() {
     local head_path=$1 head_waits_on head_waits_since
     [[ $(ticket_field "$head_path" kind) == "$TICKET_KIND_HEAVY" ]] || return 1
@@ -157,6 +163,8 @@ admission_live_run_reason() {
     budget_text="no room beside it for this run's need of $need_mib MiB in the budget of $RUNS_BUDGET_MIB MiB"
     admission_set_reason "$WAITS_ON_RUN" "$stable_reason; $budget_text" \
         "$shown_reason; $budget_text ($CLAIMED_COST_MIB MiB counted)"
+    # A slot is free, and a call that needs less would fit.
+    ADMISSION_WAIT_CAN_BE_PASSED=1
     return 0
 }
 
@@ -174,6 +182,8 @@ admission_memory_reason() {
     (( available_mib >= required_mib )) && return 1
     admission_set_reason "$WAITS_ON_MEMORY" "memory: needs $required_mib MiB available ($floor_text)" \
         "memory: $available_mib MiB available, needs $required_mib MiB ($floor_text)"
+    # A call that needs less may have memory enough.
+    ADMISSION_WAIT_CAN_BE_PASSED=1
 }
 
 # admission_find_reason TICKET NEED_MIB — checks the four conditions in order;
@@ -346,12 +356,15 @@ admission_give_up() {
 }
 
 # admission_note_head_waits TICKET — when TICKET is the head and waits on memory
-# or on a run, records in it since when it has (ticket_set_head_waits_since):
-# the first such poll, kept for as long as the call waits, so the time others
-# may pass it is counted once and never starts again.
+# or on the budget (ADMISSION_WAIT_CAN_BE_PASSED), records in it since when it
+# has (ticket_set_head_waits_since): the first such poll, kept for as long as
+# the call waits, so the time others may pass it is counted once and never
+# starts again, whichever of the two it waits on later. A head that waits for a
+# slot, or on a run nothing starts beside, has not begun it: no call could
+# pass it then, and the time would be spent for nothing.
 admission_note_head_waits() {
     (( ADMISSION_IS_HEAD )) || return 0
-    [[ $ADMISSION_WAITS_ON == "$WAITS_ON_MEMORY" || $ADMISSION_WAITS_ON == "$WAITS_ON_RUN" ]] || return 0
+    (( ADMISSION_WAIT_CAN_BE_PASSED )) || return 0
     [[ -n $HEAD_WAITS_SINCE ]] || HEAD_WAITS_SINCE=$EPOCHSECONDS
     ticket_set_head_waits_since "$1" "$HEAD_WAITS_SINCE"
 }

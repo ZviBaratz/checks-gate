@@ -195,9 +195,13 @@ which `checks.slice` starts to throttle what is in it.
   starts, whatever its need: a run that needs more than the budget runs alone.
 - **Nothing starts beside a run that cannot be counted:** a run in place, a run whose `memory.peak`
   cannot be read, or an `--exclusive` run. An `--exclusive` call still waits until nothing is live.
-- **A call that fits may go past the head of the queue,** when the head waits on memory or on a run
-  and could not start now. That holds for the head's first 10 minutes of such waiting. After them
-  nothing passes it, and the calls behind it wait their turn. An `--exclusive` head is never passed.
+- **A call that fits may go past the head of the queue,** when the head could not start now. That
+  holds for 10 minutes from the head's first wait on memory or on the budget: the two waits a
+  smaller call does not share. A head behind two live runs has not begun them, since nothing could
+  pass it then. After them nothing passes it, and the calls behind it wait their turn. An
+  `--exclusive` head is never passed.
+- **Calls that go past the head do not go in their order of arrival.** Each decides for itself at
+  its own poll, so of two that fit, the one whose poll comes first starts first.
 - **`--needs-mib` is what keeps two large runs apart from their start.** Claim what the run uses. A
   claim that is too large makes the run wait for a quiet slice. One that is too small lets a second
   run start beside it before its real use shows.
@@ -239,8 +243,10 @@ heavy run.
 verdict:
 
 - **an OOM kill counted in the slice's `memory.events`:** killed at the 8G ceiling, journaled
-  `oom-kill`. For an exclusive run the count is `app.slice`'s, shared with every application,
-  and the line says so;
+  `oom-kill`. The ceiling is for the two runs together, and the kernel kills the largest process
+  in the slice: either run may be the one killed, also the one that did not grow. A run killed
+  beside another is told so. For an exclusive run the count is `app.slice`'s, shared with every
+  application, and the line says so;
 - **no OOM kill counted:** the line points at `journalctl -u systemd-oomd`, which kills with
   SIGKILL without counting one.
 
@@ -253,16 +259,24 @@ The line gives the readings:
 checks: cargo test — stopped: starved of memory for 10m at the limits of checks.slice (memory 6144 of 6144 MiB; swap 2047 of 2048 MiB, 1228 of it this run's own; stalled 12.88% of the last minute); rerun as it is, it would likely starve again: give it less to do at once, such as fewer parallel jobs
 ```
 
-- **When most of the swap is not the run's own,** the line says so instead: runs that have ended left
-  it there, for example as files in a `/tmp` held in memory. A smaller run would starve too, until
-  those files are gone. It names up to three folders that the journal says such runs left and that
-  still hold a file from then, the largest first. A folder emptied since, or removed and made again,
-  is not named: clearing it would free nothing.
+- **When most of the swap is not the run's own,** the line says so instead, and whose it is:
+  - **a run still live beside it** holds at least as much of the rest as ended runs left. The line
+    gives that run's share and says to rerun once it has ended. It does not say the run would
+    starve again;
+  - **runs that have ended** left most of the rest, for example as files in a `/tmp` held in
+    memory. A smaller run would starve too, until those files are gone. The line names up to three
+    folders that the journal says such runs left and that still hold a file from then, the largest
+    first. A folder emptied since, or removed and made again, is not named: clearing it would free
+    nothing;
+  - **the other run's share cannot be read:** the line blames nobody, and says to rerun once that
+    run has ended.
 - **A higher `--needs-mib` does not help.** It changes when a run is admitted, not how much it may
   use.
 - **Only heavy runs in a scope are watched.**
-- **Of two starved runs the one admitted later is stopped first.** The earlier one then has the
-  slice to itself, and its ten minutes start again.
+- **Of two starved runs the one admitted later is stopped first.** While the later one is stalled
+  too, the earlier one's time towards its stop does not count: it is held, and goes on once the
+  later run is stopped or gets on. A later run whose `checks` was killed spares nothing, since
+  nobody would stop it.
 
 **128 + N:** while waiting, the ticket is removed; while running, the run is stopped. Both are
 journaled `interrupted`. No other signal is trapped. One that ends a waiter, SIGQUIT for
@@ -305,7 +319,7 @@ live runs
 
 queue, in admission order
   1. heavy 'cargo test', pid 41355, needs 3000 MiB, waiting: live run: heavy 'pre-commit run', pid 41210, scope checks-41187-912345.scope; no room beside it for this run's need of 3000 MiB in the budget of 6144 MiB (for 2m)
-  the head has waited on a run for 2m, with 0 behind it; a call that fits may pass it for another 8m
+  the head first waited on memory or the budget 2m ago, with 0 behind it; a call that fits may pass it for another 8m
 
 windows and holds
   no windows registered
@@ -325,8 +339,9 @@ memory
   record explains is named too.
 - **`budget:`** says what the live runs count for and how many of the two slots they hold, or that
   one of them cannot be counted, so that nothing starts beside it. It is absent when nothing is live.
-- **`the head has waited`** is printed for a head that waits on memory or on a run: for how long,
-  how many calls are behind it, and for how long a call that fits may still pass it.
+- **`the head first waited`** is printed for a head that has waited on memory or on the budget:
+  how long ago it first did, how many calls are behind it, and for how long a call that fits may
+  still pass it. A head that has only waited for a slot has no such line.
 - **A ticket nobody has touched for 60 s** is marked `stalled`: its owner is stopped or starved,
   and the queue passes over it without removing it.
 - **A registered directory that is gone** is named under windows and holds.
@@ -417,7 +432,7 @@ This section is version 1 of the format. What it does not name may change withou
 | `reason` | why it waits, as a sentence for people. Empty until the gate has looked once |
 | `waits_on` | the same as one word, for a program: see below |
 | `since` | when the present reason began, in seconds since 1970. It starts again whenever the reason changes, and that is whenever another call becomes the next one |
-| `head_waits_since` | when the call, at the head of the queue, first waited on `run` or `memory`, in seconds since 1970. Empty until then. It never starts again |
+| `head_waits_since` | when the call, at the head of the queue, first waited on `memory`, or on `run` with a slot free and no room in the budget, in seconds since 1970. Empty until then, also for a head behind two live runs. It never starts again |
 
 | `waits_on` | The call waits because |
 |---|---|
@@ -600,12 +615,22 @@ exec checks [options] -- "$@"
   8G as one run does: the slice throttles them, and one that starves is stopped.
 - **A peak never goes down, and it includes page cache.** A run that used 5 GiB for a minute counts
   5 GiB until it ends, so a call may wait for room that the kernel would have given.
+- **A peak leaves out swap.** A run counts for what it held in RAM at most, and may hold up to the
+  slice's 2G of swap more than it counts for.
+- **Two calls can be admitted on the same free memory.** `MemAvailable` does not show what a run
+  just admitted is about to use. With 3600 MiB available two default calls can both start, where
+  one needs 3584 and the two together 5120. Each start had 2048 MiB plus its need available, as
+  the rule says; with one run at a time the second would have waited for the first.
+- **Either of two runs may be OOM-killed.** At the slice's 8G the kernel kills the largest process
+  in it, which need not be in the run that grew.
 - **A head that is passed waits longer.** Calls that fit start ahead of it for 10 minutes, and it
   then waits for those runs too.
 - **Two live runs share the slice's OOM kill count.** A run that ends with 137 for another reason
   while the other is OOM-killed is journaled `oom-kill` too.
-- **What a run left in memory goes unsaid when another heavy run ended while it ran,** since what
-  was left may be either's, and beside a run whose scope cannot be read.
+- **What a run left in memory goes unsaid when another heavy run's end was journaled while it
+  ran,** since what was left may be either's, and beside a run whose scope cannot be read. A run
+  whose `checks` was killed journals no end: what it left is then counted as left by the run
+  that outlived it.
 - **Children started through the service manager leave the scope.** A suite's child started with
   `systemd-run --user` or by D-Bus activation runs outside the run's scope: neither contained nor
   stopped with it. A `checks` call from such a child is not inside the admitted scope. It reads
@@ -650,7 +675,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (243 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (257 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 

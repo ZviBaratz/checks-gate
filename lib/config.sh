@@ -22,8 +22,8 @@ if [[ $(declare -p SLOTS 2>/dev/null) != 'declare -r'* ]]; then
     # at once"): 84% of runs peak under 1 GiB, and two together add to 6 GiB or
     # less in 95 of 100 pairs.
     readonly RUNS_BUDGET_MIB=6144
-    # A run that fits may start ahead of a head that cannot, until the head has
-    # waited this long on memory or on a run. Every wait on memory that ended
+    # A run that fits may start ahead of a head that cannot, for this long from
+    # the head's first wait on memory or on the budget. Every wait on memory that ended
     # in a start cleared within 6 minutes; the stall this ends lasted 41.
     readonly MAX_PASSED_S=600
     readonly MIN_AVAILABLE_MIB=2048

@@ -234,14 +234,21 @@ contained_run_starved() {
 }
 
 # oom_kill_line KIND — prints, on stderr, the line for a run of KIND killed by
-# an OOM kill its slice counted.
+# an OOM kill its slice counted. A heavy run that had another beside it
+# (runs_beside_count) is told so: the ceiling is for the runs together, and
+# the kernel kills the largest process in the slice, which need not be in the
+# run that grew.
 oom_kill_line() {
+    local shared_ceiling_text=''
     if [[ $1 == "$TICKET_KIND_EXCLUSIVE" ]]; then
         printf 'checks: %s — killed by an OOM kill (exit %s), read from the oom_kill count of %s; that count is %s'"'"'s, shared with the sessions, so the kill may not have been this run'"'"'s own; its peak is unknown\n' \
             "$RUN_LABEL" "$SIGKILL_STATUS" "$EXCLUSIVE_SLICE_NAME" "$EXCLUSIVE_SLICE_NAME" >&2
     else
-        printf 'checks: %s — killed at the slice'"'"'s %s ceiling: an OOM kill, counted in %s'"'"'s memory.events; its peak is unknown\n' \
-            "$RUN_LABEL" "$SLICE_MEMORY_MAX" "$SLICE_NAME" >&2
+        if (( $(runs_beside_count) > 0 )); then
+            shared_ceiling_text='; another run was live beside it, and the ceiling is for the two together: the kernel kills the largest process in the slice, in whichever run it is'
+        fi
+        printf 'checks: %s — killed at the slice'"'"'s %s ceiling: an OOM kill, counted in %s'"'"'s memory.events; its peak is unknown%s\n' \
+            "$RUN_LABEL" "$SLICE_MEMORY_MAX" "$SLICE_NAME" "$shared_ceiling_text" >&2
     fi
 }
 

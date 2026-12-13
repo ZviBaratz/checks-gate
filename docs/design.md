@@ -91,7 +91,8 @@ One run at a time was the first rule, since memory is what runs out. Measured ov
   so its limits bound the two together as they bound one: the rest of the machine sees no change.
 - **A live run counts at the larger of its need and its scope's `memory.peak` so far.** Needs alone
   do not see the large runs: of 268 runs that reached 3 GiB, 232 had stated the default of 1536.
-  The peak includes page cache, so it counts too much, never too little.
+  The peak includes page cache, and so counts too much; it leaves out swap, and so a run may hold
+  up to the slice's 2G more than it counts for.
 - **With nothing live, any run has room.** A need above the budget is not refused. It runs alone,
   as every run did before.
 - **Doubt blocks.** Nothing starts beside a run in place, which has no scope to read, or beside
@@ -106,12 +107,15 @@ One run at a time was the first rule, since memory is what runs out. Measured ov
 **A call that fits may pass a head that cannot start.** A head that claims more memory than the
 machine has free holds everything behind it in strict order: on 2026-12-07 one did for 41 minutes,
 with 7 calls waiting.
-- **Only a head that waits on memory or on a run, and could not start now, is passed.** The call
-  that passes must itself have room and memory. A head that could start is never passed: it starts
-  at its next poll.
-- **For the head's first 10 minutes of such waiting, counted once.** After them nothing passes
-  it, so a large run is not starved by a stream of small ones. Every wait on memory that ended in
-  a start, over those twelve days, cleared within 6 minutes.
+- **Only a head that could not start now is passed.** The call that passes must itself have room
+  and memory. A head that could start is never passed: it starts at its next poll.
+- **For 10 minutes from the head's first wait on memory or on the budget, counted once.** Those
+  are the two waits a smaller call does not share. A head behind two live runs, or beside a run
+  nothing may start beside, has not begun them: no call could pass it then, and the time would be
+  spent for nothing. After them nothing passes it, so a large run is not starved by a stream of
+  small ones. Every wait on memory that ended in a start, over those twelve days, cleared within
+  6 minutes.
+- **Calls that pass are not in order among themselves.** Each decides at its own poll.
 - **The head says since when, in its ticket** (`head_waits_since`). The calls behind it read that
   and decide for themselves: there is no daemon to decide for them.
 - **An exclusive head is never passed.** It goes ahead of every heavy call so that nothing new
@@ -304,9 +308,16 @@ The run limit still bounds such a run.
 
 **Of two starved runs the one admitted later is stopped first.** The first two signs are the
 slice's, so both runs show them together. The earlier run's time towards its stop does not count
-while a later run is stalled too, by its own scope's pressure. Stopping the later one gives the
-earlier one the slice it was admitted to, and its ten minutes start again. A later run that gets
-on while the earlier one stalls spares nothing: the earlier one's time counts.
+while a later run is stalled too, by its own scope's pressure. It is held meanwhile, not set
+back: a later run that stalls in one poll of many would otherwise spare the earlier one until the
+run limit. Stopping the later one gives the earlier one the slice it was admitted to. A later run
+that gets on while the earlier one stalls spares nothing, and neither does one whose `checks` was
+killed, which nobody would stop: the earlier one's time counts.
+
+**Whose swap ran out is read, not assumed.** With one run, swap that was not the run's own had
+been left by ended runs. With two it may be the other live run's: the line reads the swap of the
+other populated scopes, blames ended runs only for the rest, and blames nobody when it cannot
+read it.
 
 **Not chosen:**
 - **A `MemoryHigh` near `MemoryMax`,** so that the kernel kills instead. Every heavy run could then

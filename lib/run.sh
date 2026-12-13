@@ -119,16 +119,24 @@ drop_run_detail_field() {
     RUN_DETAIL=${RUN_DETAIL% }
 }
 
+# runs_beside_count — prints how many other runs claimed a slot as this call's
+# run was admitted (ADMITTED_BESIDE_COUNT) or claim one now, whichever is more.
+# A run that came and went between those two moments is not counted.
+runs_beside_count() {
+    local beside_count=${ADMITTED_BESIDE_COUNT:-0}
+    read_claimed_runs "${CALL_RECORD-}"
+    (( CLAIMED_RUN_COUNT > beside_count )) && beside_count=$CLAIMED_RUN_COUNT
+    printf '%s' "$beside_count"
+}
+
 # admitted_how_text — prints, for the end event's detail, what the admission
 # did that one run at a time would not have: `beside=N` when N other runs
 # claimed a slot as this one was admitted or as it ended, whichever is more,
 # and `passed_head=1` when it started ahead of the head of the queue. Nothing
-# for a run that had the slice to itself and went in its turn. A run that came
-# and went between those two moments is not counted.
+# for a run that had the slice to itself and went in its turn (runs_beside_count).
 admitted_how_text() {
-    local beside_count=${ADMITTED_BESIDE_COUNT:-0} how_text=''
-    read_claimed_runs "${CALL_RECORD-}"
-    (( CLAIMED_RUN_COUNT > beside_count )) && beside_count=$CLAIMED_RUN_COUNT
+    local beside_count how_text=''
+    beside_count=$(runs_beside_count)
     (( beside_count > 0 )) && how_text="beside=$beside_count"
     (( ${ADMITTED_PAST_HEAD:-0} )) && how_text+="${how_text:+ }passed_head=1"
     printf '%s' "$how_text"
