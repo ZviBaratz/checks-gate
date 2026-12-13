@@ -362,7 +362,7 @@ This section is version 1 of the format. What it does not name may change withou
 | `$XDG_RUNTIME_DIR/checks/runs/<pid>-<start>` | one file for each run |
 | `~/.local/state/checks/journal.tsv` (`XDG_STATE_HOME` moves it) | one line for each event: see [The journal](#the-journal) |
 | `$XDG_RUNTIME_DIR/checks/machines/<name>` | one file for each [other machine](#other-machines) with a link, by its ssh name |
-| `$XDG_RUNTIME_DIR/checks/remote-runs/<pid>-<start>` | one file for each run on another machine, while it lasts |
+| `$XDG_RUNTIME_DIR/checks/remote-runs/<pid>-<start>` | one file for each run on another machine, while it lasts. Nothing here writes it yet |
 
 - **Read only files whose names are two whole numbers with a dash between them,** and in `machines/`
   only names that do not start with `.`. The same folders hold half-written files and the gate's own
@@ -437,7 +437,7 @@ link, there is no file. Every value but `format`, `machine`, `checked_at` and `r
 | `format` | `1` |
 | `machine` | the machine's ssh name, as in the file's name |
 | `checked_at` | when the link last heard from the machine, or last tried to, in seconds since 1970 |
-| `reachable` | `true` while the connection is open and its lines are good, else `false` |
+| `reachable` | `true` while the connection is open and has given a good line, else `false` |
 | `state_at` | when the values below arrived. When the machine stops answering, they stay, with their old time |
 | `accepting` | whether the machine would take a check now, by the limits its `suite-slot` publishes |
 | `refuses_because` | when it would not: `slots`, `load` or `memory` |
@@ -451,7 +451,7 @@ link, there is no file. Every value but `format`, `machine`, `checked_at` and `r
 
 | Key of a job | Holds |
 |---|---|
-| `label` | the program's name and at most one more word, as a label here is. `null` when the machine cannot name it |
+| `label` | the program's name and at most one more word with no digit in it, as a label here is. `null` when the machine cannot name it |
 | `project` | the repository's name |
 | `started_at` | when it started, by the machine's clock |
 | `source` | `checks` when a `checks` call sent it, `other` for work started there directly |
@@ -463,8 +463,10 @@ link, there is no file. Every value but `format`, `machine`, `checked_at` and `r
 
 ### A run on another machine
 
-`remote-runs/<pid>-<start>` is written by the program that sent the run, not by the link. They are
-not in `runs/`, where the gate would take them for a live local run and hold the queue.
+`remote-runs/<pid>-<start>` is for the program that sends a run to another machine, not for the link.
+**Nothing in this repository writes it yet:** this is the format such a program writes, so that a
+reader can join it to `machines/<name>`. They are not in `runs/`, where the gate would take them for a
+live local run and hold the queue.
 
 | Key | Holds |
 |---|---|
@@ -511,14 +513,19 @@ one ssh connection open.
   and once a minute when nothing did. It ends with its connection. There is no service and no timer
   on the machine.
 - **On the laptop,** the link checks each line before it writes it: known keys, plain words, numbers
-  in range, at most 8 KiB. A line that fails is dropped whole, and the file stays as it was. A good one
-  rewrites the file whole.
+  in range, at most 8192 bytes. A line that fails is dropped whole, and the file stays as it was. A
+  good one rewrites the file whole. The first line dropped in a connection is said in the service's
+  journal, with what failed.
 - **When the connection ends,** the file says `reachable: false`, and keeps the last values with their
-  time. A connection with no line for 150 s is taken as hung and closed. The link tries again after
+  time. A connection with no good line for 150 s is taken as hung, or as a report the link cannot
+  read, and closed. The link tries again after
   15 s, then twice as long each time, up to once in 10 minutes. That is the one thing it repeats by
   itself, and only while the machine is away.
 - **The key** is the link's own, with no passphrase, since a service has no one to type it. On the
   machine it runs `checks-report` and nothing else: no shell, no forwarding, no terminal.
+- **When the network is cut,** rather than the connection closed, the machine's `sshd` notices only by
+  its own keepalive, after two hours by default, and the report runs until then. `ClientAliveInterval 60`
+  in the machine's `sshd_config` makes that three minutes.
 
 **What it costs** while the machine answers: on the laptop, `ssh` and one shell, and a line about once a
 minute and at each start and end of a job there; on the machine, one shell that looks every 10 s.
@@ -775,11 +782,12 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear
 nowhere.
 
-**`scripts/test-checks-link.sh`** (31 rows, hermetic) is the table for
+**`scripts/test-checks-link.sh`** (33 rows, hermetic) is the table for
 [the link to another machine](#other-machines). A stand-in for `ssh` plays each connection, with the
 real report where a row needs it, and a stand-in for `sleep` records each wait. It checks the
 report's lines and when it sends them, its end with the connection, the check of each line, the file
-after each line, the end of a connection, the waits between tries, and a hung connection.
+after each line, the end of a connection, the waits between tries, and a connection hung or sending
+only bad lines.
 
 - **Each table asserts its own row total.** "Could not run" is exit 2, never a pass.
 - **A mutation sweep of your own goes through `checks` one mutant per call**, never as one call

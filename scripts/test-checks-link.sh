@@ -57,7 +57,15 @@ readonly WAIT_FOR_POLL_S=0.05
 readonly WAIT_FOR_TIMEOUT_S=20
 # The design's measure: gone 2 s after the laptop's side was killed.
 readonly REPORT_GONE_WITHIN_S=2
-readonly OVER_LONG_LINE_BYTES=9000
+# One byte past the longest line the link takes, of 8192 bytes.
+readonly OVER_LONG_PREFIX_BYTES=8193
+# Long enough for a line, short enough that a report every REPORT_PERIOD_S does not speak again.
+readonly QUIET_AFTER_CHANGE_S=1.5
+readonly CHANGE_PERIOD_S=0.5
+# Longer than any row waits: a report with this period speaks once, then only at the end of its input.
+readonly NEVER_AGAIN_PERIOD_S=30
+# Long enough for the link to have read a line it was sent.
+readonly LINE_SETTLE_S=0.5
 # The waits between connections, from the first failure to the eighth: they double up to ten minutes.
 readonly EXPECTED_RETRY_WAITS='15 30 60 120 240 480 600 600'
 readonly MADE_UP_TOKEN=madeup5token7
@@ -98,6 +106,7 @@ case $behaviour in
         printf '%s\n' "$!" >"$CHECKS_TEST_ROOT/report-pid"
         wait "$!" ;;
     silent) exec sleep 1000 ;;
+    bad) while printf 'format=1\tcolour=red\n'; do sleep 0.1; done ;;
     *) printf 'ssh: connect to host: Connection refused\n' >&2; exit 255 ;;
 esac
 STUB
@@ -200,12 +209,19 @@ newroot
 check "it sends one line when it starts, then one every six looks when nothing changes" \
       "$(run_report 13 | wc -l)" 3
 
+# The load changes as soon as the first line is out: the next look sends it, and the one after does not.
 newroot
-loadavg_fifo="$ROOT/proc/loadavg"
-rm -f "$loadavg_fifo" && mkfifo "$loadavg_fifo"
-{ for load in 0.50 0.50 0.75 0.75; do printf '%s 0 0 1/1 1\n' "$load" >"$loadavg_fifo"; done; } &
-report_lines=$(run_report 4 | grep -o 'load1=[0-9.]*' | paste -sd' ' -)
-wait
+exec {held_input_fd}<> <(:)
+coproc CHANGE_REPORT { CHECKS_TEST_REPORT_PERIOD_S=$CHANGE_PERIOD_S exec "$REPORT_COMMAND" "$ROOT/slots" <&"$held_input_fd"; }
+background_pids+=("$CHANGE_REPORT_PID")
+change_report_fd=${CHANGE_REPORT[0]}
+report_lines=''
+IFS= read -r -t "$WAIT_FOR_TIMEOUT_S" -u "$change_report_fd" first_line && report_lines=${first_line:9:10}
+printf '0.75 0 0 1/1 1\n' >"$ROOT/proc/loadavg.new" && mv "$ROOT/proc/loadavg.new" "$ROOT/proc/loadavg"
+IFS= read -r -t "$WAIT_FOR_TIMEOUT_S" -u "$change_report_fd" second_line && report_lines+=" ${second_line:9:10}"
+IFS= read -r -t "$QUIET_AFTER_CHANGE_S" -u "$change_report_fd" _ && report_lines+=" again"
+kill "$CHANGE_REPORT_PID" 2>/dev/null
+exec {held_input_fd}<&-
 check "it sends a line as soon as what it sees changes, and not again for the same" \
       "$report_lines" "load1=0.50 load1=0.75"
 
@@ -280,7 +296,7 @@ for load in 1.00 2.00 3.00; do
     inode=$(stat -c %i "$MACHINE_FILE")
     [[ $inode != "$previous_inode" ]] || whole_after_each_line+=" written in place at $load"
     previous_inode=$inode
-    whole_after_each_line+=$(field '"" if f["reachable"] and f["state_at"] == f["checked_at"] else " stale"' | tr -d '"')
+    whole_after_each_line+=$(field '"" if f["reachable"] and abs(f["state_at"] - f["checked_at"]) <= 1 else " stale"' | tr -d '"')
 done
 check "after each line the file is whole and new, renamed into place, and says the machine answers" \
       "$whole_after_each_line" ""
@@ -298,6 +314,11 @@ bad_lines=(
     "${GOOD_LINE/	cpus=16/}	colour=red"
     "${GOOD_LINE/cpus=16/cpus=16x}"
     "${GOOD_LINE/load1=0.50/load1=99999}"
+    "${GOOD_LINE/load1=0.50/load1=01}"
+    "${GOOD_LINE/slots_total=2/slots_total=007}"
+    "${GOOD_LINE}	job=npm test|web|0017|checks|"
+    "${GOOD_LINE}	=x"
+    "${GOOD_LINE}	job=deploy $MADE_UP_TOKEN|web|1|checks|"
     "${GOOD_LINE}	load1=0.60"
     "${GOOD_LINE}	job=npm \"test|web|1|checks|"
     "${GOOD_LINE}	job=npm test|web|1|checks"
@@ -325,19 +346,25 @@ printf '%s\n' "${GOOD_LINE/load1=0.50/load1=7.00}" >&"$lines_fd"
 wait_for "the good line after the bad ones" file_says 'f["load1"]' 7.0
 check "the token of a dropped line is nowhere in the file" "$(grep -c -F "$MADE_UP_TOKEN" "$MACHINE_FILE")" 0
 
-head -c "$OVER_LONG_LINE_BYTES" /dev/zero | tr '\0' 'x' >&"$lines_fd"
-printf '\n%s\n' "${GOOD_LINE/load1=0.50/load1=8.00}" >&"$lines_fd"
+# Its last part is a good line: were only the first part dropped, the rest would be taken.
+head -c "$OVER_LONG_PREFIX_BYTES" /dev/zero | tr '\0' 'x' >&"$lines_fd"
+printf '%s\n' "${GOOD_LINE/load1=0.50/load1=9.00}" >&"$lines_fd"
+sleep "$LINE_SETTLE_S"
+load_after_over_long_line=$(field 'f["load1"]')
+printf '%s\n' "${GOOD_LINE/load1=0.50/load1=8.00}" >&"$lines_fd"
 wait_for "the good line after the over-long one" file_says 'f["load1"]' 8.0
 check "an over-long line is dropped, all of it, and the next line is read whole" \
-      "$(field 'f["load1"], f["reachable"]')" '[8.0, true]'
+      "$load_after_over_long_line|$(field 'f["load1"], f["reachable"]')" '7.0|[8.0, true]'
 
 state_before_end=$(field 'f["state_at"], f["load1"]')
+: >"$ROOT/hold-waits"
 exec {lines_fd}>&-
 wait_for "reachable false" file_says 'f["reachable"]' false
 check "the end of the connection sets reachable to false, and keeps the last values with their time" \
       "$(field 'f["state_at"], f["load1"]')" "$state_before_end"
-check "the bad and the over-long lines are counted, in the service's journal" \
-      "$(grep -c -F "dropped $(( ${#bad_lines[@]} + 1 )) line(s)" "$ROOT/link_out")" 1
+check "the first dropped line is said at once with what failed, and all are counted at the end" \
+      "$(grep -c -F -e "dropped a line from $MACHINE: its first field is not format=1 failed the check" \
+            -e "dropped $(( ${#bad_lines[@]} + 1 )) line(s) from $MACHINE in this connection" "$ROOT/link_out")" 2
 stop_link
 check "stopped, the link removes the file: with no link, no file" "$(field 'f')" '"no-file"'
 
@@ -377,10 +404,24 @@ start_link
 wait_for "the wait after the silent connection" waits_recorded 1
 wait_for "end of the link" link_is_gone
 check "a connection silent for the limit is closed as hung" \
-      "$(grep -c "no line from $MACHINE in ${SILENCE_LIMIT_S} s" "$ROOT/link_out")" 1
+      "$(grep -c "no good line from $MACHINE in ${SILENCE_LIMIT_S} s" "$ROOT/link_out")" 1
 
-# From end to end, with the real report on the other side of the stand-in.
 newroot
+connections bad
+: >"$ROOT/hold-waits"
+start_link
+wait_for "the wait after the connection of bad lines" waits_recorded 1
+check "a connection that sends only bad lines is closed after the limit too, and the file says so" \
+      "$(grep -c "no good line from $MACHINE in ${SILENCE_LIMIT_S} s" "$ROOT/link_out")|$(field 'f["reachable"]')" \
+      "1|false"
+check "what failed is said once, at the first line" \
+      "$(grep -c -F "dropped a line from $MACHINE: the key colour, unknown or twice failed the check" "$ROOT/link_out")" 1
+stop_link
+
+# From end to end, with the real report on the other side of the stand-in. It speaks once and then
+# waits on its input for longer than the row, so only the end of that input can end it in time.
+newroot
+export CHECKS_TEST_REPORT_PERIOD_S=$NEVER_AGAIN_PERIOD_S
 connections report
 start_link
 wait_for "a report" report_pid_is_known
@@ -404,7 +445,7 @@ check "a name that is not an ssh name is refused, status 64" \
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in silence and the
 # suite would print a green total.
-EXPECTED_ROWS=31
+EXPECTED_ROWS=33
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-link.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1

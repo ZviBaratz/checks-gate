@@ -22,6 +22,8 @@ Documentation=https://github.com/ZviBaratz/checks-gate/blob/main/docs/guide.md#o
 Type=exec
 ExecStart=%h/.local/bin/checks-link %i
 Restart=on-failure
+# 64 is a name that is not an ssh name: starting again would not change it.
+RestartPreventExitStatus=64
 RestartSec=60
 Slice=background.slice
 MemoryMax=64M

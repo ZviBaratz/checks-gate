@@ -8,7 +8,8 @@
 # The connection runs the machine's checks-report, by the forced command of the link's own key. Each
 # line the report sends is checked (lib/link-line.sh): a good one rewrites the file whole; a bad or
 # over-long one is dropped and the file stays as it was. The report sends a line at least once a
-# minute, so a connection silent for SILENCE_LIMIT_S is taken as hung and closed.
+# minute, so a connection with no good line for SILENCE_LIMIT_S is taken as hung, or as a report
+# this link cannot read, and closed.
 #
 # When the connection ends, the file says `reachable: false`, and keeps the last values with their
 # time. The link tries again after FIRST_RETRY_S, then twice as long each time, up to
@@ -45,6 +46,11 @@ readonly SILENCE_LIMIT_S=150
 readonly MACHINE_NAME_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
 # Of a status from `read -t`, above this is the time running out.
 readonly READ_TIMEOUT_STATUS_ABOVE=128
+readonly CONNECT_TIMEOUT_S=20
+# ssh's own check of a quiet connection: a probe after this long with nothing received, and the
+# connection given up after this many probes unanswered.
+readonly SERVER_ALIVE_INTERVAL_S=60
+readonly SERVER_ALIVE_COUNT_MAX=3
 
 if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
       (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
@@ -87,7 +93,8 @@ readonly KEY_PATH="${CHECKS_LINK_KEY:-$HOME/.ssh/checks-link}"
 # No password prompt and no host-key question: a service has no one to answer. ServerAlive lets
 # ssh itself end a connection whose packets stop, as after a suspend.
 readonly -a SSH_OPTIONS=(-T -o BatchMode=yes -o IdentitiesOnly=yes -i "$KEY_PATH"
-                         -o ConnectTimeout=20 -o ServerAliveInterval=60 -o ServerAliveCountMax=3)
+                         -o "ConnectTimeout=$CONNECT_TIMEOUT_S" -o "ServerAliveInterval=$SERVER_ALIVE_INTERVAL_S"
+                         -o "ServerAliveCountMax=$SERVER_ALIVE_COUNT_MAX")
 
 for tool in mv rm "$ssh_command" "$sleep_command"; do
     command -v "$tool" >/dev/null || { say "$tool is required"; exit "$EXIT_COULD_NOT_RUN"; }
@@ -97,6 +104,9 @@ mkdir -p -- "$MACHINES_DIR" || { say "cannot make $MACHINES_DIR"; exit "$EXIT_CO
 # Bytes, not characters, whatever the locale: the line limit is in bytes.
 export LC_ALL=C
 
+# What one read asks for: a line at its longest, and one byte to tell a longer one.
+readonly READ_CHUNK_BYTES=$(( LINK_LINE_MAX_BYTES + 1 ))
+dropped_lines=0
 ssh_pid=''
 from_report_fd=''
 to_report_fd=''
@@ -131,19 +141,26 @@ write_state() {
 }
 
 # drop_rest_of_line — reads and discards up to the end of the line the last read cut short.
-# Succeeds when it reached the end of the line, fails when the connection ended first.
+# Succeeds when it reached the end of the line, fails when the connection ended or fell silent first.
 drop_rest_of_line() {
     local rest_of_line
     while :; do
-        IFS= read -r -t "$silence_limit_s" -n "$LINK_LINE_MAX_BYTES" -u "$from_report_fd" rest_of_line || return 1
-        (( ${#rest_of_line} == LINK_LINE_MAX_BYTES )) || return 0
+        IFS= read -r -t "$silence_limit_s" -n "$READ_CHUNK_BYTES" -u "$from_report_fd" rest_of_line || return 1
+        (( ${#rest_of_line} == READ_CHUNK_BYTES )) || return 0
     done
 }
 
-# hold_connection — opens the connection and takes its lines until it ends. Sets
-# connection_gave_a_line when at least one was good.
+# drop_line WHY — counts a dropped line, and says so in the journal for the first of a connection.
+drop_line() {
+    dropped_lines=$((dropped_lines + 1))
+    (( dropped_lines > 1 )) || say "dropped a line from $MACHINE_NAME: $1"
+}
+
+# hold_connection — opens the connection and takes its lines until it ends, or until no good line
+# came for silence_limit_s. Sets connection_gave_a_line when at least one was good.
 hold_connection() {
-    local line read_status dropped_lines=0
+    local line read_status good_line_deadline_s seconds_left
+    dropped_lines=0
     connection_gave_a_line=''
     # ssh's input is a pipe the link holds open and never writes. It is the report's input on the
     # machine: when the link ends, killed included, the pipe closes, and the report ends with it.
@@ -153,29 +170,37 @@ hold_connection() {
     local coprocess_output=${LINK_SSH[0]} coprocess_input=${LINK_SSH[1]}
     exec {from_report_fd}<&"$coprocess_output" {to_report_fd}>&"$coprocess_input"
     exec {coprocess_output}<&- {coprocess_input}>&-
+    good_line_deadline_s=$(( EPOCHSECONDS + silence_limit_s ))
     while :; do
-        IFS= read -r -t "$silence_limit_s" -n "$LINK_LINE_MAX_BYTES" -u "$from_report_fd" line
-        read_status=$?
+        seconds_left=$(( good_line_deadline_s - EPOCHSECONDS ))
+        if (( seconds_left > 0 )); then
+            IFS= read -r -t "$seconds_left" -n "$READ_CHUNK_BYTES" -u "$from_report_fd" line
+            read_status=$?
+        else
+            read_status=$(( READ_TIMEOUT_STATUS_ABOVE + 1 ))
+        fi
         if (( read_status > READ_TIMEOUT_STATUS_ABOVE )); then
-            say "no line from $MACHINE_NAME in ${silence_limit_s} s: closing the connection"
+            say "no good line from $MACHINE_NAME in ${silence_limit_s} s: closing the connection"
             break
         fi
         # A line cut short at the end of the connection is no line.
         (( read_status == 0 )) || break
-        if (( ${#line} == LINK_LINE_MAX_BYTES )); then
-            dropped_lines=$((dropped_lines + 1))
+        # One byte more than the limit was asked for: a read that filled it is a line too long.
+        if (( ${#line} == READ_CHUNK_BYTES )); then
+            drop_line "longer than $LINK_LINE_MAX_BYTES bytes"
             drop_rest_of_line || break
             continue
         fi
         if ! take_line "$line"; then
-            dropped_lines=$((dropped_lines + 1))
+            drop_line "$line_refused_because failed the check"
             continue
         fi
         connection_gave_a_line=yes
+        good_line_deadline_s=$(( EPOCHSECONDS + silence_limit_s ))
         write_state yes
     done
     close_connection
-    (( dropped_lines == 0 )) || say "dropped $dropped_lines line(s) from $MACHINE_NAME that failed the check"
+    (( dropped_lines == 0 )) || say "dropped $dropped_lines line(s) from $MACHINE_NAME in this connection"
 }
 
 retry_s=$FIRST_RETRY_S

@@ -20,7 +20,8 @@
 # Usage: checks-report [SLOT_DIR]
 #   SLOT_DIR  the folder suite-slot writes; default $XDG_RUNTIME_DIR/suite-slot
 #
-# Exit: 0 the connection ended; 1 a line could not be written; 2 could not run.
+# Exit: 0 the connection ended; 1 a line could not be written, or killed by SIGPIPE (141) when the
+#       connection is gone; 2 could not run.
 #
 # Test seams, honoured only when CHECKS_TEST_ROOT is an existing directory
 # (scripts/test-checks-link.sh): CHECKS_TEST_PROC_DIR in place of /proc,
@@ -40,11 +41,20 @@ readonly PERIOD_S=10
 readonly HEARTBEAT_LOOKS=6
 readonly KIB_PER_MIB=1024
 # A label is a program's name and at most one more word; a project is a repository's name.
-readonly LABEL_PATTERN='^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}( [A-Za-z0-9][A-Za-z0-9._+-]{0,31})?$'
+# Its second word has no digit, as the gate's labels: a token's has.
+readonly LABEL_PATTERN='^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}( [A-Za-z][A-Za-z._+-]{0,31})?$'
 readonly PROJECT_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
 readonly REMOTE_RUN_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
-readonly WHOLE_NUMBER_PATTERN='^[0-9]{1,12}$'
-readonly DECIMAL_PATTERN='^[0-9]{1,4}(\.[0-9]{1,2})?$'
+# Numbers as JSON writes them, no leading zero, in the ranges the link takes (lib/link-line.sh).
+readonly WHOLE_NUMBER_PATTERN='^(0|[1-9][0-9]{0,11})$'
+readonly TIME_PATTERN='^[1-9][0-9]{0,11}$'
+readonly SLOTS_PATTERN='^(0|[1-9][0-9]{0,2})$'
+readonly WAITING_PATTERN='^(0|[1-9][0-9]{0,3})$'
+readonly CPUS_PATTERN='^[1-9][0-9]{0,3}$'
+readonly MIB_PATTERN='^(0|[1-9][0-9]{0,7})$'
+readonly DECIMAL_PATTERN='^(0|[1-9][0-9]{0,3})(\.[0-9]{1,2})?$'
+# Where the slot folder is looked for with no XDG_RUNTIME_DIR: nowhere, so no job is read.
+readonly NO_RUNTIME_DIR=/nonexistent
 # A slot file is named as the gate's run records are: a pid and its start time.
 readonly SLOT_FILE_NAME_PATTERN='^([0-9]+)-([0-9]+)$'
 # The most jobs one line carries, so it stays under the link's line limit.
@@ -65,7 +75,7 @@ if [[ ${CHECKS_TEST_ROOT-} == /* && -d ${CHECKS_TEST_ROOT-} ]]; then
     period_s=${CHECKS_TEST_REPORT_PERIOD_S:-$period_s}
     looks_limit=${CHECKS_TEST_REPORT_LOOKS:-$looks_limit}
 fi
-slot_dir=${1:-${XDG_RUNTIME_DIR:-/nonexistent}/suite-slot}
+slot_dir=${1:-${XDG_RUNTIME_DIR:-$NO_RUNTIME_DIR}/suite-slot}
 
 # read_key FILE KEY — sets REPLY to the value of KEY in FILE of key=value lines, or to nothing.
 read_key() {
@@ -116,6 +126,7 @@ look_at_machine() {
         if [[ $meminfo_key == MemAvailable: && $meminfo_value =~ $WHOLE_NUMBER_PATTERN ]]; then
             mem_available_mib=$(( meminfo_value / KIB_PER_MIB ))
         fi
+        [[ $mem_available_mib =~ $MIB_PATTERN ]] || mem_available_mib=''
     done <"$proc_dir/meminfo"
 }
 
@@ -132,7 +143,7 @@ look_at_slots() {
         (( job_count <= MAX_JOBS )) || continue
         read_key_matching "$slot_path" label "$LABEL_PATTERN"; label=$REPLY
         read_key_matching "$slot_path" project "$PROJECT_PATTERN"; project=$REPLY
-        read_key_matching "$slot_path" started_at "$WHOLE_NUMBER_PATTERN"; started_at=$REPLY
+        read_key_matching "$slot_path" started_at "$TIME_PATTERN"; started_at=$REPLY
         read_key "$slot_path" source; source=$REPLY
         [[ $source == checks ]] || source=other
         read_key_matching "$slot_path" remote_run "$REMOTE_RUN_PATTERN"; remote_run=$REPLY
@@ -146,11 +157,11 @@ look_at_slots() {
 look_at_limits() {
     local limits_path="$slot_dir/limits" slots_total load_limit mem_floor_mib waiting=''
     local accepting='' refuses_because='' load1_hundredths
-    read_key_matching "$limits_path" slots_total "$WHOLE_NUMBER_PATTERN"; slots_total=$REPLY
+    read_key_matching "$limits_path" slots_total "$SLOTS_PATTERN"; slots_total=$REPLY
     read_key_matching "$limits_path" load_limit "$DECIMAL_PATTERN"; load_limit=$REPLY
     read_key_matching "$limits_path" mem_floor_mib "$WHOLE_NUMBER_PATTERN"; mem_floor_mib=$REPLY
     [[ -r $slot_dir/waiting ]] && read -r waiting <"$slot_dir/waiting"
-    [[ $waiting =~ $WHOLE_NUMBER_PATTERN ]] || waiting=''
+    [[ $waiting =~ $WAITING_PATTERN ]] || waiting=''
     if [[ -n $slots_total && -n $load_limit && -n $mem_floor_mib && -n $load1 && -n $mem_available_mib ]]; then
         hundredths "$load1"; load1_hundredths=$REPLY
         hundredths "$load_limit"
@@ -178,7 +189,7 @@ look() {
 }
 
 cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null)
-[[ $cpus =~ ^[0-9]{1,4}$ ]] || cpus=''
+[[ $cpus =~ $CPUS_PATTERN ]] || cpus=''
 load1='' mem_available_mib='' jobs_part='' job_count=0 admission_part='' line=''
 
 last_line=''
