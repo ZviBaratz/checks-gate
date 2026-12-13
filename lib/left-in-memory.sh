@@ -9,8 +9,9 @@
 #
 # How much is measured: what the slice holds in swap and in files in RAM, once
 # the run has ended, less what it held before. Pages move between the two while
-# the files stay, so only their sum tells. One heavy run is live at a time, so
-# the difference is the run's.
+# the files stay, so only their sum tells. What another live run holds is in
+# its own scope, and is left out both times; and a run during which another
+# heavy run ended is told nothing, since the difference is then not its own.
 #
 # Which folder is a guess, since the kernel does not tell whose a page is: the
 # one with the most that was written during the run, as long as it can account
@@ -23,8 +24,10 @@
 # Reads from config.sh: SLICE_CGROUP_DIR, JOURNAL_PATH, LEAST_LEFT_MIB and
 # TEST_MEMORY_FILE_DIRS; from run.sh: RUN_LABEL and add_run_detail; from
 # contained.sh: RUN_SCOPE_DIR; read_byte_count and WHOLE_PERCENT from
-# starvation.sh; BYTES_PER_MIB from in-scope.sh; scope_populated_state from
-# records.sh. Sets HELD_BEFORE_RUN_BYTES and RUN_STARTED_AT.
+# starvation.sh; BYTES_PER_MIB from in-scope.sh; scope_populated_state,
+# cgroup_populated_state and CGROUP_EVENTS_FILE from records.sh;
+# JOURNAL_TIME_FORMAT and CURRENT_TIME from journal.sh. Sets
+# HELD_BEFORE_RUN_BYTES, RUN_STARTED_AT and RUN_STARTED_JOURNAL_TIME.
 
 readonly MEMORY_STAT_FILE=memory.stat
 readonly SWAP_USE_FILE=memory.swap.current
@@ -44,31 +47,72 @@ readonly MAX_FOLDERS_NAMED=3
 readonly JOURNAL_TIME_SLACK_S=1
 readonly JOURNAL_DATE_LENGTH=10
 
-# read_slice_held_bytes VARIABLE — sets VARIABLE to what SLICE_NAME holds in
-# swap and in files in RAM (the shmem of its memory.stat). Returns 1, printing
-# nothing, when either cannot be read.
-read_slice_held_bytes() {
-    local held_variable_name=$1 swap_bytes stat_key stat_value shmem_bytes=''
-    read_byte_count swap_bytes "$SLICE_CGROUP_DIR/$SWAP_USE_FILE" || return 1
+# read_cgroup_held_bytes VARIABLE CGROUP_DIR — sets VARIABLE to what the
+# cgroup in CGROUP_DIR holds in swap and in files in RAM (the shmem of its
+# memory.stat), its children's included. Returns 1, printing nothing, when
+# either cannot be read.
+read_cgroup_held_bytes() {
+    local held_variable_name=$1 cgroup_dir=$2 swap_bytes stat_key stat_value shmem_bytes=''
+    read_byte_count swap_bytes "$cgroup_dir/$SWAP_USE_FILE" || return 1
     {
         while read -r stat_key stat_value; do
             if [[ $stat_key == shmem ]]; then
                 shmem_bytes=$stat_value
                 break
             fi
-        done <"$SLICE_CGROUP_DIR/$MEMORY_STAT_FILE"
+        done <"$cgroup_dir/$MEMORY_STAT_FILE"
     } 2>/dev/null
     [[ $shmem_bytes =~ ^[0-9]+$ ]] || return 1
     printf -v "$held_variable_name" '%s' "$(( swap_bytes + shmem_bytes ))"
 }
 
-# note_held_before_run — notes, for a heavy run about to start, the time and
-# what the slice holds already: nothing, when the run is the one that makes it.
-# HELD_BEFORE_RUN_BYTES stays empty when that cannot be read, and then nothing
-# is said at the run's end.
+# read_slice_held_bytes VARIABLE — sets VARIABLE to what ended runs hold in
+# SLICE_NAME, in swap and in files in RAM: what the slice holds
+# (read_cgroup_held_bytes), less what each populated cgroup inside it does but
+# this run's own scope, RUN_SCOPE_DIR. A populated cgroup there is another live
+# run, and what it holds is not left by anybody yet. Returns 1, printing
+# nothing, when the slice or such a cgroup cannot be read.
+read_slice_held_bytes() {
+    local held_variable_name=$1 slice_bytes child_events_path child_dir child_bytes
+    read_cgroup_held_bytes slice_bytes "$SLICE_CGROUP_DIR" || return 1
+    for child_events_path in "$SLICE_CGROUP_DIR"/*/"$CGROUP_EVENTS_FILE"; do
+        [[ -e $child_events_path ]] || continue
+        child_dir=${child_events_path%/*}
+        [[ $child_dir == "${RUN_SCOPE_DIR-}" ]] && continue
+        cgroup_populated_state "$child_events_path"
+        case $? in
+            1) continue ;;
+            2) return 1 ;;
+        esac
+        read_cgroup_held_bytes child_bytes "$child_dir" || return 1
+        slice_bytes=$(( slice_bytes - child_bytes ))
+    done
+    printf -v "$held_variable_name" '%s' "$slice_bytes"
+}
+
+# another_heavy_run_ended_since JOURNAL_TIME — succeeds when the journal has
+# the end event of another call's heavy run (a line with a run time, a pid
+# other than this one's) dated JOURNAL_TIME or later: what that run left came
+# to the slice while this one ran. Times are compared as the journal writes
+# them, to the second, so a run that ended in the second this one started
+# counts. Fails when there is none, or no journal to read.
+another_heavy_run_ended_since() {
+    [[ -r $JOURNAL_PATH ]] || return 1
+    # The journal columns: 1 is the time, 3 the kind, 6 the pid, 12 the run time.
+    awk -F'\t' -v since="$1" -v own_pid="$$" -v heavy_kind="$TICKET_KIND_HEAVY" '
+        $1 >= since && $3 == heavy_kind && $6 != own_pid && $12 != "" { found = 1; exit }
+        END { exit (found ? 0 : 1) }' "$JOURNAL_PATH" 2>/dev/null
+}
+
+# note_held_before_run — notes, for a heavy run about to start, the time (as a
+# number, RUN_STARTED_AT, and as the journal writes it, RUN_STARTED_JOURNAL_TIME)
+# and what the slice holds already: nothing, when the run is the one that makes
+# it. HELD_BEFORE_RUN_BYTES stays empty when that cannot be read, and then
+# nothing is said at the run's end.
 note_held_before_run() {
     HELD_BEFORE_RUN_BYTES=''
     RUN_STARTED_AT=${EPOCHREALTIME/,/.}
+    printf -v RUN_STARTED_JOURNAL_TIME "%($JOURNAL_TIME_FORMAT)T" "$CURRENT_TIME"
     if [[ ! -e $SLICE_CGROUP_DIR ]]; then
         HELD_BEFORE_RUN_BYTES=0
         return 0
@@ -128,11 +172,14 @@ find_left_folder() {
 # most likely where, and adds `left_mib=N`, and `left_path=PATH` when a folder
 # accounts for it, to the end event's detail. The path comes last there, since
 # it may hold spaces. Says nothing when the scope is still populated: a run that
-# could not be stopped has left nothing yet.
+# could not be stopped has left nothing yet. Says nothing either when another
+# heavy run has ended since this one started (another_heavy_run_ended_since):
+# what that one left would be counted as this one's.
 report_left_in_memory() {
     local held_bytes left_bytes left_mib folder_text
     [[ -n ${HELD_BEFORE_RUN_BYTES-} ]] || return 0
     scope_populated_state "$RUN_SCOPE_DIR" && return 0
+    another_heavy_run_ended_since "$RUN_STARTED_JOURNAL_TIME" && return 0
     read_slice_held_bytes held_bytes || return 0
     left_bytes=$(( held_bytes - HELD_BEFORE_RUN_BYTES ))
     (( left_bytes >= LEAST_LEFT_MIB * BYTES_PER_MIB )) || return 0

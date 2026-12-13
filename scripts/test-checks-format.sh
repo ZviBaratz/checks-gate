@@ -87,7 +87,8 @@ source "$CHECKS_LIB_DIR/queue.sh"
 # from the code or from the guide fails a row. A key may be added to both; it is
 # then added here.
 readonly EXPECTED_FORMAT=1
-readonly -a DOCUMENTED_TICKET_KEYS=(format pid start_time kind label need_mib reason waits_on since)
+readonly -a DOCUMENTED_TICKET_KEYS=(format pid start_time kind label need_mib reason waits_on since
+                                    head_waits_since)
 readonly -a DOCUMENTED_WAITS_ON=(window turn run memory unknown)
 readonly -a DOCUMENTED_RECORD_KEYS=(format kind label need_mib outer_pid started_at child_pid child_start
                                     scope_dir in_place)
@@ -269,6 +270,8 @@ check "its values: the format, the process, the kind, the label, the need and si
       "$(field_values "$call_file" format pid start_time kind label need_mib)$(time_is_recent "$call_file" since)" \
       "$EXPECTED_FORMAT|$call_pid|$(pid_start_time "$call_pid")|heavy|make test|100|recent"
 check "a hold: it waits on window" "$(ticket_field "$call_file" waits_on)" window
+check "a call that has not waited at the head on a run or on memory says no time for it" \
+      "$(ticket_field "$call_file" head_waits_since)" ""
 # The reason's age is set back first: a ticket written again would have a new one.
 aged_ticket=$(sed "s/^since=.*/since=$LONG_AGO_EPOCH/" "$call_file")
 # Renamed into place, as the gate's own writes are: the call reads it meanwhile.
@@ -286,12 +289,28 @@ set_available_mib "$LITTLE_AVAILABLE_MIB"
 : >"$ROOT/windows.d/lane" || cannot_run "emptying the registry entry"
 wait_for "ticket waiting for memory" waits_with_reason "memory: needs"
 check "too little memory: the word changes with the reason" "$(ticket_field "$call_file" waits_on)" memory
+head_waits_recent() { [[ $(time_is_recent "$call_file" head_waits_since) == recent ]]; }
+wait_for "time since which the head waits" head_waits_recent
+head_waited_since=$(ticket_field "$call_file" head_waits_since)
+check "the head of the queue, waiting on memory, says since when" \
+      "$(time_is_recent "$call_file" head_waits_since)" recent
 check "a ticket written again for a new reason still has every documented key" \
       "$(missing_keys "$call_file" "${DOCUMENTED_TICKET_KEYS[@]}")" ""
 : >"$ROOT/meminfo" || cannot_run "emptying the meminfo"
 wait_for "ticket that cannot read the memory" waits_with_reason "memory: MemAvailable cannot be read"
 check "memory that cannot be read still counts as memory" "$(ticket_field "$call_file" waits_on)" memory
+check "that time is the head's first such wait: a new reason does not start it again" \
+      "$(ticket_field "$call_file" head_waits_since)" "$head_waited_since"
 first_pid=$call_pid
+# The head cannot start, so for ten minutes a call behind it may: this one is
+# stopped by the same memory, and says so.
+start_call -- true
+wait_for "ticket of a call that may pass the head" waits_with_reason "memory: "
+check "a call that may pass the head waits on what stops it, and says no time of its own" \
+      "$(field_values "$call_file" waits_on head_waits_since)" "memory||"
+end_call
+# Once the head's time to be passed is over, the call behind it waits its turn.
+export CHECKS_TEST_MAX_PASSED_S=0
 start_call -- true
 wait_for "ticket behind another" waits_with_reason "not next: "
 check "another call goes first: it waits on turn" "$(ticket_field "$call_file" waits_on)" turn
@@ -314,20 +333,49 @@ check "a run that cannot be ruled out still counts as run" "$(ticket_field "$cal
 printf 'populated 0\n' >"$ROOT/cgroup/checks.slice/cgroup.events" || cannot_run "writing the slice"
 wait_for "end of the call" call_is_gone
 
+# hold_locks LOCK_PATH... — takes each lock in this shell; HELD_LOCK_FDS are
+# their descriptors.
+hold_locks() {
+    local lock_path lock_fd
+    HELD_LOCK_FDS=()
+    for lock_path in "$@"; do
+        exec {lock_fd}>>"$lock_path" || cannot_run "opening the lock $lock_path"
+        flock -n "$lock_fd" || cannot_run "taking the lock $lock_path"
+        HELD_LOCK_FDS+=("$lock_fd")
+    done
+}
+# release_held_locks — unlocks and closes HELD_LOCK_FDS. Unlocked first: a call
+# started meanwhile inherited the descriptors, and would keep a lock that was
+# only closed here.
+release_held_locks() {
+    local lock_fd
+    for lock_fd in "${HELD_LOCK_FDS[@]}"; do
+        flock -u "$lock_fd" || cannot_run "releasing a held lock"
+        exec {lock_fd}>&-
+    done
+    HELD_LOCK_FDS=()
+}
+
 newroot
-exec {slot_fd}>>"$SLOT_LOCK_PATH" || cannot_run "opening the slot lock"
-flock -n "$slot_fd" || cannot_run "taking the slot lock"
+hold_locks "${SLOT_LOCK_PATHS[@]}"
 start_call -- true
-wait_for "ticket behind the slot" waits_with_reason "slot busy"
-check "another call holds the slot: it waits on run" "$(ticket_field "$call_file" waits_on)" run
-flock -u "$slot_fd"
-exec {slot_fd}>&-
+wait_for "ticket behind the slots" waits_with_reason "slot busy: another call is starting or running"
+check "other calls hold every slot: it waits on run" "$(ticket_field "$call_file" waits_on)" run
+release_held_locks
+wait_for "end of the call" call_is_gone
+
+newroot
+hold_locks "$ADMISSION_LOCK_PATH"
+start_call -- true
+wait_for "ticket behind the admission lock" waits_with_reason "slot busy: another call is being admitted"
+check "another call is being admitted: it waits on run" "$(ticket_field "$call_file" waits_on)" run
+release_held_locks
 wait_for "end of the call" call_is_gone
 
 newroot
 mkdir "$SLOT_LOCK_PATH" || cannot_run "putting a directory in the slot lock's place"
 start_call --exclusive -- true
-wait_for "ticket that cannot use the slot lock" waits_with_reason "cannot open the slot lock"
+wait_for "ticket that cannot use the slot lock" waits_with_reason "a slot's lock cannot be used"
 check "a slot lock that cannot be used: an exclusive call's ticket says so, and waits on unknown" \
       "$(field_values "$call_file" kind waits_on)" "exclusive|unknown|"
 end_call
@@ -605,7 +653,7 @@ check "the ticket, the record, the journal and the scope's description have the 
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in
 # silence and the suite would print a green total.
-EXPECTED_ROWS=62
+EXPECTED_ROWS=67
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-format.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1

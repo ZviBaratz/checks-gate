@@ -21,9 +21,35 @@ All notable changes to this project are documented here. The format follows
   every later run has that much less, until they are deleted. `checks` deletes nothing.
 - **A run stopped as starved by what ended runs left is told which folders:** the largest three that
   the journal records and that still hold a file from then.
+- **`--status` says what the budget counts and how many slots are held.** For a head of the queue
+  it also says how long ago it first waited on memory or on the budget, how many calls are behind
+  it, and whether a call that fits may still pass it.
+- **A ticket has a new key, `head_waits_since`,** and the journal's `detail` has `beside=N` and
+  `passed_head=1`. The journal's columns are as they were. The runtime directory has two new lock
+  files, `slot-2.lock` and `admission.lock`.
 
 ### Changed
 
+- **Up to two heavy runs are live at once, where there was one.** A second run starts beside a live
+  one when both fit a budget of 6144 MiB, each live run counted at the larger of its need and its
+  scope's `memory.peak` so far. A run that needs more than the budget runs alone, as does an
+  `--exclusive` run, and nothing starts beside a run that cannot be counted: one in place, or one
+  whose peak cannot be read. The slice's limits are unchanged, and bound the two runs together.
+- **A call that fits may start ahead of the head of the queue,** while the head could not start:
+  for 10 minutes from the head's first wait on memory or on the budget. A head behind two live runs
+  has not begun them. After them nothing passes it. An `--exclusive` head is never passed. Calls
+  that pass do not go in their order of arrival among themselves.
+- **Of two starved runs the one admitted later is stopped first.** The earlier one's time towards
+  its stop does not count while the later one is stalled too.
+- **A run stopped as starved is told when a run still live beside it holds most of the swap,** and
+  to rerun once that run has ended, where it was told that ended runs had left it.
+- **A run killed at the slice's ceiling beside another run is told that the ceiling is for the
+  two,** and that the kernel kills the largest process in the slice, in whichever run it is.
+- **What a run left in memory leaves out what the other live run holds,** and goes unsaid when
+  another heavy run's end was journaled while it ran.
+- **A slice that holds a run no record explains is read scope by scope,** and the waiter's line names
+  the scope. A lock that cannot be used reads `a slot's lock cannot be used` or `the admission lock
+  cannot be used`.
 - **A label leaves out a second word that has a digit or a `:` in it,** as a token or a
   `user:password` has: `make e2e` is now `make`. It also leaves out the second word of `echo` and `printf`, and a first
   word that is an assignment or a whole command line.
