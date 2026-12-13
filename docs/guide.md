@@ -411,9 +411,12 @@ This section is version 1 of the format. What it does not name may change withou
 | `$XDG_RUNTIME_DIR/checks/queue/<arrival>-<pid>` | one file for each waiting call |
 | `$XDG_RUNTIME_DIR/checks/runs/<pid>-<start>` | one file for each run |
 | `~/.local/state/checks/journal.tsv` (`XDG_STATE_HOME` moves it) | one line for each event: see [The journal](#the-journal) |
+| `$XDG_RUNTIME_DIR/checks/machines/<name>` | one file for each [other machine](#other-machines) with a link, by its ssh name |
+| `$XDG_RUNTIME_DIR/checks/remote-runs/<pid>-<start>` | one file for each run on another machine, while it lasts. Nothing here writes it yet |
 
-- **Read only files whose names are two whole numbers with a dash between them.** The same folders
-  hold half-written files and the gate's own notes, such as `.tmp-<pid>` and `<pid>-<start>.inner`.
+- **Read only files whose names are two whole numbers with a dash between them,** and in `machines/`
+  only names that do not start with `.`. The same folders hold half-written files and the gate's own
+  notes, such as `.tmp-<pid>` and `<pid>-<start>.inner`.
 - **`<arrival>`** is when the call arrived, in microseconds since 1970. It never changes while the call
   waits, so a wait is counted from it. **`<start>`** is the start time of the process, field 22 of
   `/proc/<pid>/stat`, which tells it from a later process with the same pid.
@@ -480,6 +483,65 @@ This section is version 1 of the format. What it does not name may change withou
 - **A `checks` call inside a run has no file:** it is part of that run.
 - **A call is in neither folder for a moment,** between leaving the queue and starting to run.
 
+### Another machine
+
+`machines/<name>` is one line of JSON, written by the machine's link and by nothing else. With no
+link, there is no file. Every value but `format`, `machine`, `checked_at` and `reachable` can be
+`null`: not known, or not sent.
+
+| Key | Holds |
+|---|---|
+| `format` | `1` |
+| `machine` | the machine's ssh name, as in the file's name |
+| `checked_at` | when the link last heard from the machine, or last tried to, in seconds since 1970 |
+| `reachable` | `true` while the connection is open and has given a good line, else `false` |
+| `state_at` | when the values below arrived. When the machine stops answering, they stay, with their old time |
+| `accepting` | whether the machine would take a check now, by its `suite-slot`'s limits as the link's key gives them |
+| `refuses_because` | when it would not: `slots`, `load` or `memory` |
+| `load1` | its load over the last minute |
+| `load_limit` | the load above which it takes no check |
+| `cpus` | its processors |
+| `mem_available_mib` | its `MemAvailable`, in MiB |
+| `slots_total` | the jobs it runs at once |
+| `waiting` | the jobs waiting for a slot there |
+| `jobs` | one object for each slot in use, as below |
+
+| Key of a job | Holds |
+|---|---|
+| `label` | the program's name and at most one more word with no digit in it. `null` when the machine cannot name it |
+| `project` | the repository's name |
+| `started_at` | when it started, by the machine's clock |
+| `source` | `checks` when a `checks` call sent it, `other` for work started there directly |
+| `remote_run` | the run's id on the machine, when it came from here |
+
+- **A machine is silent** when `reachable` is `false`, or `checked_at` is more than 150 s old: the
+  link hears from it at least once a minute while it answers.
+- **Never a command line.** A label or project that is not plain words is sent as `null`.
+
+### A run on another machine
+
+`remote-runs/<pid>-<start>` is for the program that sends a run to another machine, not for the link.
+**Nothing in this repository writes it yet:** this is the format such a program writes, so that a
+reader can join it to `machines/<name>`. They are not in `runs/`, where the gate would take them for a
+live local run and hold the queue.
+
+| Key | Holds |
+|---|---|
+| `format` | `1` |
+| `kind` | `heavy` or `exclusive` |
+| `label` | the label |
+| `need_mib` | the need it was sent with, in MiB |
+| `checkout` | the checkout it runs |
+| `machine` | the machine's ssh name |
+| `remote_run` | the run's id there: a job of `machines/<name>` with the same `remote_run` is the same run |
+| `outer_pid` | the `checks` process on this machine |
+| `outer_start` | its start time. If no process has that pid with that start time, the file is dead |
+| `phase` | `sending`, `preparing`, `running` or `reconnecting` |
+| `phase_since` | when the present phase began, in seconds since 1970 |
+| `claimed_at` | when it took its turn |
+| `started_at` | when it started on the machine. Empty until then |
+| `last_contact_at` | when its machine was last heard from, rewritten at most once a minute |
+
 ### What a reader may rely on
 
 - **A file is whole.** It is written under another name, then renamed into place.
@@ -495,6 +557,97 @@ This section is version 1 of the format. What it does not name may change withou
   with another name.
 
 **In return, a reader only reads.** It never writes, locks, renames or removes anything there.
+
+## Other machines
+
+A heavy check can run on another machine, such as a build server. The laptop shows what that
+machine runs from a local file, `machines/<name>`, so nothing that shows it connects anywhere. One
+**link** for each machine keeps that file current: a user service, `checks-link@<name>`, that holds
+one ssh connection open.
+
+- **On the machine,** the connection runs `checks-report`, one shell script. Every 10 s it reads the
+  load, the memory and the folder `suite-slot` keeps there. It sends a line when what it read changed,
+  and once a minute when nothing did. It ends with its connection. There is no service and no timer
+  on the machine.
+- **On the laptop,** the link checks each line before it writes it: known keys, plain words, numbers
+  in range, at most 8192 bytes. A line that fails is dropped whole, and the file stays as it was. A
+  good one rewrites the file whole. The first line dropped in a connection is said in the service's
+  journal, with what failed.
+- **When the connection ends,** the file says `reachable: false`, and keeps the last values with their
+  time. A connection with no good line for 150 s is taken as hung, or as a report the link cannot
+  read, and closed: a line that never ends counts as none. The link tries again after
+  15 s, then twice as long each time, up to once in 10 minutes. That is the one thing it repeats by
+  itself, and only while the machine is away.
+- **The key** is the link's own, with no passphrase, since a service has no one to type it. On the
+  machine it runs `checks-report` and nothing else: no shell, no forwarding, no terminal.
+- **When the network is cut,** rather than the connection closed, the machine's kernel gives up on the
+  connection only when its writes have gone unanswered for about 15 minutes, and the report runs until
+  then. `ClientAliveInterval 60` in the machine's `sshd_config` makes that three minutes.
+
+**What it costs** while the machine answers: on the laptop, `ssh` and one shell, and a line about once a
+minute and at each start and end of a job there; on the machine, one shell that looks every 10 s.
+
+### What the report reads on the machine
+
+The folder `suite-slot` keeps, in that script's format 1: `~/.cache/suite-slot` (`XDG_CACHE_HOME` moves
+it), unless the key's line names another. What is missing is sent as nothing, and the file says `null`.
+
+| File | Holds |
+|---|---|
+| `slot<n>.lock` | one for each slot. A slot is in use while `/proc/locks` holds a lock on this file's inode. The report never takes the lock itself: that would cost a caller its turn |
+| `slot<n>.job` | the job in slot n, lines of `key=value`: `format`, `pid`, `start_time`, `label`, `project`, `started_at` |
+| `waiting/<pid>-<start_time>` | an empty file for each call that waits for a slot or for the load to fall |
+
+- **A slot in use with no job file,** or with one whose process is gone or a zombie, is a job with an
+  empty label: suite-slot can hold a slot without writing the file.
+- **A slot not in use is passed over,** whatever its job file says, and so is a waiting call whose
+  process is gone. A killed job or caller leaves its file behind.
+- **`source` is `other` and `remote_run` empty** for every job: suite-slot does not say what started one.
+- **The limits are in no file.** The key's line gives them to the report as `--slots` and
+  `--load-limit`, suite-slot's `SUITE_SLOTS` and `SUITE_MAX_LOAD`. Without both, `accepting` is `null`.
+  With both, it is `false` while every slot is in use or the load is above its limit, as suite-slot
+  waits then. Memory does not count: suite-slot does not look at it.
+- **A slot above `--slots`,** held under a larger `SUITE_SLOTS`, is sent as a job, but `accepting`
+  counts only the slots suite-slot takes.
+- **When `/proc/locks` cannot be read,** or a slot's lock file cannot, that slot counts as in use while
+  its job file's process lives.
+
+### Adding a machine
+
+The machine needs bash 5 and Linux. You need to reach it with `ssh <name>` already, with its host
+key known. In what follows `build-box` stands for its ssh name, and the commands run in this
+checkout.
+
+1. **Make the link's key,** on the laptop:
+   ```bash
+   ssh-keygen -t ed25519 -N '' -C checks-link -f ~/.ssh/checks-link
+   ```
+2. **Put the report on the machine:**
+   ```bash
+   ssh build-box 'mkdir -p ~/.local/bin' && scp bin/checks-report build-box:.local/bin/
+   ```
+3. **Let the key run the report and nothing else,** with one line in the machine's
+   `~/.ssh/authorized_keys`. It gives the report suite-slot's limits, here its defaults: 2 slots, and
+   a wait while the load is above 14. Give the machine's own if it sets `SUITE_SLOTS` or
+   `SUITE_MAX_LOAD`.
+   ```bash
+   printf 'restrict,command=".local/bin/checks-report --slots 2 --load-limit 14" %s\n' "$(cat ~/.ssh/checks-link.pub)" | ssh build-box 'cat >>~/.ssh/authorized_keys'
+   ```
+4. **Turn the link on:**
+   ```bash
+   ln -s "$PWD/bin/checks-link" ~/.local/bin/checks-link
+   systemctl --user link "$PWD/systemd/checks-link@.service"
+   systemctl --user enable --now checks-link@build-box
+   ```
+5. **Check it:** `cat "$XDG_RUNTIME_DIR/checks/machines/build-box"` says `"reachable":true` within
+   10 s. `journalctl --user -u checks-link@build-box` says why when it does not.
+
+**To take a machine away,** `systemctl --user disable --now checks-link@build-box`: the file goes with
+the link. Then remove the key's line from the machine's `authorized_keys`.
+
+- **No machine is named in this repository.** Each is a link turned on by its ssh name, so the
+  names, addresses and keys stay in your own ssh files and units.
+- **`CHECKS_LINK_KEY`** names another key, from a drop-in for the unit.
 
 ## Windows and holds
 
@@ -721,9 +874,18 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-checks-format.sh`** (67 rows, hermetic) is the table for
-[what other programs read](#reading-the-gates-state): every documented key in files the gate really
-writes, the same keys in this guide, and the labels, with a made-up token that must appear nowhere.
+**`scripts/test-checks-format.sh`** (71 rows, hermetic) is the table for
+[what other programs read](#reading-the-gates-state): every documented key in files the gate and the
+link really write, the same keys in this guide, and the labels, with a made-up token that must appear
+nowhere.
+
+**`scripts/test-checks-link.sh`** (45 rows, hermetic) is the table for
+[the link to another machine](#other-machines). A stand-in for `ssh` plays each connection, with the
+real report where a row needs it, and a stand-in for `sleep` records each wait. It checks the
+report's lines and when it sends them, its reading of suite-slot's folder, with slots held by real
+locks and the kernel's own `/proc/locks`, the limits the guide's key line gives it, its end with the connection, the check of each line, the file
+after each line, the end of a connection, the waits between tries, and a connection hung, sending
+only bad lines, or a line that never ends.
 
 - **Each table asserts its own row total.** "Could not run" is exit 2, never a pass.
 - **A mutation sweep of your own goes through `checks` one mutant per call**, never as one call

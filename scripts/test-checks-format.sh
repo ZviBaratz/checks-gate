@@ -15,8 +15,8 @@
 #
 # "Could not run" is exit 2, never a pass. The suite asserts its own row total.
 #
-# Requires: bash >= 5.1, awk, cat, cut, env, flock, grep, mktemp, mv, paste, sed, sort, stat, tail,
-# tr. No sudo, no network.
+# Requires: bash >= 5.1, awk, cat, cut, env, flock, grep, mktemp, mv, paste, python3, sed, sort, stat,
+# tail, tr. No sudo, no network.
 #
 # Usage: systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-format.sh
 
@@ -24,6 +24,7 @@ set -uo pipefail
 
 REPOSITORY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 CHECKS_COMMAND="$REPOSITORY_DIR/bin/checks"
+LINK_COMMAND="$REPOSITORY_DIR/bin/checks-link"
 CHECKS_LIB_DIR="$REPOSITORY_DIR/lib"
 GUIDE_PATH="$REPOSITORY_DIR/docs/guide.md"
 
@@ -43,7 +44,7 @@ if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
       (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
     cannot_run "bash $BASH_VERSION is older than $MINIMUM_BASH_MAJOR.$MINIMUM_BASH_MINOR"
 fi
-for tool in awk cat cut env flock grep mktemp mv paste sed sort stat tail tr; do
+for tool in awk cat cut env flock grep mktemp mv paste python3 sed sort stat tail tr; do
     command -v "$tool" >/dev/null || cannot_run "$tool is required"
 done
 [[ -r $GUIDE_PATH ]] || cannot_run "$GUIDE_PATH cannot be read"
@@ -96,6 +97,11 @@ readonly -a DOCUMENTED_JOURNAL_COLUMNS=(time event kind label checkout pid need_
                                         contained run_s peak_mib leftovers detail)
 readonly -a DOCUMENTED_EVENTS=(started ended gave-up interrupted nested stale-admission run-limit
                                starved oom-kill)
+readonly -a DOCUMENTED_MACHINE_KEYS=(format machine checked_at reachable state_at accepting refuses_because
+                                     load1 load_limit cpus mem_available_mib slots_total waiting jobs)
+readonly -a DOCUMENTED_MACHINE_JOB_KEYS=(label project started_at source remote_run)
+readonly -a DOCUMENTED_REMOTE_RUN_KEYS=(format kind label need_mib checkout machine remote_run outer_pid
+                                        outer_start phase phase_since claimed_at started_at last_contact_at)
 
 # --- the harness ----------------------------------------------------------------
 readonly KIB_PER_MIB=1024
@@ -493,6 +499,38 @@ check "the guide lists every event of the journal" \
       "$(tr -s '[:space:]' ' ' <"$GUIDE_PATH" | grep -c -F "**Events:** ${event_list%, }.")" 1
 
 # ==============================================================================
+section "another machine"
+
+newroot
+# A stand-in for ssh: one line from the machine's report, with one job, then the connection stays open.
+link_ssh_stand_in="$ROOT/ssh"
+printf '%s\n' '#!/usr/bin/env bash' \
+    "printf 'format=1\\tload1=1.50\\tcpus=16\\tjob=npm test|web|100|checks|r-1\\n'" 'exec sleep 1000' \
+    >"$link_ssh_stand_in" || cannot_run "writing $link_ssh_stand_in"
+chmod +x "$link_ssh_stand_in" || cannot_run "chmod $link_ssh_stand_in"
+export CHECKS_TEST_SSH="$link_ssh_stand_in"
+CHECKS_COMMAND="$LINK_COMMAND" start_call format-box
+unset CHECKS_TEST_SSH
+machine_file="$RUNTIME_DIR/machines/format-box"
+# machine_file_keys — prints the keys of the machine's file and of its first job, or nothing.
+machine_file_keys() {
+    python3 -I -c '
+import json, sys
+f = json.load(open(sys.argv[1]))
+print(" ".join(f) + "|" + " ".join(f["jobs"][0]))' "$machine_file" 2>/dev/null
+}
+wait_for "the machine's file" machine_file_keys
+check "a machine's file, as the link writes it, has every documented key, and a job its own" \
+      "$(machine_file_keys)" "${DOCUMENTED_MACHINE_KEYS[*]}|${DOCUMENTED_MACHINE_JOB_KEYS[*]}"
+end_call
+check "the guide lists every key of a machine" \
+      "$(guide_names '### Another machine' Key)" "${DOCUMENTED_MACHINE_KEYS[*]}"
+check "the guide lists every key of a machine's job" \
+      "$(guide_names '### Another machine' Keyofajob)" "${DOCUMENTED_MACHINE_JOB_KEYS[*]}"
+check "the guide lists every key of a run on another machine" \
+      "$(guide_names '### A run on another machine' Key)" "${DOCUMENTED_REMOTE_RUN_KEYS[*]}"
+
+# ==============================================================================
 section "labels see through what only starts another command"
 
 # In a directory with one script in it, so that no file of the caller's is named
@@ -653,7 +691,7 @@ check "the ticket, the record, the journal and the scope's description have the 
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in
 # silence and the suite would print a green total.
-EXPECTED_ROWS=67
+EXPECTED_ROWS=71
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-format.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1

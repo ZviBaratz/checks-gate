@@ -1,0 +1,33 @@
+# systemd/checks-link@.service
+# ============================
+# The link to another machine (bin/checks-link): one instance for each machine, by its ssh name,
+# as checks-link@build-box. It holds one ssh connection to the machine and keeps
+# $XDG_RUNTIME_DIR/checks/machines/<name> current. A USER unit: linked by hand, never by install.sh,
+# and enabled only for a machine you add (docs/guide.md, "Adding a machine").
+#
+# ExecStart names the link in ~/.local/bin, where the guide links it from the checkout: a linked
+# unit cannot know where its checkout is.
+#
+# Restart=on-failure covers only the link itself failing: a connection that ends is the link's own
+# to retry, more slowly each time, up to once in 10 minutes. Stopped, the link removes its file.
+#
+# MemoryMax and TasksMax are bounds, not budgets: the link is ssh and one shell, a few MiB and three
+# tasks, so a link that grew past them has gone wrong.
+
+[Unit]
+Description=checks: the link to %i
+Documentation=https://github.com/ZviBaratz/checks-gate/blob/main/docs/guide.md#other-machines
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/checks-link %i
+Restart=on-failure
+# 64 is a name that is not an ssh name: starting again would not change it.
+RestartPreventExitStatus=64
+RestartSec=60
+Slice=background.slice
+MemoryMax=64M
+TasksMax=16
+
+[Install]
+WantedBy=default.target
