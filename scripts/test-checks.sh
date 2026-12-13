@@ -3949,7 +3949,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=278
+EXPECTED_ROWS=281
 
 # ==============================================================================
 section "the count this table is documented as running"
