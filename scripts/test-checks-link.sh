@@ -52,7 +52,10 @@ unset CHECKS_LINK_KEY
 
 readonly MACHINE=testbox
 readonly REPORT_PERIOD_S=0.05
+# The rows about a hung connection close it after this; every other row has ROOMY_SILENCE_LIMIT_S,
+# so a busy machine starting the stand-in slowly never closes a connection before its first line.
 readonly SILENCE_LIMIT_S=1
+readonly ROOMY_SILENCE_LIMIT_S=20
 readonly WAIT_FOR_POLL_S=0.05
 readonly WAIT_FOR_TIMEOUT_S=20
 # The design's measure: gone 2 s after the laptop's side was killed.
@@ -144,7 +147,7 @@ newroot() {
     printf 'MemTotal: 1 kB\nMemAvailable: %d kB\n' $(( 16000 * 1024 )) >"$ROOT/proc/meminfo" ||
         cannot_run "writing meminfo"
     export CHECKS_TEST_ROOT="$ROOT" CHECKS_TEST_SSH="$SSH_STAND_IN" CHECKS_TEST_SLEEP="$SLEEP_STAND_IN"
-    export CHECKS_TEST_LINK_SILENCE_S=$SILENCE_LIMIT_S CHECKS_TEST_PROC_DIR="$ROOT/proc"
+    export CHECKS_TEST_LINK_SILENCE_S=$ROOMY_SILENCE_LIMIT_S CHECKS_TEST_PROC_DIR="$ROOT/proc"
     export CHECKS_TEST_REPORT_PERIOD_S=$REPORT_PERIOD_S
     unset CHECKS_TEST_REPORT_LOOKS
     MACHINE_FILE="$ROOT/runtime/checks/machines/$MACHINE"
@@ -409,6 +412,7 @@ check "a connection that gave a good line starts the waits again from 15 s" \
       "$(paste -sd' ' "$ROOT/waits")" "15 30 15 30"
 
 newroot
+export CHECKS_TEST_LINK_SILENCE_S=$SILENCE_LIMIT_S
 connections silent
 printf '1\n' >"$ROOT/stop-after-waits"
 start_link
@@ -418,6 +422,7 @@ check "a connection silent for the limit is closed as hung" \
       "$(grep -c "no good line from $MACHINE in ${SILENCE_LIMIT_S} s" "$ROOT/link_out")" 1
 
 newroot
+export CHECKS_TEST_LINK_SILENCE_S=$SILENCE_LIMIT_S
 connections bad
 : >"$ROOT/hold-waits"
 start_link
@@ -430,6 +435,7 @@ check "what failed is said once, at the first line" \
 stop_link
 
 newroot
+export CHECKS_TEST_LINK_SILENCE_S=$SILENCE_LIMIT_S
 connections endless
 : >"$ROOT/hold-waits"
 start_link
