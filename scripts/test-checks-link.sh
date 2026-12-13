@@ -565,7 +565,8 @@ check "a job whose label is three words is taken as it is" \
       '[{"label":"npm run lint","project":"web","started_at":1,"source":"checks","remote_run":null}]'
 
 # The report and the link name the script-starting subcommands in patterns of their own, since the
-# report runs where lib/words.sh is not: each of the gate's must pass both.
+# report runs where lib/words.sh is not: each of the gate's must pass both, with a script name at its
+# longest, 20 letters.
 (
     # shellcheck source=SCRIPTDIR/../lib/words.sh
     source "$REPOSITORY_DIR/lib/words.sh"
@@ -574,7 +575,7 @@ check "a job whose label is three words is taken as it is" \
     eval "$(grep '^readonly LABEL_PATTERN=' "$REPORT_COMMAND")"
     IFS='|' read -r -a script_runner_subcommands <<<"${SCRIPT_RUNNER_SUBCOMMANDS#|}"
     for script_runner_subcommand in "${script_runner_subcommands[@]}"; do
-        script_label="$script_runner_subcommand lint"
+        script_label="$script_runner_subcommand abcdefghijklmnopqrst"
         [[ $script_label =~ $LABEL_PATTERN ]] || printf 'the report drops [%s] ' "$script_label"
         take_line "${GOOD_LINE}	job=$script_label|web|1|checks|" || printf 'the link drops [%s] ' "$script_label"
     done
