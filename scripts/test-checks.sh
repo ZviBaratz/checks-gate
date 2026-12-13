@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# shellcheck extended-analysis=false
+#
+# The directive above turns off shellcheck's dataflow analysis for this file
+# alone. With it on, one shellcheck call over the repository's shell files
+# needed more than 3.5 GiB of address space once this table passed 3,600 lines
+# (under 2.6 GiB at 2,900), and the pre-commit hook runs it under a bound of
+# 3 GiB (scripts/shellcheck-bounded.sh). With it off the same call fits in
+# 1 GiB, and reports the same findings on this file as before. Measured on
+# 2026-12-13 with shellcheck 0.11.0. Every other file keeps the analysis.
 #
 # scripts/test-checks.sh
 # ======================
