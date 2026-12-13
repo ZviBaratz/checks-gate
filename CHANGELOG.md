@@ -23,8 +23,10 @@ All notable changes to this project are documented here. The format follows
   as it did past `env`: `timeout 600 npm test` is `npm test`. When `checks` cannot tell for certain,
   the label is the wrapper's own name.
 - **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
-  likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
-  `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
+  likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory: the deepest
+  that holds what the run wrote there, so a folder many runs share is not named whole, and of two that
+  could each account for it, the closer in size. The journal's `detail` has both, as
+  `left_mib=N left_path=PATH`. A control character in a folder's name is shown as a space. Such files stay charged to `checks.slice`, so
   every later run has that much less, until they are deleted. `checks` deletes nothing.
 - **A run stopped as starved by what ended runs left is told which folders:** the largest three that
   the journal records and that still hold a file from then.

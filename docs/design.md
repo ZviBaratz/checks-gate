@@ -361,6 +361,10 @@ held 764 MiB of the 852 MiB that ended runs had in the slice.
   other folders, of 475 and 262 MiB, were written to `/tmp` while a run was live, and were not its:
   the slice held too little for them. So a folder that holds more than was left is never named, nor one
   that holds less than half of it.
+- **Of the folders that fit, the closest in size, and the deepest.** One at 100% of what was left beats
+  another program's at 107%: being larger is no sign of being the run's. And `/tmp`'s entry is not
+  named whole when the run wrote below it: `pytest-of-user` held 271 MiB, of which the run's own
+  `pytest-7` was 70, so the line names `pytest-7`, the deepest folder that holds all the run wrote there.
 - **64 MiB,** 3% of the slice's swap: of what was in `/tmp` that day the one folder passed it, and the
   next largest that could be a run's took 9.
 
