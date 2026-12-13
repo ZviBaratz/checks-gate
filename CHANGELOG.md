@@ -16,6 +16,12 @@ All notable changes to this project are documented here. The format follows
   or full before the slice's allowance is used, a starved run is not told apart.
 - **The journal's `detail` says how long a run starved:** `starved_s=N`, its longest stretch, on
   the end event of any run that did.
+- **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
+  likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
+  `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
+  every later run has that much less, until they are deleted. `checks` deletes nothing.
+- **A run stopped as starved by what ended runs left is told which folders:** the largest three that
+  the journal records and that are still there.
 
 ### Fixed
 

@@ -21,7 +21,8 @@
 # RUN_END_STATUS once the run's one end event is journaled. Every run sets, for
 # its end event, RUN_CONTAINED, RUN_DETAIL and RUN_PEAK_MIB, and names in
 # RUN_STOP_FUNCTION what stops it on an interrupt. journal_run_end adds the
-# run's longest starved stretch, from starvation.sh.
+# run's longest starved stretch, from starvation.sh, and what it left in memory,
+# from left-in-memory.sh.
 
 # How often a stop checks whether the run's process group has emptied.
 readonly GROUP_STOP_POLL_MS=100
@@ -108,10 +109,12 @@ add_run_detail() {
 # (ended, run-limit, starved, oom-kill or interrupted) with its exit status, how
 # long it waited and ran, the reason it last waited on, LEFTOVERS, and the run's
 # RUN_CONTAINED, RUN_PEAK_MIB and RUN_DETAIL, with its longest starved stretch
-# added (longest_starved_text), whichever way it ended.
+# added (longest_starved_text), then what it left in memory, which is also said
+# on stderr (report_left_in_memory), whichever way it ended.
 journal_run_end() {
     local waited_seconds run_seconds
     add_run_detail "$(longest_starved_text)"
+    report_left_in_memory
     milliseconds_as_seconds waited_seconds "$WAITED_MS"
     milliseconds_as_seconds run_seconds "$RUN_MS"
     journal_append "$1" "${CALL_JOURNAL_FIELDS[@]}" "waited_s=$waited_seconds" \

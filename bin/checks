@@ -56,8 +56,8 @@ module_failed() {
         "$CHECKS_MODULE_DIR/$1.sh" >&2
     exit "$EARLY_NOT_RUN_STATUS"
 }
-for module_name in config journal words queue windows needs records timer run starvation contained \
-                   in-scope nesting admission status; do
+for module_name in config journal words queue windows needs records timer run starvation \
+                   left-in-memory contained in-scope nesting admission status; do
     [[ -r $CHECKS_MODULE_DIR/$module_name.sh ]] || module_failed "$module_name"
 done
 # shellcheck source=SCRIPTDIR/../lib/config.sh
@@ -80,6 +80,8 @@ source "$CHECKS_MODULE_DIR/timer.sh" || module_failed timer
 source "$CHECKS_MODULE_DIR/run.sh" || module_failed run
 # shellcheck source=SCRIPTDIR/../lib/starvation.sh
 source "$CHECKS_MODULE_DIR/starvation.sh" || module_failed starvation
+# shellcheck source=SCRIPTDIR/../lib/left-in-memory.sh
+source "$CHECKS_MODULE_DIR/left-in-memory.sh" || module_failed left-in-memory
 # shellcheck source=SCRIPTDIR/../lib/contained.sh
 source "$CHECKS_MODULE_DIR/contained.sh" || module_failed contained
 # shellcheck source=SCRIPTDIR/../lib/in-scope.sh

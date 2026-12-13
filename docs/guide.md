@@ -209,7 +209,8 @@ checks: cargo test — stopped: starved of memory for 10m at the limits of check
 
 - **When most of the swap is not the run's own,** the line says so instead: runs that have ended left
   it there, for example as files in a `/tmp` held in memory. A smaller run would starve too, until
-  those files are gone.
+  those files are gone. It names up to three folders that the journal says such runs left and that
+  are still there, the largest first.
 - **A higher `--needs-mib` does not help.** It changes when a run is admitted, not how much it may
   use.
 - **Only heavy runs in a scope are watched.**
@@ -220,6 +221,28 @@ example, leaves its ticket for the next caller to remove as stale, and journals 
 
 A command that itself exits 75, 122, 124 or 64 has the same status as the gate. The journal tells
 them apart.
+
+## What a run leaves in memory
+
+Where `/tmp` is held in memory, a file a run writes there stays charged to `checks.slice` after the
+run has ended. Every later run then has that much less of the slice's memory and swap, until the file
+is deleted. A heavy run that leaves 64 MiB or more is told so on stderr when it ends, however it ends:
+
+```
+checks: npm test — left 764 MiB in memory when it ended, most likely /tmp/suite-05h1st (762 MiB); until they are deleted, every later run has that much less of the memory and swap of checks.slice
+```
+
+- **The size is measured:** what the slice holds in swap and in files in RAM, after the run less
+  before it.
+- **The folder is a guess:** the entry of `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` in which the most
+  was written during the run, if it holds between half and 110% of that size. Otherwise the line says
+  `checks` could not place the files.
+- **`checks` deletes nothing.** The files may be wanted.
+- **The journal keeps both,** as `left_mib=N left_path=PATH` in `detail`:
+
+```bash
+grep -o 'left_mib=.*' ~/.local/state/checks/journal.tsv
+```
 
 ## `checks --status`
 
@@ -282,7 +305,7 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
 | `run_s` | seconds run, counted poll by poll |
 | `peak_mib` | the scope's `memory.peak`, page cache included; empty when unknown |
 | `leftovers` | how many processes were stopped after the command returned |
-| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; and `starved_s=N`, the longest the run starved in a row, when it did |
+| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB. The path is last, as it may hold spaces |
 
 - **Events:** `started`, `ended`, `gave-up`, `interrupted`, `nested`, `stale-admission`,
   `run-limit`, `starved`, `oom-kill`.
@@ -452,7 +475,10 @@ exec checks [options] -- "$@"
   at, and a run in place has no cgroup to read. A starving run whose `checks` was killed is
   bounded only by systemd, at the run limit plus 300 s.
 - **What ended runs left in memory counts against the next one.** A file left in a `/tmp` held in
-  memory stays charged to `checks.slice`, so a later run reaches the swap limit sooner.
+  memory stays charged to `checks.slice`, so a later run reaches the swap limit sooner. `checks`
+  says so from 64 MiB a run; many runs that each leave less add up unseen. A file that another
+  program reads back from swap can move to that program's account, and one deleted during a run makes
+  that run read as having left less.
 - **A `checks` killed with SIGKILL journals nothing.** systemd stops its scope at the run limit
   plus 300 s. A run in place is bounded by nothing.
 - **`scripts/test-checks-systemd.sh` is never run through `checks`**, so it is not gated itself.
@@ -460,7 +486,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (174 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (188 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 
@@ -475,10 +501,11 @@ processes, with stubs for `systemd-run` and `systemctl`. The stub models both ca
 - **Its sections:** arguments, settings and labels; the queue; windows and holds; admission and
   running in place (the floor, the slot, both witnesses, giving up, signals, timers and
   descriptors, the run limit, leftovers); running in a scope (nesting, never rerunning, the
-  placement check, leftovers, OOM kills); a run starved of memory; `--status`; and a row that
+  placement check, leftovers, OOM kills); a run starved of memory; what a run leaves in memory;
+  `--status`; and a row that
   fails when the sentence above does not name the table's total.
 
-**The real check, `scripts/test-checks-systemd.sh` (11 rows), runs against the user manager and
+**The real check, `scripts/test-checks-systemd.sh` (12 rows), runs against the user manager and
 the kernel's files.** Run it directly, never through `checks`: inside a run it would find
 `checks.slice` populated by the run it is part of, and its calls would wait on that run.
 
@@ -489,7 +516,8 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 - **It checks:** the slice loaded from its file; a heavy run placed in `checks.slice` with its
   limits proved, and an exclusive one in `app.slice`; the four limits read back; arguments byte
   for byte; the caller's signal dispositions; a stop ending a child that ignores SIGTERM; a
-  leftover stopped and counted; a real OOM kill journaled `oom-kill`; and a slice with no unit
+  leftover stopped and counted; a file left in `/dev/shm` measured and its folder named; a real
+  OOM kill journaled `oom-kill`; and a slice with no unit
   file reported `limits-mismatch`.
 - **Its calls use a scratch `CHECKS_TEST_ROOT`** for the runtime, state and registry directories,
   and the real `systemd-run`, slice and cgroup files.
