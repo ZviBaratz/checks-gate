@@ -1506,6 +1506,11 @@ check "a record whose scope reads populated 1 blocks" "$rc:$(out_has "$scoped_un
 
 admission_root
 printf 'populated 1\n' >"$ROOT/cgroup/checks.slice/cgroup.events"
+# A scope an ended run left, there and empty: it explains nothing, and the
+# slice's own file still decides.
+{ mkdir -p "$ROOT/cgroup/checks.slice/checks-8-8.scope" &&
+  printf 'populated 0\n' >"$ROOT/cgroup/checks.slice/checks-8-8.scope/cgroup.events"; } ||
+    cannot_run "making the empty scope of an ended run"
 export CHECKS_TEST_MAX_WAIT_S=$SHORT_MAX_WAIT_S
 rc=$(run_checks -- true)
 check "checks.slice populated with no record blocks and names the slice" \
