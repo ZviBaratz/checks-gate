@@ -306,7 +306,7 @@ start_link
 exec {lines_fd}>"$ROOT/lines"
 whole_after_each_line=''
 previous_inode=''
-for load in 1.00 2.00 3.00; do
+for load in 1.25 2.25 3.25; do
     printf '%s\n' "${GOOD_LINE/load1=0.50/load1=$load}" >&"$lines_fd"
     wait_for "load $load in the file" file_says 'f["load1"]' "$load"
     inode=$(stat -c %i "$MACHINE_FILE")
@@ -380,7 +380,7 @@ check "the first dropped line is said with what failed, and all are counted, the
       "$(grep -c -F -e "dropped a line from $MACHINE: it failed the check: its first field is not format=1" \
             -e "dropped $(( ${#bad_lines[@]} + 1 )) line(s) from $MACHINE in this connection" "$ROOT/link_out")" 2
 stop_link
-check "stopped, the link removes the file: with no link, no file" "$(field 'f')" '"no-file"'
+check "stopped, the link removes the file: with no link, no file" "$(field 'f')" no-file
 
 newroot
 : >"$ROOT/hold-waits"
