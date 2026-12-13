@@ -30,9 +30,10 @@
 #
 # Reads from config.sh: SLICE_CGROUP_DIR, STARVED_AT_LIMIT_PERCENT and
 # STARVED_MIN_FULL_PRESSURE_PERCENT; POLL_ELAPSED_MS, milliseconds_as_seconds
-# and milliseconds_as_age from timer.sh; BYTES_PER_MIB from in-scope.sh. Sets
-# STARVED_MS, how long the run has starved without a break; LONGEST_STARVED_MS,
-# its longest such stretch; and the STARVED_* readings of the last poll.
+# and milliseconds_as_age from timer.sh; BYTES_PER_MIB from in-scope.sh;
+# recorded_left_folders_text from left-in-memory.sh. Sets STARVED_MS, how long
+# the run has starved without a break; LONGEST_STARVED_MS, its longest such
+# stretch; and the STARVED_* readings of the last poll.
 
 readonly MEMORY_PRESSURE_FILE=memory.pressure
 readonly WHOLE_PERCENT=100
@@ -138,9 +139,11 @@ starved_readings_text() {
 # starved_run_line — prints, on stderr, the line for a run stopped as starved:
 # for how long, what was read, and what its caller can change. That is how much
 # the run does at once, unless most of the swap used up is not the run's own:
-# then runs that have ended left it there, and a smaller run would starve too.
+# then runs that have ended left it there, a smaller run would starve too, and
+# the line names the folders they are recorded to have left
+# (recorded_left_folders_text).
 starved_run_line() {
-    local starved_age memory_text swap_text
+    local starved_age memory_text swap_text left_folders_text
     local advice='give it less to do at once, such as fewer parallel jobs'
     starved_age=$(milliseconds_as_age "$STARVED_MS")
     memory_text="$(( STARVED_MEMORY_BYTES / BYTES_PER_MIB )) of $(( STARVED_MEMORY_LIMIT_BYTES / BYTES_PER_MIB )) MiB"
@@ -149,6 +152,8 @@ starved_run_line() {
         swap_text+=", $(( STARVED_OWN_SWAP_BYTES / BYTES_PER_MIB )) of it this run's own"
         if (( STARVED_OWN_SWAP_BYTES * 2 < STARVED_SWAP_BYTES )); then
             advice='most of that swap was left by runs that have ended, such as files in a /tmp held in memory: clear that first'
+            left_folders_text=$(recorded_left_folders_text)
+            advice+="${left_folders_text:+: $left_folders_text}"
         fi
     fi
     printf 'checks: %s — stopped: starved of memory for %s at the limits of %s (memory %s; swap %s; stalled %s%% of the last minute); rerun as it is, it would likely starve again: %s\n' \

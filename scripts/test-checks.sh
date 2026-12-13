@@ -23,7 +23,7 @@
 #     Run it in the foreground for that reason, from a mutation harness too.
 # "Could not run" is exit 2, never a pass. The suite asserts its own row total.
 #
-# Requires: bash >= 5.1, awk, cut, env, flock, mktemp, paste, pgrep, stat, tail. No sudo, no
+# Requires: bash >= 5.1, awk, cut, env, fallocate, flock, mktemp, paste, pgrep, stat, tail. No sudo, no
 # root, no network.
 #
 # Usage: systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks.sh
@@ -73,7 +73,7 @@ if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
       (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
     cannot_run "bash $BASH_VERSION is older than $MINIMUM_BASH_MAJOR.$MINIMUM_BASH_MINOR"
 fi
-for tool in awk cut env flock mktemp paste pgrep stat tail; do
+for tool in awk cut env fallocate flock mktemp paste pgrep stat tail; do
     command -v "$tool" >/dev/null || cannot_run "$tool is required"
 done
 # Read by a CHILD, from its own status: bash ignores SIGQUIT in every shell and
@@ -159,8 +159,9 @@ readonly EXPECTED_JOURNAL_COLUMNS=(time event kind label checkout pid need_mib w
 # /run/user/UID is), state/ (the journal's directory) and windows.d/; cgroup/ as
 # the user manager's cgroup directory, with checks.slice/ (cgroup.events
 # `populated 0`, memory.events `oom_kill 0`, cpu.weight, memory.high,
-# memory.max and memory.swap.max at the expected values, and memory.current and
-# memory.swap.current at 0 until set_slice_use changes them) and app.slice/
+# memory.max and memory.swap.max at the expected values, and memory.current,
+# memory.swap.current and the shmem of memory.stat at 0 until set_slice_use or
+# set_slice_held changes them) and app.slice/
 # (cgroup.events `populated 1`, memory.events `oom_kill 0`); meminfo, its
 # MemAvailable at DEFAULT_AVAILABLE_MIB until set_available_mib changes it; and
 # self_cgroup, naming a scope in app.slice as a session's would. It first
@@ -186,6 +187,7 @@ newroot() {
         printf '%s\n' "$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES" >"$slice_dir/memory.swap.max" &&
         printf '0\n' >"$slice_dir/memory.current" &&
         printf '0\n' >"$slice_dir/memory.swap.current" &&
+        printf 'shmem 0\n' >"$slice_dir/memory.stat" &&
         printf 'populated 1\n' >"$app_slice_dir/cgroup.events" &&
         printf 'oom_kill 0\n' >"$app_slice_dir/memory.events"
     } || cannot_run "writing the cgroup fixture under $ROOT"
@@ -2400,6 +2402,223 @@ rc=$(run_checks -- sleep "$OUTLASTS_STARVED_LIMIT_S")
 check "a command that ended by itself in the poll that crossed both limits keeps its own status" \
       "$rc:$(journal_has ended):$(journal_has run-limit):$(journal_has starved)" "0:1:0:0"
 
+# --- what a run leaves in memory -------------------------------------------------
+section "what a run leaves in memory"
+
+# 64 MiB, written down here for the same reason as the slice values.
+readonly LEAST_LEFT_BYTES=67108864
+readonly LEFT_MIB=70
+readonly LEFT_BYTES=$(( LEFT_MIB * 1024 * 1024 ))
+# What ended runs already held when the run started.
+readonly ALREADY_HELD_BYTES=893386752
+# Larger than what the run left, so it cannot be the run's.
+readonly OTHER_PROGRAM_MIB=200
+readonly LEFT_ROW_LABEL=left-row
+# The folder the 12-07 run left, and how the journal told of it.
+readonly RECORDED_LEFT_MIB=764
+# How the journal writes its time, written down here as the slice values are,
+# and the time of a record from before the machine was last restarted.
+readonly RECORD_TIME_FORMAT='%Y-%m-%dT%H:%M:%S%z'
+readonly RECORD_BEFORE_RESTART_TIME='2026-11-20T10:00:00+0200'
+
+# set_slice_held SWAP_BYTES SHMEM_BYTES — rewrites what the root's checks.slice
+# holds in swap and in files kept in RAM.
+set_slice_held() {
+    local slice_dir="$ROOT/cgroup/$CONTAINED_SLICE_NAME"
+    {
+        printf '%s\n' "$1" >"$slice_dir/memory.swap.current" &&
+        printf 'anon 4096\nshmem %s\nshmem_thp 1\n' "$2" >"$slice_dir/memory.stat"
+    } || cannot_run "writing what $slice_dir holds"
+}
+# left_root — scope_root, with a directory of the root's own, MEMORY_DIR, standing
+# for a /tmp held in memory, and a slice that holds what earlier runs left.
+left_root() {
+    scope_root
+    MEMORY_DIR="$ROOT/memory"
+    mkdir "$MEMORY_DIR" || cannot_run "making $MEMORY_DIR"
+    export CHECKS_TEST_MEMORY_FILE_DIRS=$MEMORY_DIR
+    set_slice_held 0 "$ALREADY_HELD_BYTES"
+}
+# A command that leaves files in memory: SLICE_DIR SWAP_BYTES SHMEM_BYTES, what
+# the slice holds once it has written them, then FILE MIB for each file.
+# shellcheck disable=SC2016  # the words are the inner shell's, by design
+LEAVE_FILES=(bash -c '
+    slice_dir=$1 swap_bytes=$2 shmem_bytes=$3
+    shift 3
+    while (( $# > 0 )); do
+        mkdir -p -- "${1%/*}" && fallocate -l "$2MiB" -- "$1" || exit 2
+        shift 2
+    done
+    printf "%s\n" "$swap_bytes" >"$slice_dir/memory.swap.current"
+    printf "anon 4096\nshmem %s\nshmem_thp 1\n" "$shmem_bytes" >"$slice_dir/memory.stat"' _)
+# run_leaving SWAP_BYTES SHMEM_BYTES [FILE MIB]... — run_checks on LEAVE_FILES
+# under LEFT_ROW_LABEL; prints the exit status.
+run_leaving() {
+    run_checks --label "$LEFT_ROW_LABEL" -- "${LEAVE_FILES[@]}" "$ROOT/cgroup/$CONTAINED_SLICE_NAME" "$@"
+}
+# said_left — prints how many lines of $T/out say that a run left memory behind.
+said_left() {
+    grep -c -F 'in memory when it ended' "$T/out"
+}
+
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/left here/suite/file" "$LEFT_MIB")
+check "a run that leaves files in memory is told how much, and the folder, and the journal has both" \
+      "$rc:$(said_left):$(out_has "$LEFT_ROW_LABEL — left $LEFT_MIB MiB in memory when it ended"):$(out_has "$MEMORY_DIR/left here ($LEFT_MIB MiB)"):$(journal_field detail)" \
+      "0:1:1:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/left here"
+
+left_root
+rc=$(run_leaving 0 "$ALREADY_HELD_BYTES")
+check "a run that leaves nothing is told nothing, whatever earlier runs left" \
+      "$rc:$(said_left):$(journal_field detail)" "0:0:"
+
+# Pages go from RAM to swap and back while the files stay: only the sum tells.
+left_root
+rc=$(run_leaving "$ALREADY_HELD_BYTES" 0)
+left_when_swapped_out="$rc:$(said_left):$(journal_field detail)"
+left_root
+rc=$(run_leaving "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" 0)
+check "swap and RAM are counted together: earlier files swapped out are not the run's, its own in swap are" \
+      "$left_when_swapped_out $rc:$(said_left):$(journal_field detail)" "0:0: 0:1:left_mib=$LEFT_MIB"
+
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEAST_LEFT_BYTES - 1 ))")
+left_just_under="$rc:$(said_left):$(journal_field detail)"
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEAST_LEFT_BYTES ))")
+check "a byte under 64 MiB is not said, and 64 MiB is" \
+      "$left_just_under $rc:$(said_left):$(journal_field detail)" "0:0: 0:1:left_mib=64"
+
+# Another program fills /tmp while the run lives: more than the run left in all.
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" \
+    "$MEMORY_DIR/other/file" "$OTHER_PROGRAM_MIB" "$MEMORY_DIR/own/file" "$LEFT_MIB")
+check "a larger folder another program wrote meanwhile is not blamed on the run" \
+      "$rc:$(journal_field detail):$(out_has "$MEMORY_DIR/other")" "0:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/own:0"
+
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/small/file" 34)
+check "a folder with less than half of what the run left is not named" \
+      "$rc:$(said_left):$(journal_field detail):$(out_has "$MEMORY_DIR/small")" "0:1:left_mib=$LEFT_MIB:0"
+
+# The folder was there before: only what the run wrote in it counts.
+left_root
+mkdir "$MEMORY_DIR/shared" || cannot_run "making $MEMORY_DIR/shared"
+fallocate -l "${OTHER_PROGRAM_MIB}MiB" "$MEMORY_DIR/shared/old" || cannot_run "writing $MEMORY_DIR/shared/old"
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/shared/new" "$LEFT_MIB")
+check "in a folder that was there before, only what was written during the run counts" \
+      "$rc:$(out_has "$MEMORY_DIR/shared ($LEFT_MIB MiB)"):$(journal_field detail)" \
+      "0:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/shared"
+
+# How the run of 2026-12-07 ended: stopped, so nothing cleaned up after it.
+left_root
+# shellcheck disable=SC2016  # the words are the inner shell's, by design
+start_checks_background --label "$LEFT_ROW_LABEL" -- bash -c '"${@:2}" && : >"$1"; exec sleep 30' _ "$T/ready" \
+    "${LEAVE_FILES[@]}" "$ROOT/cgroup/$CONTAINED_SLICE_NAME" 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" \
+    "$MEMORY_DIR/own/file" "$LEFT_MIB"
+wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/ready" || cannot_run "the run never wrote its files"
+kill -TERM "$background_checks_pid"
+wait "$background_checks_pid"
+check "a run that is stopped is told what it left, as one that ends by itself is" \
+      "$?:$(grep -c -F "$MEMORY_DIR/own ($LEFT_MIB MiB)" "$T/background_out"):$(journal_has interrupted):$(journal_field detail)" \
+      "143:1:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/own"
+
+left_root
+export CHECKS_TEST_MAX_RUN_S=$ROW_STARVED_LIMIT_S STUB_STOP_FAIL=1
+# shellcheck disable=SC2016  # the words are the inner shell's, by design
+rc=$(run_checks -- bash -c '"$@"; exec sleep 30' _ "${LEAVE_FILES[@]}" \
+    "$ROOT/cgroup/$CONTAINED_SLICE_NAME" 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))")
+check "a run that could not be stopped still uses its memory: nothing is called left" \
+      "$rc:$(said_left):$(journal_field detail)" "124:0:"
+unset STUB_STOP_FAIL
+"$SYSTEMCTL_STUB" --user stop "$(logged_unit).scope" 2>/dev/null ||
+    [[ $? == "$UNIT_NOT_LOADED_STATUS" ]] || cannot_run "stopping the run the row left alive"
+
+left_root
+rc=$(run_checks --exclusive -- "${LEAVE_FILES[@]}" "$ROOT/cgroup/$CONTAINED_SLICE_NAME" \
+    0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))")
+check "an exclusive run is not told of what checks.slice holds: it is not in it" \
+      "$rc:$(said_left):$(journal_field detail)" "0:0:"
+
+# Each of the two files missing before the run, then after it.
+left_in_doubt=''
+for doubtful_file in memory.stat memory.swap.current; do
+    left_root
+    rm "$ROOT/cgroup/$CONTAINED_SLICE_NAME/$doubtful_file" || cannot_run "removing $doubtful_file"
+    rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))")
+    left_in_doubt+="$rc:$(wc -c <"$T/out"):$(journal_field detail) "
+    left_root
+    rc=$(run_checks -- rm "$ROOT/cgroup/$CONTAINED_SLICE_NAME/$doubtful_file")
+    left_in_doubt+="$rc:$(wc -c <"$T/out"):$(journal_field detail) "
+done
+check "a slice file that cannot be read: the run ends as itself, and nothing is said" \
+      "$left_in_doubt" "0:0: 0:0: 0:0: 0:0: "
+
+# After a boot the slice has no directory until its first run makes it.
+left_root
+rm -r "$ROOT/cgroup/${CONTAINED_SLICE_NAME:?}" || cannot_run "removing the slice's directory"
+rc=$(run_leaving 0 "$LEFT_BYTES")
+check "the first run in a slice not made yet is told what it left: the slice held nothing before" \
+      "$rc:$(said_left):$(journal_field detail | grep -o 'left_mib=.*')" "0:1:left_mib=$LEFT_MIB"
+
+# --- the advice to a starved run names what was left ---
+# journal_left LABEL MIB PATH — journals a run that ended and left PATH.
+journal_left() {
+    journal_append interrupted kind=heavy "label=$1" exit=143 contained=yes "detail=left_mib=$2 left_path=$3" ||
+        cannot_run "journaling a run that left $3"
+}
+# journal_left_at TIME LABEL MIB PATH — as journal_left, dated TIME, which is
+# written as the journal writes its time.
+journal_left_at() {
+    printf '%s\tinterrupted\theavy\t%s\t\t\t\t\t\t143\tyes\t\t\t\tleft_mib=%s left_path=%s\n' \
+        "$1" "$2" "$3" "$4" >>"$ROOT/state/journal.tsv" || cannot_run "journaling a run that left $4"
+}
+# make_left_folder PATH... — makes each PATH a folder that holds a file, as a
+# run leaves one.
+make_left_folder() {
+    local folder_path
+    for folder_path in "$@"; do
+        { mkdir "$folder_path" && : >"$folder_path/file"; } || cannot_run "making the left folder $folder_path"
+    done
+}
+starved_run_root
+export STUB_RUN_SWAP_BYTES=0
+make_left_folder "$ROOT/left small" "$ROOT/left-large"
+journal_left small-suite "$LEFT_MIB" "$ROOT/left small"
+journal_left large-suite "$RECORDED_LEFT_MIB" "$ROOT/left-large"
+journal_left gone-suite "$RECORDED_LEFT_MIB" "$ROOT/left-gone"
+printf -v today '%(%Y-%m-%d)T' -1
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "a run starved by what ended runs left is told which folders, the largest first, and no folder that is gone" \
+      "$rc:$(out_has "clear that first: $ROOT/left-large (764 MiB, left by large-suite on $today), $ROOT/left small ($LEFT_MIB MiB, left by small-suite on $today)"):$(out_has left-gone)" \
+      "122:1:0"
+
+# A folder is named for what it still holds of what was left: one emptied
+# since holds none, and neither does one removed and made again, as every folder
+# in memory is by a restart. The journal's time is cut to the second, so a file
+# written in the second of its record is still the run's.
+starved_run_root
+export STUB_RUN_SWAP_BYTES=0
+mkdir "$ROOT/left-emptied" || cannot_run "making the emptied folder of the advice row"
+journal_left emptied-suite "$RECORDED_LEFT_MIB" "$ROOT/left-emptied"
+make_left_folder "$ROOT/left-remade" "$ROOT/left-just-now"
+journal_left_at "$RECORD_BEFORE_RESTART_TIME" remade-suite "$RECORDED_LEFT_MIB" "$ROOT/left-remade"
+file_changed_at=$(stat -c %Z "$ROOT/left-just-now/file") || cannot_run "reading when the left file changed"
+printf -v file_changed_time "%($RECORD_TIME_FORMAT)T" "$file_changed_at"
+journal_left_at "$file_changed_time" late-suite "$LEFT_MIB" "$ROOT/left-just-now"
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "a recorded folder emptied since, or made again since, is not named; one written in its record's second is" \
+      "$rc:$(out_has left-emptied):$(out_has left-remade):$(out_has "clear that first: $ROOT/left-just-now ($LEFT_MIB MiB, left by late-suite on ${file_changed_time%%T*})")" \
+      "122:0:0:1"
+
+# The run's own swap is most of it: what others left is not what to change.
+starved_run_root
+make_left_folder "$ROOT/left-large"
+journal_left large-suite "$RECORDED_LEFT_MIB" "$ROOT/left-large"
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "a run starved by its own swap is told to do less at once, and no folder" \
+      "$rc:$(out_has 'fewer parallel jobs'):$(out_has left-large)" "122:1:0"
+
 # --- --status ------------------------------------------------------------------
 section "--status"
 
@@ -2568,7 +2787,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=174
+EXPECTED_ROWS=189
 
 # ==============================================================================
 section "the count this table is documented as running"

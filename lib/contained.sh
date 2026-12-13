@@ -15,6 +15,8 @@
 #     (starvation.sh).
 #   * It stops what a run leaves in its scope before the slot is released,
 #     and says so.
+#   * It notes what the slice holds before a heavy run, so that the run's end
+#     can say what it left in memory (left-in-memory.sh).
 #   * It journals the run's one end event, last.
 #
 # Reads from config.sh: SYSTEMD_RUN_BIN, SYSTEMCTL_BIN, CHECKS_SELF, MAX_RUN_MS,
@@ -325,6 +327,7 @@ run_contained() {
     RUN_UNIT=$unit_name RUN_SCOPE_DIR=$scope_dir RUN_INNER_PATH="$record_path$RECORD_INNER_SUFFIX"
     oom_kills_before=$(slice_oom_kills "$slice_dir") || oom_kills_before=''
 
+    [[ $run_kind == "$TICKET_KIND_HEAVY" ]] && note_held_before_run
     start_scope_stage "$record_path" "$(run_slice_name "$run_kind")" "$unit_name" "$@"
     # A child already gone has no start time; the record then names no live
     # child, which is the truth, and the scope is the witness.

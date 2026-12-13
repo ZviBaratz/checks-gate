@@ -269,6 +269,29 @@ a run limit that holds if `checks` is killed, and a way to stop what it leaves b
 `checks.slice`, a weight of 20 cannot spoil it and `MemoryMax` cannot kill it. The cost: its
 numbers are not comparable with ones taken elsewhere, so the journal marks it `scope`.
 
+### What a run leaves in memory
+
+A run's processes are stopped with it, but a file it wrote to a `/tmp` held in memory stays, charged
+to the slice. On 2026-12-13 one folder, left by a suite that was stopped partway six days earlier,
+held 764 MiB of the 852 MiB that ended runs had in the slice.
+
+- **`checks` tells the run that did it, as it ends.** Whoever ran it knows whether the files are
+  wanted. A line in `--status` would reach only someone who looks.
+- **Swap and files in RAM are added up.** The kernel moves the pages between the two while the files
+  stay: that folder went from 57 MiB in swap to 434 in six minutes, and the sum did not change.
+- **The slice is read, not the scope.** A run that is stopped takes its scope with it, and that is the
+  run most likely to leave something. One heavy run is live at a time, so the difference is its own.
+- **The folder is a guess, kept honest by the size.** The kernel does not say whose a page is. Two
+  other folders, of 475 and 262 MiB, were written to `/tmp` while a run was live, and were not its:
+  the slice held too little for them. So a folder that holds more than was left is never named, nor one
+  that holds less than half of it.
+- **64 MiB,** 3% of the slice's swap: of what was in `/tmp` that day the one folder passed it, and the
+  next largest that could be a run's took 9.
+
+**Not chosen:**
+- **Deleting the files.** They may be the result of the run, and the folder is a guess.
+- **Giving runs a `TMPDIR` on disk.** It was on disk already. The suite's own script had set another.
+
 ## Nested calls
 
 A suite calls a suite, and a script that calls `checks` gets wrapped in it. Without nesting, the

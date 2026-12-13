@@ -36,6 +36,10 @@ if [[ $(declare -p SLOTS 2>/dev/null) != 'declare -r'* ]]; then
     # 53 min that had reached both limits, 0.2. Time is what spares a healthy
     # run that stalls for a few minutes: one read 6.5.
     readonly STARVED_MIN_FULL_PRESSURE_PERCENT=3
+    # A heavy run that leaves this much in memory is told so
+    # (left-in-memory.sh): 3% of what the slice may hold in swap. On 2026-12-13
+    # one run's files in /tmp passed it, at 764 MiB; the next largest took 9.
+    readonly LEAST_LEFT_MIB=64
     readonly POLL_S=10
     readonly NOTICE_S=600
     readonly STALLED_AFTER_S=60
@@ -113,6 +117,7 @@ resolve_timing_ms() {
 # JOURNAL_PATH, WINDOWS_DIR, USER_MANAGER_CGROUP_PATH, USER_CGROUP_DIR,
 # SLICE_CGROUP_DIR, MEMINFO_PATH,
 # SELF_CGROUP_PATH, SYSTEMD_RUN_BIN and SYSTEMCTL_BIN, TEST_SCOPE_MEMORY_MAX,
+# TEST_MEMORY_FILE_DIRS,
 # and the timings POLL_MS, NOTICE_MS, MAX_WAIT_MS, MAX_RUN_MS, MAX_STARVED_MS
 # and STALLED_AFTER_MS. Safe to call again (a table calls it once per test root).
 # With no usable XDG_RUNTIME_DIR, RUNTIME_DIR and the paths under it are empty
@@ -166,6 +171,9 @@ checks_load_settings() {
     # Empty unless a test sets it: then the scope gets -p MemoryMax=<it> and
     # -p MemorySwapMax=0, for the real check's OOM row.
     resolve_seam TEST_SCOPE_MEMORY_MAX CHECKS_TEST_SCOPE_MEMORY_MAX ''
+    # Empty unless a test sets it: then the directories, separated by colons,
+    # that stand for those held in memory (left-in-memory.sh).
+    resolve_seam TEST_MEMORY_FILE_DIRS CHECKS_TEST_MEMORY_FILE_DIRS ''
 
     resolve_timing_ms POLL_MS CHECKS_TEST_POLL_S "$POLL_S" || return
     resolve_timing_ms NOTICE_MS CHECKS_TEST_NOTICE_S "$NOTICE_S" || return

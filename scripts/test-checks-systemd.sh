@@ -103,6 +103,10 @@ readonly COMMAND_START_WAIT_S=30
 # The OOM row: the scope's test-seam limit, and an allocation above it.
 readonly OOM_ROW_SCOPE_MEMORY_MAX=48M
 readonly OOM_ROW_ALLOCATION_MIB=64
+# The row about a file left in memory: above the 64 MiB checks speaks from. Linux
+# always holds /dev/shm in memory; /tmp only on some systems.
+readonly MEMORY_DIR=/dev/shm
+readonly LEFT_ROW_MIB=70
 readonly WAIT_FOR_POLL_S=0.1
 readonly MICROSECONDS_PER_SECOND=1000000
 readonly CLEANUP_STOP_WAIT_S=20
@@ -214,6 +218,7 @@ T="$(mktemp -d)" || cannot_run "mktemp"
 [[ $T == /* ]] || cannot_run "mktemp gave a relative path, $T: the test root must be absolute"
 checks_pid=''
 probe_slice_used=0
+memory_left_dir=''
 
 # kill_recorded_pid FILE — kills with SIGKILL the pid FILE names, when it is
 # still alive: a process a row started and its run did not end.
@@ -231,7 +236,7 @@ kill_recorded_pid() {
 # cleanup_check — ends what a row started and left running: a checks still in
 # the background gets SIGTERM, which stops its scope, and is waited for; a
 # child or leftover a row recorded is killed; the probe slice is stopped; the
-# temp dir goes.
+# temp dir goes, and the folder a row left in memory.
 cleanup_check() {
     local waited_polls=0 cleanup_polls
     cleanup_polls=$(( CLEANUP_STOP_WAIT_S * 10 ))
@@ -249,6 +254,7 @@ cleanup_check() {
             printf 'test-checks-systemd: could not stop %s; run: systemctl --user stop %s\n' \
                 "$PROBE_SLICE_NAME" "$PROBE_SLICE_NAME" >&2
     fi
+    [[ -z $memory_left_dir ]] || rm -rf -- "$memory_left_dir"
     rm -rf "$T"
 }
 trap cleanup_check EXIT
@@ -502,6 +508,22 @@ check "a process left behind is stopped and counted, and the slice reads populat
       "$rc:$left_group:$leftovers_alive:$(journal_field leftovers):$slice_populated" \
       "0:left-group:0:1:populated 0"
 
+# The kernel charges the file to the slice once the run's scope is gone. Its
+# counters are updated in batches, so the size is compared to within one MiB.
+newroot
+memory_left_dir=$(mktemp -d "$MEMORY_DIR/test-checks-left.XXXXXX") || cannot_run "mktemp in $MEMORY_DIR"
+# shellcheck disable=SC2016  # $1 and $2 are the inner shell's, by design
+rc=$(run_checks -- bash -c 'head -c "$1" /dev/zero >"$2/file"' _ "${LEFT_ROW_MIB}M" "$memory_left_dir")
+left_detail=$(journal_field detail)
+left_detail_mib=${left_detail#left_mib=}
+left_detail_mib=${left_detail_mib%% *}
+left_size_is_right=no
+[[ $left_detail_mib =~ ^[0-9]+$ ]] &&
+    (( left_detail_mib >= LEFT_ROW_MIB - 1 && left_detail_mib <= LEFT_ROW_MIB + 1 )) && left_size_is_right=yes
+check "a file left in $MEMORY_DIR is measured in the slice, and its folder named ($left_detail)" \
+      "$rc:$left_size_is_right:${left_detail#* }" "0:yes:left_path=$memory_left_dir"
+rm -rf -- "$memory_left_dir"
+
 newroot
 export CHECKS_TEST_SCOPE_MEMORY_MAX="$OOM_ROW_SCOPE_MEMORY_MAX"
 rc=$(run_checks -- python3 -c "b = bytearray($OOM_ROW_ALLOCATION_MIB << 20)")
@@ -532,7 +554,7 @@ done
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED (an early exit, a deleted block, an
 # unset variable under `set -u`): every row that still ran would pass in silence.
-EXPECTED_ROWS=11
+EXPECTED_ROWS=12
 
 if (( PASS + FAIL != EXPECTED_ROWS )); then
     printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \
