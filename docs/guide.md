@@ -315,7 +315,8 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
   stopped at once.
 - **A `starved` line's `detail`** also holds what was read when the run was stopped: the slice's
   `memory.current`, `memory.high`, `memory.swap.current` and `memory.swap.max`, how much of that
-  swap was the run's own (`run_swap`), and the run's `full_avg60`.
+  swap was the run's own (`run_swap`), and the run's `full_avg60`. With `limits-mismatch`, the slice's
+  other two limits come first, as found when the run started; each limit is there once.
 - **A `checks` killed with SIGKILL journals nothing.** Its run record is removed once stale.
 - **`contained`** takes one of these values:
   - `yes`: in `checks.slice`, with the limits `checks` expects;
@@ -487,7 +488,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (189 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (193 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 

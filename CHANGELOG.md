@@ -8,6 +8,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
+  likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
+  `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
+  every later run has that much less, until they are deleted. `checks` deletes nothing.
+- **A run stopped as starved by what ended runs left is told which folders:** the largest three that
+  the journal records and that still hold a file from then.
+
+### Fixed
+
+- **A `starved` line's `detail` holds `memory.high=` and `memory.swap.max=` once,** as read when the
+  run was stopped, on a slice with the wrong limits too. They were there twice.
+- **The docs give the lowest pressure read during a starved run as it was:** 6.02, so the 3% that
+  counts as stalled is half of it. They also say that a stall from outside the slice counts, and
+  that one that has ended counts for up to three and a half minutes more.
+
+## 0.2.0 - 2026-12-12
+
+### Added
+
 - **A heavy run starved of memory is stopped, with exit status 122,** instead of crawling until the
   two-hour run limit with every other call waiting behind it (#14). It is starved when, for ten
   minutes in a row, `checks.slice` is at its `MemoryHigh` with its `MemorySwapMax` used up, and the
@@ -16,12 +35,6 @@ All notable changes to this project are documented here. The format follows
   or full before the slice's allowance is used, a starved run is not told apart.
 - **The journal's `detail` says how long a run starved:** `starved_s=N`, its longest stretch, on
   the end event of any run that did.
-- **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
-  likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
-  `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
-  every later run has that much less, until they are deleted. `checks` deletes nothing.
-- **A run stopped as starved by what ended runs left is told which folders:** the largest three that
-  the journal records and that still hold a file from then.
 
 ### Fixed
 

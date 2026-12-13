@@ -225,13 +225,14 @@ gate's journal, the peaks systemd logs for each scope, and `sysstat`'s pressure 
 | Run | Time at both limits | `full avg60`, machine-wide |
 |---|---|---|
 | starved, 12-08 | up to 35 min | 7.0 to 8.1 |
-| starved, 12-08 | up to 66 min | 11.9 to 13.9 |
+| starved, 12-08 | up to 66 min | 6.02 seven minutes in, then 11.9 to 13.9 |
 | healthy, 12-03 | at most 4 min 18 s, its whole length | not kept |
 | healthy, 12-09, the starved build rerun as one job | at most 4 min 10 s | 6.5, its one sample |
 | healthy, 12-09, 1 h 53 min long, passed | unknown | 0.2 or less after its first minutes |
 
 - **Ten minutes** is more than twice the longest healthy run known to have stalled there, and
   under a third of the shortest starved one.
+- **3%** is half the lowest reading of a starved run, 6.02.
 - **Pressure is needed** because of the last run: the two limits alone could have killed it.
 - **The limits are needed** because pressure alone does not tell the two apart: ordinary work
   on 12-07 averaged 9.4 over ten minutes.
@@ -239,6 +240,10 @@ gate's journal, the peaks systemd logs for each scope, and `sysstat`'s pressure 
   run's own scope was read once, over five minutes: `full avg300` 12.71, where the machine's read
   11.7 to 13.8 that evening. So every run that starved at all journals its longest stretch, as
   `starved_s` in `detail`, for the numbers to be checked against.
+- **A stall from outside the slice counts toward the ten minutes too:** `full avg60` holds every stall
+  of the run's tasks, whoever caused it, so a busy machine can add to it while the slice is at both limits.
+- **A stall that has ended counts for up to three and a half minutes more:** `full avg60` is a running
+  average, which takes 210 s to fall from 100 to 3. So `starved_s` overstates the stall by as much.
 
 **Levels, not event counters.** In a scope starved on purpose (limits of 64 and 128 MiB, 16 MiB of
 swap, 2026-12-12), all three signs held at every sample from the tenth second to the end, three
