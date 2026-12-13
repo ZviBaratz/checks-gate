@@ -105,6 +105,20 @@ add_run_detail() {
     RUN_DETAIL="${RUN_DETAIL:+$RUN_DETAIL }$1"
 }
 
+# drop_run_detail_field NAME — takes the field NAME=VALUE out of RUN_DETAIL, whose
+# fields are separated by spaces; one that is not there changes nothing.
+drop_run_detail_field() {
+    local field_start=" $1=" padded_detail=" $RUN_DETAIL " text_before text_after
+    [[ $padded_detail == *"$field_start"* ]] || return 0
+    text_before=${padded_detail%%"$field_start"*}
+    text_after=${padded_detail#*"$field_start"}
+    # What follows the value's closing space; that space pads the end.
+    text_after=${text_after#* }
+    RUN_DETAIL="$text_before $text_after"
+    RUN_DETAIL=${RUN_DETAIL# }
+    RUN_DETAIL=${RUN_DETAIL% }
+}
+
 # journal_run_end EVENT EXIT LEFTOVERS — journals the run's one end event
 # (ended, run-limit, starved, oom-kill or interrupted) with its exit status, how
 # long it waited and ran, the reason it last waited on, LEFTOVERS, and the run's

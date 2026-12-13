@@ -219,11 +219,15 @@ contained_run_limit_reached() {
 # contained_run_starved RECORD — a run starved for MAX_STARVED_MS: says so
 # (starved_run_line), stops the run (stop_contained_run), journals `starved`
 # with the readings that stopped it, and removes RECORD, unless the scope could
-# not be stopped.
+# not be stopped. On a slice with the wrong limits the placement check has put
+# them in the detail: the two that are read again here replace its own, since
+# they are what the stop was decided on.
 contained_run_starved() {
     local record_path=$1 scope_was_stopped=1
     starved_run_line
     stop_contained_run TERM || scope_was_stopped=0
+    drop_run_detail_field memory.high
+    drop_run_detail_field memory.swap.max
     add_run_detail "$(starved_readings_text)"
     end_run starved "$STARVED_STATUS" ''
     (( scope_was_stopped )) && record_remove "$record_path"

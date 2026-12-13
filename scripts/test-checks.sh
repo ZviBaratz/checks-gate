@@ -2171,6 +2171,11 @@ readonly LEAST_STARVED_MEMORY_BYTES=6313601926
 readonly LEAST_STARVED_SWAP_BYTES=2104533976
 readonly LEAST_STARVED_FULL_AVG60=3.00
 readonly MOST_HEALTHY_FULL_AVG60=2.99
+# A stall whose digits, read together, start with zeros and hold an 8: not a
+# number at all to arithmetic that takes a leading zero for octal.
+readonly LEADING_ZEROS_FULL_AVG60=0.08
+# Half of the swap in use: from here up, the run itself is what to change.
+readonly HALF_STARVED_CASE_SWAP_BYTES=$(( STARVED_CASE_SWAP_BYTES / 2 ))
 # Ten minutes, written down here for the same reason as the slice values.
 readonly EXPECTED_MAX_STARVED_MS=600000
 readonly ROW_STARVED_LIMIT_S=1
@@ -2185,6 +2190,9 @@ readonly UNIT_NOT_LOADED_STATUS=5
 # A starved run here ends long before this limit.
 readonly WIDE_STARVED_LIMIT_S=60
 readonly ONE_POLL_MS=200
+# One poll this long finds a run past a run limit and a starved limit of
+# ROW_STARVED_LIMIT_S each, with neither crossed at the poll before.
+readonly POLL_PAST_BOTH_LIMITS_S=2
 
 # set_slice_use MEMORY_BYTES SWAP_BYTES — rewrites what the root's checks.slice
 # uses.
@@ -2254,6 +2262,8 @@ check "at both limits but hardly stalled, as on 2026-12-09, or just under the th
       "$(modelled_state "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES" "$HEALTHY_CASE_FULL_AVG60"):$(
          modelled_state "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES" "$MOST_HEALTHY_FULL_AVG60")" \
       "not:not"
+check "a stall whose digits start with zeros, such as 0.08, is read as a decimal number: not starved" \
+      "$(modelled_state "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES" "$LEADING_ZEROS_FULL_AVG60")" not
 
 # The limits come from the slice itself, so one without them starves nothing.
 set_slice_limits max "$EXPECTED_SLICE_MEMORY_MAX_BYTES" "$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES" "$EXPECTED_SLICE_CPU_WEIGHT"
@@ -2333,6 +2343,32 @@ rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
 check "a run starved by swap that ended runs left is told that, not to run fewer jobs" \
       "$rc:$(out_has "0 of it this run's own"):$(out_has 'left by runs that have ended'):$(out_has 'fewer parallel jobs')" "122:1:1:0"
 
+# Whose swap it is turns at half: one byte under, most of it is not the run's.
+advice_around_half=''
+for run_swap_bytes in "$(( HALF_STARVED_CASE_SWAP_BYTES - 1 ))" "$HALF_STARVED_CASE_SWAP_BYTES"; do
+    starved_run_root
+    export STUB_RUN_SWAP_BYTES=$run_swap_bytes
+    rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+    advice_around_half+="$rc:$(out_has 'left by runs that have ended'):$(out_has 'fewer parallel jobs') "
+done
+check "a starved run with a byte under half of the swap is told of ended runs, with exactly half to do less at once" \
+      "$advice_around_half" "122:1:0 122:0:1 "
+
+# The placement check journals the slice's limits when they are wrong, and the
+# stop journals two of them again. The command sets those two right, as somebody
+# might during a run, so the row also shows which reading is kept.
+starved_run_root
+export CHECKS_TEST_MAX_STARVED_S=$OUTLASTS_STARVED_LIMIT_S
+set_slice_limits "$STARVED_CASE_MEMORY_BYTES" max "$STARVED_CASE_SWAP_BYTES" "$UNLIMITED_CPU_WEIGHT"
+# shellcheck disable=SC2016  # expanded by the command's own bash
+SET_TWO_LIMITS_THEN_SLEEP=(bash -c 'printf "%s\n" "$2" >"$1/memory.high"; printf "%s\n" "$3" >"$1/memory.swap.max"; exec sleep "$4"'
+                           _ "$ROOT/cgroup/$CONTAINED_SLICE_NAME" "$EXPECTED_SLICE_MEMORY_HIGH_BYTES"
+                           "$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES" "$UNSTOPPED_STARVED_RUN_S")
+rc=$(run_checks -- "${SET_TWO_LIMITS_THEN_SLEEP[@]}")
+check "a starved run on a slice with the wrong limits: its detail holds each limit once, as read at the stop" \
+      "$rc:$(journal_field contained):$(starved_detail)" \
+      "122:limits-mismatch:memory.max=max cpu.weight=$UNLIMITED_CPU_WEIGHT memory.current=$STARVED_CASE_MEMORY_BYTES memory.high=$EXPECTED_SLICE_MEMORY_HIGH_BYTES memory.swap.current=$STARVED_CASE_SWAP_BYTES memory.swap.max=$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES run_swap=$STARVED_CASE_RUN_SWAP_BYTES full_avg60=$STARVED_CASE_FULL_AVG60 starved_s=N"
+
 # The record stays as the witness of a run still alive, as at the run limit.
 starved_run_root
 export STUB_STOP_FAIL=1
@@ -2381,6 +2417,13 @@ export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
 export CHECKS_TEST_MAX_RUN_S=$OUTLASTS_STARVED_LIMIT_S
 rc=$(run_checks -- sleep "$LONG_SLEEP_S")
 check "the run limit still stops a run that starved for less: exit 124, its longest stretch in the detail" \
+      "$rc:$(journal_has run-limit):$(journal_has starved):$(starved_detail)" "124:1:0:starved_s=N"
+
+starved_run_root
+export CHECKS_TEST_POLL_S=$POLL_PAST_BOTH_LIMITS_S
+export CHECKS_TEST_MAX_RUN_S=$ROW_STARVED_LIMIT_S
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "a poll that finds a run past both limits at once ends it at the run limit: exit 124, not 122" \
       "$rc:$(journal_has run-limit):$(journal_has starved):$(starved_detail)" "124:1:0:starved_s=N"
 
 # How 2026-12-08's two runs ended: someone stopped them.
@@ -2787,7 +2830,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=189
+EXPECTED_ROWS=193
 
 # ==============================================================================
 section "the count this table is documented as running"

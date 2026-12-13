@@ -15,14 +15,6 @@ All notable changes to this project are documented here. The format follows
 - **A label looks past `timeout`, `systemd-run`, `bash` and `python -m`** to the command they start,
   as it did past `env`: `timeout 600 npm test` is `npm test`. When `checks` cannot tell for certain,
   the label is the wrapper's own name. A command's need is looked up as before.
-- **A heavy run starved of memory is stopped, with exit status 122,** instead of crawling until the
-  two-hour run limit with every other call waiting behind it (#14). It is starved when, for ten
-  minutes in a row, `checks.slice` is at its `MemoryHigh` with its `MemorySwapMax` used up, and the
-  run is stalled on memory for at least 3% of the last minute. A `checks:` line gives the
-  readings and what to change, and the journal has a new event, `starved`. Where swap is missing,
-  or full before the slice's allowance is used, a starved run is not told apart.
-- **The journal's `detail` says how long a run starved:** `starved_s=N`, its longest stretch, on
-  the end event of any run that did.
 - **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
   likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
   `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
@@ -41,6 +33,27 @@ All notable changes to this project are documented here. The format follows
 - **The argument of an `env` option that `checks` does not know no longer reaches the label.**
 - **A call interrupted as its run was about to start is journaled before its run record goes,** as
   every other run is.
+- **A `starved` line's `detail` holds `memory.high=` and `memory.swap.max=` once,** as read when the
+  run was stopped. On a slice with the wrong limits they were there twice.
+- **The docs give the lowest pressure read once a starved run had stalled as it was:** 6.02, so the
+  3% that counts as stalled is half of it. They also say that a stall from outside the slice
+  counts, and that one that has ended counts for up to three and a half minutes more.
+
+## 0.2.0 - 2026-12-13
+
+### Added
+
+- **A heavy run starved of memory is stopped, with exit status 122,** instead of crawling until the
+  two-hour run limit with every other call waiting behind it (#14). It is starved when, for ten
+  minutes in a row, `checks.slice` is at its `MemoryHigh` with its `MemorySwapMax` used up, and the
+  run is stalled on memory for at least 3% of the last minute. A `checks:` line gives the
+  readings and what to change, and the journal has a new event, `starved`. Where swap is missing,
+  or full before the slice's allowance is used, a starved run is not told apart.
+- **The journal's `detail` says how long a run starved:** `starved_s=N`, its longest stretch, on
+  the end event of any run that did.
+
+### Fixed
+
 - **The docs no longer say that running out of swap ends in a kill.** Between `MemoryHigh` and
   `MemoryMax` the kernel throttles a run and leaves it alive.
 

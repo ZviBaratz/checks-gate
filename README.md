@@ -90,7 +90,7 @@ the slice starts with the first run's scope. `./install.sh --remove` takes the l
 ## Status
 
 0.1.0 is the gate as it was built and run on one machine. Its limits, the memory floor and the
-needs table are that machine's, written as constants. 0.2.0 is planned to make them
+needs table are that machine's, written as constants. A later version is planned to make them
 configurable, without any setting a caller could change from its own environment.
 
 ## Documentation

@@ -335,7 +335,8 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
   stopped at once.
 - **A `starved` line's `detail`** also holds what was read when the run was stopped: the slice's
   `memory.current`, `memory.high`, `memory.swap.current` and `memory.swap.max`, how much of that
-  swap was the run's own (`run_swap`), and the run's `full_avg60`.
+  swap was the run's own (`run_swap`), and the run's `full_avg60`. With `limits-mismatch`, the slice's
+  other two limits come first, as found when the run started; each limit is there once.
 - **A `checks` killed with SIGKILL journals nothing.** Its run record is removed once stale.
 - **`contained`** takes one of these values:
   - `yes`: in `checks.slice`, with the limits `checks` expects;
@@ -397,8 +398,8 @@ This section is version 1 of the format. What it does not name may change withou
   pid. A file not touched for 60 s is passed over: its owner is stopped, starved or gone.
 - **A ticket can outlive its call** when `checks` was killed, until a later call removes it. The call
   is gone when no process has that `pid` with that `start_time`.
-- **A ticket with no `format`** was written by `checks` 0.1.0. Its other keys mean the same. It has no
-  `waits_on`, so read that as `unknown`.
+- **A ticket with no `format`** was written by `checks` 0.2.0 or earlier. Its other keys mean the same.
+  It has no `waits_on`, so read that as `unknown`.
 
 ### A run
 
@@ -575,8 +576,8 @@ exec checks [options] -- "$@"
     can). The command runs at once, in place and uncontained, with no ticket and no memory floor,
     and is journaled only as `nested`. The check stops an admission inherited by accident, not
     one set on purpose.
-  - Taking the directories from the account is planned for v0.2.0. The seams and the hand-set
-    admission have no fix yet.
+  - Taking the directories from the account is planned for a later version. The seams and the
+    hand-set admission have no fix yet.
 - **An unknown command admitted at 3.5 GiB can grow to the slice's 8G plus 2G of swap** before it
   is killed. Only one that starves on the way is stopped sooner.
 - **A starved run is not told apart where swap is missing,** or fills before the slice has used its
@@ -596,7 +597,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (189 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (193 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 
