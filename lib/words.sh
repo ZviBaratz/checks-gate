@@ -327,9 +327,10 @@ find_labelled_words() {
 # subcommand (SUBCOMMAND_PATTERN), or the basename of the second word when it
 # names an existing file. After a subcommand that only starts a script of the
 # project's (SCRIPT_RUNNER_SUBCOMMANDS), its third word too when that passes
-# SUBCOMMAND_PATTERN. The need is not looked up by that third word (needs.sh). A first word that is neither a file nor made as a
-# program's name or path is (PROGRAM_WORD_PATTERN) is an assignment, a URL or a whole
-# command line, and is not shown. A caller with --label text passes that through unchanged instead. Returns 0.
+# SUBCOMMAND_PATTERN. The need is not looked up by that third word (needs.sh).
+# A first word that is neither a file nor made as a program's name or path is
+# (PROGRAM_WORD_PATTERN) is an assignment, a URL or a whole command line, and is
+# not shown. A caller with --label text passes that through unchanged instead. Returns 0.
 command_label() {
     # So that a-z in a pattern is those 26 letters, in every locale.
     local LC_ALL=C

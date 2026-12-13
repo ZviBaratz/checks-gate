@@ -25,7 +25,7 @@ All notable changes to this project are documented here. The format follows
 - **A label names the script that `npm run` starts:** `npm run lint`, where it was `npm run`. So for
   `npm run-script`, `pnpm run`, `pnpm run-script`, `yarn run`, `bun run` and `deno task` too. The name
   passes the rule a subcommand passes; a command's need is not looked up by it. The link to another
-  machine takes a job label of three words, and `checks-report` sends one.
+  machine takes such a label of three words from `checks-report`, and no other.
 - **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
   likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
   `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so

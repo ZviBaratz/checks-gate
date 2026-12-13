@@ -583,7 +583,7 @@ for setup_command_name in "${setup_command_names[@]}"; do
         setup_commands_not_passed_over+="$setup_command_name "
 done
 check "each of the ${#setup_command_names[@]} commands that only prepare is passed over in a bash -c string" \
-      "$setup_commands_not_passed_over" ""
+      "${setup_commands_not_passed_over}found_some=$(( ${#setup_command_names[@]} > 0 ))" "found_some=1"
 
 # A program whose subcommand only starts a script of the project's is named
 # with that script, which passes the rule a subcommand passes. In doubt, as
@@ -593,6 +593,7 @@ check_label "npm run lint" npm run lint
 check_label "npm run build" npm run build -- --mode production
 check_label "npm run-script lint" npm run-script lint
 check_label "pnpm run lint" pnpm run lint
+check_label "pnpm run-script lint" pnpm run-script lint
 check_label "yarn run build" yarn run build
 check_label "bun run test" bun run test
 check_label "deno task build" deno task build
@@ -732,7 +733,7 @@ check "the ticket, the record, the journal and the scope's description have the 
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in
 # silence and the suite would print a green total.
-EXPECTED_ROWS=93
+EXPECTED_ROWS=94
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-format.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1

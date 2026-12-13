@@ -145,7 +145,7 @@ checks --status
 
 - **`--label`**, else the basename of the command's first word, plus its second word when that
   is a subcommand (lower-case letters, `_` and `-`, at most 20 characters: `make test`,
-  `npm run`) or names an existing file (then its basename: `bash test-x.sh`).
+  `npm test`) or names an existing file (then its basename: `bash test-x.sh`).
 - **What only starts another command is skipped first**, one inside the other:
 
   | Command | Label |
@@ -514,7 +514,7 @@ link, there is no file. Every value but `format`, `machine`, `checked_at` and `r
 
 | Key of a job | Holds |
 |---|---|
-| `label` | the program's name and at most two more words with no digit in them, the third of at most 20 lower-case letters, `_` and `-`: `npm run lint`. `null` when the machine cannot name it |
+| `label` | the program's name and at most one more word with no digit in it, or after `npm run` and the subcommands like it, the script's name: `npm run lint`. `null` when the machine cannot name it |
 | `project` | the repository's name |
 | `started_at` | when it started, by the machine's clock |
 | `source` | `checks` when a `checks` call sent it, `other` for work started there directly |
@@ -886,12 +886,12 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-checks-format.sh`** (93 rows, hermetic) is the table for
+**`scripts/test-checks-format.sh`** (94 rows, hermetic) is the table for
 [what other programs read](#reading-the-gates-state): every documented key in files the gate and the
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear
 nowhere.
 
-**`scripts/test-checks-link.sh`** (48 rows, hermetic) is the table for
+**`scripts/test-checks-link.sh`** (49 rows, hermetic) is the table for
 [the link to another machine](#other-machines). A stand-in for `ssh` plays each connection, with the
 real report where a row needs it, and a stand-in for `sleep` records each wait. It checks the
 report's lines and when it sends them, its reading of suite-slot's folder, with slots held by real
