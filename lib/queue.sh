@@ -7,14 +7,26 @@
 # then the lowest arrival, then the lowest pid, so the order is total. Reads
 # QUEUE_DIR and STALLED_AFTER_MS from checks_load_settings.
 #
-# A ticket is key=value lines: pid, start_time (field 22 of /proc/PID/stat, so
-# a reused pid is told from its predecessor), kind (heavy or exclusive), label,
-# need_mib, reason and since (epoch seconds the current reason began). Its mtime
-# is the owner's heartbeat: a ticket nobody touches is "stalled" and passed over.
+# A ticket is key=value lines: format (TICKET_FORMAT), pid, start_time (field 22
+# of /proc/PID/stat, so a reused pid is told from its predecessor), kind (heavy
+# or exclusive), label, need_mib, reason, waits_on (a WAITS_ON_* word: what the
+# reason comes to, for a reader) and since (epoch seconds the current reason
+# began). Its mtime is the owner's heartbeat: a ticket nobody touches is
+# "stalled" and passed over.
+#
+# Other programs read these files: the keys, the file's name and the order are a
+# documented format (docs/guide.md, "Reading the gate's state"). Within one
+# format a key may be added; none goes or changes its meaning.
 
 readonly TICKET_NAME_PATTERN='^([0-9]+)-([0-9]+)$'
 readonly TICKET_KIND_HEAVY=heavy
 readonly TICKET_KIND_EXCLUSIVE=exclusive
+readonly TICKET_FORMAT=1
+# What a ticket waits on: the condition of admission.sh that does not hold.
+# `unknown` is a ticket not looked at yet, or a slot lock that cannot be used.
+# shellcheck disable=SC2034  # the words admission.sh uses
+readonly WAITS_ON_TURN=turn WAITS_ON_RUN=run WAITS_ON_MEMORY=memory WAITS_ON_WINDOW=window
+readonly WAITS_ON_UNKNOWN=unknown
 # After the last ')' of /proc/PID/stat the fields restart at field 3 (the
 # state), so field 22, the start time, is the 20th of them (index 19), and
 # field 4, the parent's pid, the 2nd (index 1).
@@ -119,15 +131,16 @@ read_ticket_identity() {
     return 0
 }
 
-# write_ticket_file TICKET PID START_TIME KIND LABEL NEED_MIB REASON SINCE —
-# writes the ticket's lines to QUEUE_DIR/.tmp-<this pid> and renames that into
-# place, so a reader sees all of a ticket or none. A newline in the label or
-# reason becomes a space. Returns 1, saying why, when it cannot write.
+# write_ticket_file TICKET PID START_TIME KIND LABEL NEED_MIB REASON SINCE
+# WAITS_ON — writes the ticket's lines to QUEUE_DIR/.tmp-<this pid> and renames
+# that into place, so a reader sees all of a ticket or none. A newline in the
+# label or reason becomes a space. Returns 1, saying why, when it cannot write.
 write_ticket_file() {
     local ticket_path=$1 label=${5//$'\n'/ } reason=${7//$'\n'/ }
     local half_written_path="$QUEUE_DIR/.tmp-$$"
-    if ! printf 'pid=%s\nstart_time=%s\nkind=%s\nlabel=%s\nneed_mib=%s\nreason=%s\nsince=%s\n' \
-            "$2" "$3" "$4" "$label" "$6" "$reason" "$8" >"$half_written_path" ||
+    local -a ticket_lines=("format=$TICKET_FORMAT" "pid=$2" "start_time=$3" "kind=$4" "label=$label"
+                           "need_mib=$6" "reason=$reason" "waits_on=$9" "since=$8")
+    if ! printf '%s\n' "${ticket_lines[@]}" >"$half_written_path" ||
        ! mv -f -- "$half_written_path" "$ticket_path"; then
         printf 'checks: could not write the ticket %s\n' "$ticket_path" >&2
         rm -f -- "$half_written_path"
@@ -150,8 +163,8 @@ ticket_create() {
         return 1
     }
     local ticket_path="$QUEUE_DIR/$arrival_us-$$"
-    write_ticket_file "$ticket_path" "$$" "$own_start_time" "$kind" "$label" "$need_mib" '' "$EPOCHSECONDS" ||
-        return 1
+    write_ticket_file "$ticket_path" "$$" "$own_start_time" "$kind" "$label" "$need_mib" '' \
+        "$EPOCHSECONDS" "$WAITS_ON_UNKNOWN" || return 1
     printf '%s\n' "$ticket_path"
 }
 
@@ -172,21 +185,23 @@ ticket_touch() {
     fi
     local own_start_time
     own_start_time=$(pid_start_time "$$") || return 1
-    write_ticket_file "$ticket_path" "$$" "$own_start_time" "$2" "$3" "$4" '' "$EPOCHSECONDS"
+    write_ticket_file "$ticket_path" "$$" "$own_start_time" "$2" "$3" "$4" '' "$EPOCHSECONDS" \
+        "$WAITS_ON_UNKNOWN"
 }
 
-# ticket_set_reason TICKET REASON — records why TICKET is waiting and since when
+# ticket_set_reason TICKET REASON [WAITS_ON] — records why TICKET is waiting, in
+# words and as one WAITS_ON_* word (unknown when not given), and since when
 # (now), keeping every other line. Does nothing when REASON is the one already
 # there, so `since` stays the start of that reason. Returns 1 when TICKET
 # cannot be read or written.
 ticket_set_reason() {
-    local ticket_path=$1 new_reason=$2
+    local ticket_path=$1 new_reason=$2 waits_on=${3:-$WAITS_ON_UNKNOWN}
     [[ -r $ticket_path ]] || return 1
     [[ $(ticket_field "$ticket_path" reason) == "$new_reason" ]] && return 0
     write_ticket_file "$ticket_path" "$(ticket_field "$ticket_path" pid)" \
         "$(ticket_field "$ticket_path" start_time)" "$(ticket_field "$ticket_path" kind)" \
         "$(ticket_field "$ticket_path" label)" "$(ticket_field "$ticket_path" need_mib)" \
-        "$new_reason" "$EPOCHSECONDS"
+        "$new_reason" "$EPOCHSECONDS" "$waits_on"
 }
 
 # ticket_remove TICKET — removes TICKET; one already gone is not an error.
