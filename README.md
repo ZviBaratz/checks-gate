@@ -104,6 +104,7 @@ configurable, without any setting a caller could change from its own environment
 
 ```bash
 bash scripts/test-checks.sh      # hermetic: stubs systemd-run and systemctl
+bash scripts/test-checks-format.sh   # hermetic: the files other programs read, and the labels
 bash scripts/test-install.sh     # hermetic
 # Against the real user manager. Run it directly, never through checks:
 systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-systemd.sh

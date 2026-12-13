@@ -318,6 +318,18 @@ inner call would wait on its own run until it gave up.
 - **The journal** has one tab-separated line per event. Every run that started ends with exactly
   one end event, written last.
 - **The label, never the command line**, which can carry secrets in assignments, flags and URLs.
+- **The label looks past what only starts another command:** `env`, `timeout`, `systemd-run`, `bash`
+  and `python -m`. A third of one workstation's 5,567 runs were labelled with such a name alone. It
+  gives up rather than guess, since a word it misreads can be a secret: an unknown option ends the
+  search, and a `bash -c` string is read only up to the first character that is not plain. A
+  command's need is still looked up by its own first two words, past `env` alone.
+- **The gate's files are the interface for other programs,** as a documented format with a version
+  ([guide](guide.md#reading-the-gates-state)). `waits_on` says in one word what `reason` says in a
+  sentence, so no program takes the sentence apart.
+  - **Not chosen, `checks --status --json`:** a widget would start some 250 processes for every
+    change it shows (counted with 17 calls waiting).
+  - **Not chosen, one status file:** the gate has no process of its own, so every call would write it,
+    racing the others, and a killed one would leave it wrong.
 - **`contained` comes from the inner stage's proof**, not from `systemd-run`'s status.
 - **`peak_mib` is recorded though it overstates:** it is what the slice's values are tuned from.
 - **A run's longest starved stretch is recorded,** however it ended: it is what the ten minutes

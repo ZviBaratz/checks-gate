@@ -143,12 +143,32 @@ checks --status
 ### The label
 
 - **`--label`**, else the basename of the command's first word, plus its second word when that
-  is a subcommand (lower case, at most 20 characters: `make test`, `npm run`) or names an
-  existing file (then its basename: `bash test-x.sh`).
-- **A leading `env` is skipped first**, with its options and its `NAME=value` assignments:
-  `env SECRET=x make test` is `make test`.
+  is a subcommand (lower-case letters, `_` and `-`, at most 20 characters: `make test`,
+  `npm run`) or names an existing file (then its basename: `bash test-x.sh`).
+- **What only starts another command is skipped first**, one inside the other:
+
+  | Command | Label |
+  |---|---|
+  | `env SECRET=x make test` | `make test` |
+  | `timeout -k 5 600 npm test` | `npm test` |
+  | `systemd-run --user --scope -p CPUWeight=20 cargo test` | `cargo test` |
+  | `python3 -m pytest -q` | `pytest` |
+  | `bash -c 'cd web && npm test \| tail'` | `npm test` |
+  | `bash -x scripts/test-x.sh` | `bash test-x.sh` |
+
+- **In doubt, the label is the wrapper's own name.** An option `checks` does not know ends the
+  search, since its argument could be taken for the command. So does a quote, a `$` or a
+  redirection in a `bash -c` string before the command's name: `bash -c 'cd "$DIR" && make'` is
+  `bash`. Commands that only prepare, such as `cd`, `set` and `mkdir`, are passed over there. The code of `python -c` never shows. Give such a call a `--label`.
 - **The label is never the whole command line**, which can carry secrets in assignments, flags
   and URLs. `curl -u user:pass …` is `curl`.
+  - A second word with a digit or a `:` in it is left out, since a token nearly always has a digit
+    and `user:password` a colon: `make e2e` is `make`. So is the second word of `echo` and `printf`.
+  - A first word that is really an assignment, a URL or a whole command line
+    (`checks -- 'TOKEN=x make'`) is not shown, unless a file has that name. The label is then
+    `command`.
+  - **What is left:** a secret of at most 20 lower-case letters, `_` and `-`, given as a program's
+    very first argument, reads as a subcommand.
 - **The scope is described as `checks: <label>`** for the same reason. Without
   `--description=`, systemd would write the whole command line into the user journal.
 
@@ -330,6 +350,95 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
   page cache.
 - **A tab or a newline inside a field becomes a space.** Each line is one write to a file opened
   for appending, so concurrent calls never mix within a line.
+
+## Reading the gate's state
+
+Another program, such as a desktop widget, can show what runs and what waits by reading the gate's
+own files. There is nothing to call: `checks --status` is for people, and its wording may change.
+This section is version 1 of the format. What it does not name may change without notice.
+
+| Place | Holds |
+|---|---|
+| `$XDG_RUNTIME_DIR/checks/queue/<arrival>-<pid>` | one file for each waiting call |
+| `$XDG_RUNTIME_DIR/checks/runs/<pid>-<start>` | one file for each run |
+| `~/.local/state/checks/journal.tsv` (`XDG_STATE_HOME` moves it) | one line for each event: see [The journal](#the-journal) |
+
+- **Read only files whose names are two whole numbers with a dash between them.** The same folders
+  hold half-written files and the gate's own notes, such as `.tmp-<pid>` and `<pid>-<start>.inner`.
+- **`<arrival>`** is when the call arrived, in microseconds since 1970. It never changes while the call
+  waits, so a wait is counted from it. **`<start>`** is the start time of the process, field 22 of
+  `/proc/<pid>/stat`, which tells it from a later process with the same pid.
+- **Each file is lines of `key=value`.** The value is everything after the first `=`.
+
+### A waiting call
+
+| Key | Holds |
+|---|---|
+| `format` | `1` |
+| `pid` | the `checks` process that waits |
+| `start_time` | its start time, as `<start>` above |
+| `kind` | `heavy` or `exclusive` |
+| `label` | [the label](#the-label), never the command line |
+| `need_mib` | the memory it asks for, in MiB |
+| `reason` | why it waits, as a sentence for people. Empty until the gate has looked once |
+| `waits_on` | the same as one word, for a program: see below |
+| `since` | when the present reason began, in seconds since 1970. It starts again whenever the reason changes, and that is whenever another call becomes the next one |
+
+| `waits_on` | The call waits because |
+|---|---|
+| `window` | a registered window or hold blocks every call |
+| `turn` | another call goes first |
+| `run` | an earlier run is still alive |
+| `memory` | too little memory is available |
+| `unknown` | the gate has not looked yet, or cannot use its own lock |
+
+- **The word names the first thing in the way,** in the order above. When the gate cannot tell whether
+  something is in the way, that counts as being in the way, and `reason` says so.
+- **The order of the queue:** `exclusive` calls first, then the earliest `<arrival>`, then the lowest
+  pid. A file not touched for 60 s is passed over: its owner is stopped, starved or gone.
+- **A ticket can outlive its call** when `checks` was killed, until a later call removes it. The call
+  is gone when no process has that `pid` with that `start_time`.
+- **A ticket with no `format`** was written by `checks` 0.1.0. Its other keys mean the same. It has no
+  `waits_on`, so read that as `unknown`.
+
+### A run
+
+| Key | Holds |
+|---|---|
+| `format` | `1` |
+| `kind` | `heavy` or `exclusive` |
+| `label` | the label |
+| `need_mib` | the need it was admitted with, in MiB |
+| `outer_pid` | the `checks` process |
+| `started_at` | when it was admitted, in seconds since 1970 |
+| `child_pid` | the process `checks` started for the run. Absent for a moment, until it has |
+| `child_start` | its start time, as `<start>` above |
+| `scope_dir` | the cgroup directory of its scope |
+| `in_place` | `1` when the command runs in place, outside any scope. Absent otherwise |
+
+- **A run is alive** while `child_pid` is a process with that `child_start`, or `cgroup.events` in its
+  `scope_dir` says `populated 1`. Either is enough. A run in place has no such directory.
+- **A run can outlive its `checks`,** when that was killed: `outer_pid` is gone, the run goes on, and
+  the queue waits for it. **A file can outlive its run** then too, until a later call removes it.
+- **A run with no `child_pid` yet is starting,** as long as its `outer_pid` lives.
+- **A `checks` call inside a run has no file:** it is part of that run.
+- **A call is in neither folder for a moment,** between leaving the queue and starting to run.
+
+### What a reader may rely on
+
+- **A file is whole.** It is written under another name, then renamed into place.
+- **Waiting changes a ticket's modification time and nothing else,** about every 10 s. A new `reason`
+  replaces the file.
+- **A run's last line is in the journal before its file goes.** There is no last line when its `checks`
+  was killed or the journal could not be written.
+- **Within version 1, no key, column or word above goes or changes its meaning.** There may be new keys,
+  new columns after the last one, new events, new words, and new files and folders beside these. A
+  reader ignores what it does not know, and reads an unknown `waits_on` as `unknown`.
+- **A change that breaks this gets a new `format` number.** A reader leaves alone a file whose number it
+  does not know. The journal has no such number: if its columns had to change, it would become a file
+  with another name.
+
+**In return, a reader only reads.** It never writes, locks, renames or removes anything there.
 
 ## Windows and holds
 
@@ -531,6 +640,10 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
+
+**`scripts/test-checks-format.sh`** (62 rows, hermetic) is the table for
+[what other programs read](#reading-the-gates-state): every documented key in files the gate really
+writes, the same keys in this guide, and the labels, with a made-up token that must appear nowhere.
 
 - **Each table asserts its own row total.** "Could not run" is exit 2, never a pass.
 - **A mutation sweep of your own goes through `checks` one mutant per call**, never as one call

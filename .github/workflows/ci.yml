@@ -105,6 +105,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/test-checks.sh
 
+      - name: Run the state table of the files other programs read
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-checks-format.sh
+
       - name: Run the installer's state table
         if: ${{ !cancelled() }}
         run: bash scripts/test-install.sh

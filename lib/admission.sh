@@ -12,7 +12,9 @@
 # up at MAX_WAIT_MS with exit 75. Waiting is counted poll by poll
 # (measure_poll_ms). A reason is kept in two forms: a stable one, compared from
 # poll to poll and stored in the ticket (so its `since` means something), and
-# the one a line shows, which adds what changes every poll: ages, MiB.
+# the one a line shows, which adds what changes every poll: ages, MiB. Beside
+# them goes one word for the condition, a WAITS_ON_* of queue.sh: the ticket's
+# waits_on, for a reader that must not take the reason's words apart.
 #
 # Reads from the entry (bin/checks): RUN_KIND, RUN_LABEL and
 # CALL_JOURNAL_FIELDS; sets SLOT_FD (the slot lock's descriptor, held on
@@ -25,11 +27,14 @@ readonly WINDOW_AGE_SUFFIX_PATTERN=' (open for *)'
 # flock(1)'s status when -n finds the lock taken.
 readonly FLOCK_CONFLICT_STATUS=1
 
-# admission_set_reason STABLE [SHOWN] — sets ADMISSION_REASON to STABLE and
-# ADMISSION_REASON_SHOWN to SHOWN, or to STABLE when there is none.
+# admission_set_reason WAITS_ON STABLE [SHOWN] — sets ADMISSION_WAITS_ON to
+# WAITS_ON, ADMISSION_REASON to STABLE and ADMISSION_REASON_SHOWN to SHOWN, or
+# to STABLE when there is none. WAITS_ON names the condition that does not hold,
+# also when it blocks because it cannot be told: STABLE says which.
 admission_set_reason() {
-    ADMISSION_REASON=$1
-    ADMISSION_REASON_SHOWN=${2:-$1}
+    ADMISSION_WAITS_ON=$1
+    ADMISSION_REASON=$2
+    ADMISSION_REASON_SHOWN=${3:-$2}
 }
 
 # admission_window_reason — condition 1: succeeds, setting the reason, when a
@@ -39,20 +44,21 @@ admission_window_reason() {
     blocking_text=$(windows_blocking_reason) || return 1
     # The pattern is unquoted on purpose: it is a pattern.
     # shellcheck disable=SC2295
-    admission_set_reason "${blocking_text%$WINDOW_AGE_SUFFIX_PATTERN}" "$blocking_text"
+    admission_set_reason "$WAITS_ON_WINDOW" "${blocking_text%$WINDOW_AGE_SUFFIX_PATTERN}" "$blocking_text"
 }
 
 # admission_queue_reason TICKET — condition 2: succeeds, setting the reason,
 # when TICKET is not the head of the queue.
 admission_queue_reason() {
-    local ticket_path=$1 head_path
+    local ticket_path=$1 head_path head_text
     head_path=$(queue_head)
     [[ $head_path == "$ticket_path" ]] && return 1
     if [[ -z $head_path ]]; then
-        admission_set_reason "not next: this call's ticket $ticket_path is not in the queue"
+        admission_set_reason "$WAITS_ON_TURN" "not next: this call's ticket $ticket_path is not in the queue"
         return 0
     fi
-    admission_set_reason "not next: the $(ticket_field "$head_path" kind) call '$(ticket_field "$head_path" label)' (pid $(ticket_field "$head_path" pid)) goes first"
+    head_text="$(ticket_field "$head_path" kind) call '$(ticket_field "$head_path" label)' (pid $(ticket_field "$head_path" pid))"
+    admission_set_reason "$WAITS_ON_TURN" "not next: the $head_text goes first"
 }
 
 # admission_live_run_reason — condition 3, both witnesses: succeeds, setting
@@ -62,15 +68,15 @@ admission_live_run_reason() {
     local stable_lines shown_lines slice_text slice_status
     if stable_lines=$(live_runs --no-age); then
         shown_lines=$(live_runs) || shown_lines=$stable_lines
-        admission_set_reason "live run: ${stable_lines//$'\n'/; }" "live run: ${shown_lines//$'\n'/; }"
+        admission_set_reason "$WAITS_ON_RUN" "live run: ${stable_lines//$'\n'/; }" "live run: ${shown_lines//$'\n'/; }"
         return 0
     fi
     slice_text=$(slice_unexplained_run)
     slice_status=$?
     case $slice_status in
         1) return 1 ;;
-        0) admission_set_reason "live run: $slice_text" ;;
-        *) admission_set_reason "cannot tell whether a run is alive: $slice_text" ;;
+        0) admission_set_reason "$WAITS_ON_RUN" "live run: $slice_text" ;;
+        *) admission_set_reason "$WAITS_ON_RUN" "cannot tell whether a run is alive: $slice_text" ;;
     esac
     return 0
 }
@@ -83,11 +89,11 @@ admission_memory_reason() {
     local required_mib=$(( MIN_AVAILABLE_MIB + need_mib ))
     local floor_text="the $MIN_AVAILABLE_MIB MiB floor plus this run's need of $need_mib MiB"
     if ! available_mib=$(memory_available_mib); then
-        admission_set_reason "memory: MemAvailable cannot be read from $MEMINFO_PATH"
+        admission_set_reason "$WAITS_ON_MEMORY" "memory: MemAvailable cannot be read from $MEMINFO_PATH"
         return 0
     fi
     (( available_mib >= required_mib )) && return 1
-    admission_set_reason "memory: needs $required_mib MiB available ($floor_text)" \
+    admission_set_reason "$WAITS_ON_MEMORY" "memory: needs $required_mib MiB available ($floor_text)" \
         "memory: $available_mib MiB available, needs $required_mib MiB ($floor_text)"
 }
 
@@ -95,7 +101,7 @@ admission_memory_reason() {
 # succeeds, setting the reason, at the first that does not hold. Returns 1, with
 # the reason empty, when all hold.
 admission_find_reason() {
-    admission_set_reason ''
+    admission_set_reason "$WAITS_ON_UNKNOWN" ''
     admission_window_reason && return 0
     admission_queue_reason "$1" && return 0
     admission_live_run_reason && return 0
@@ -111,16 +117,16 @@ admission_take_slot() {
     local flock_status
     if [[ -z ${SLOT_FD-} ]] && ! exec {SLOT_FD}>>"$SLOT_LOCK_PATH"; then
         SLOT_FD=''
-        admission_set_reason "cannot open the slot lock $SLOT_LOCK_PATH"
+        admission_set_reason "$WAITS_ON_UNKNOWN" "cannot open the slot lock $SLOT_LOCK_PATH"
         return 1
     fi
     flock -n "$SLOT_FD"
     flock_status=$?
     if (( flock_status == FLOCK_CONFLICT_STATUS )); then
-        admission_set_reason "slot busy: another call is starting or running its command"
+        admission_set_reason "$WAITS_ON_RUN" "slot busy: another call is starting or running its command"
         return 1
     elif (( flock_status != 0 )); then
-        admission_set_reason "cannot lock the slot $SLOT_LOCK_PATH (flock exit $flock_status)"
+        admission_set_reason "$WAITS_ON_UNKNOWN" "cannot lock the slot $SLOT_LOCK_PATH (flock exit $flock_status)"
         return 1
     fi
     if admission_window_reason || admission_live_run_reason; then
@@ -222,7 +228,7 @@ admission_wait() {
             return 0
         fi
         # After every touch: a ticket written again has lost its reason.
-        ticket_set_reason "$ticket_path" "$ADMISSION_REASON"
+        ticket_set_reason "$ticket_path" "$ADMISSION_REASON" "$ADMISSION_WAITS_ON"
         admission_track_reason
         if (( WAITED_MS >= MAX_WAIT_MS )); then
             admission_give_up "$ticket_path"

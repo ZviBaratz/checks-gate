@@ -303,9 +303,10 @@ interrupt_call() {
         exit "$interrupted_status"
     fi
     [[ -z ${CALL_TICKET-} ]] || ticket_remove "$CALL_TICKET"
-    [[ -z ${CALL_RECORD-} ]] || record_remove "$CALL_RECORD"
     milliseconds_as_seconds waited_seconds "${WAITED_MS:-0}"
     journal_append interrupted "${CALL_JOURNAL_FIELDS[@]}" "waited_s=$waited_seconds" \
         "reason=${WAIT_REASON_SHOWN-}" "exit=$interrupted_status"
+    # After the line: a reader that sees a record go finds its end journaled.
+    [[ -z ${CALL_RECORD-} ]] || record_remove "$CALL_RECORD"
     exit "$interrupted_status"
 }

@@ -857,7 +857,7 @@ check "an assignment never reaches the label" "$(command_label env SECRET=hunter
 check "env's options and every assignment are skipped" "$(command_label env -i A=1 B=2 cargo build)" "cargo build"
 check "a flag in word two is dropped" "$(command_label curl -u a:b https://example.invalid)" curl
 check "an existing script in word two gives its basename" "$(command_label bash "$T/test-x.sh")" "bash test-x.sh"
-check "an interpreter flag in word two is dropped" "$(command_label python3 -m pytest)" python3
+check "an interpreter's flag never reaches the label" "$(command_label python3 -m pytest)" pytest
 check "a subcommand in word two is kept" "$(command_label npm run typecheck)" "npm run"
 # The two words sit on either side of the 20-character limit (21 and 20), so
 # moving the limit either way fails one of the rows.
