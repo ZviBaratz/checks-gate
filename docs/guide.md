@@ -210,7 +210,8 @@ checks: cargo test — stopped: starved of memory for 10m at the limits of check
 - **When most of the swap is not the run's own,** the line says so instead: runs that have ended left
   it there, for example as files in a `/tmp` held in memory. A smaller run would starve too, until
   those files are gone. It names up to three folders that the journal says such runs left and that
-  are still there, the largest first.
+  still hold a file from then, the largest first. A folder emptied since, or removed and made again,
+  is not named: clearing it would free nothing.
 - **A higher `--needs-mib` does not help.** It changes when a run is admitted, not how much it may
   use.
 - **Only heavy runs in a scope are watched.**
@@ -486,7 +487,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (188 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (189 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 

@@ -21,7 +21,7 @@ All notable changes to this project are documented here. The format follows
   `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
   every later run has that much less, until they are deleted. `checks` deletes nothing.
 - **A run stopped as starved by what ended runs left is told which folders:** the largest three that
-  the journal records and that are still there.
+  the journal records and that still hold a file from then.
 
 ### Fixed
 

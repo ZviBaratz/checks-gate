@@ -2416,6 +2416,10 @@ readonly OTHER_PROGRAM_MIB=200
 readonly LEFT_ROW_LABEL=left-row
 # The folder the 12-07 run left, and how the journal told of it.
 readonly RECORDED_LEFT_MIB=764
+# How the journal writes its time, written down here as the slice values are,
+# and the time of a record from before the machine was last restarted.
+readonly RECORD_TIME_FORMAT='%Y-%m-%dT%H:%M:%S%z'
+readonly RECORD_BEFORE_RESTART_TIME='2026-11-20T10:00:00+0200'
 
 # set_slice_held SWAP_BYTES SHMEM_BYTES — rewrites what the root's checks.slice
 # holds in swap and in files kept in RAM.
@@ -2563,9 +2567,23 @@ journal_left() {
     journal_append interrupted kind=heavy "label=$1" exit=143 contained=yes "detail=left_mib=$2 left_path=$3" ||
         cannot_run "journaling a run that left $3"
 }
+# journal_left_at TIME LABEL MIB PATH — as journal_left, dated TIME, which is
+# written as the journal writes its time.
+journal_left_at() {
+    printf '%s\tinterrupted\theavy\t%s\t\t\t\t\t\t143\tyes\t\t\t\tleft_mib=%s left_path=%s\n' \
+        "$1" "$2" "$3" "$4" >>"$ROOT/state/journal.tsv" || cannot_run "journaling a run that left $4"
+}
+# make_left_folder PATH... — makes each PATH a folder that holds a file, as a
+# run leaves one.
+make_left_folder() {
+    local folder_path
+    for folder_path in "$@"; do
+        { mkdir "$folder_path" && : >"$folder_path/file"; } || cannot_run "making the left folder $folder_path"
+    done
+}
 starved_run_root
 export STUB_RUN_SWAP_BYTES=0
-mkdir "$ROOT/left small" "$ROOT/left-large" || cannot_run "making the folders of the advice row"
+make_left_folder "$ROOT/left small" "$ROOT/left-large"
 journal_left small-suite "$LEFT_MIB" "$ROOT/left small"
 journal_left large-suite "$RECORDED_LEFT_MIB" "$ROOT/left-large"
 journal_left gone-suite "$RECORDED_LEFT_MIB" "$ROOT/left-gone"
@@ -2575,9 +2593,27 @@ check "a run starved by what ended runs left is told which folders, the largest 
       "$rc:$(out_has "clear that first: $ROOT/left-large (764 MiB, left by large-suite on $today), $ROOT/left small ($LEFT_MIB MiB, left by small-suite on $today)"):$(out_has left-gone)" \
       "122:1:0"
 
+# A folder is named for what it still holds of what was left: one emptied
+# since holds none, and neither does one removed and made again, as every folder
+# in memory is by a restart. The journal's time is cut to the second, so a file
+# written in the second of its record is still the run's.
+starved_run_root
+export STUB_RUN_SWAP_BYTES=0
+mkdir "$ROOT/left-emptied" || cannot_run "making the emptied folder of the advice row"
+journal_left emptied-suite "$RECORDED_LEFT_MIB" "$ROOT/left-emptied"
+make_left_folder "$ROOT/left-remade" "$ROOT/left-just-now"
+journal_left_at "$RECORD_BEFORE_RESTART_TIME" remade-suite "$RECORDED_LEFT_MIB" "$ROOT/left-remade"
+file_changed_at=$(stat -c %Z "$ROOT/left-just-now/file") || cannot_run "reading when the left file changed"
+printf -v file_changed_time "%($RECORD_TIME_FORMAT)T" "$file_changed_at"
+journal_left_at "$file_changed_time" late-suite "$LEFT_MIB" "$ROOT/left-just-now"
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "a recorded folder emptied since, or made again since, is not named; one written in its record's second is" \
+      "$rc:$(out_has left-emptied):$(out_has left-remade):$(out_has "clear that first: $ROOT/left-just-now ($LEFT_MIB MiB, left by late-suite on ${file_changed_time%%T*})")" \
+      "122:0:0:1"
+
 # The run's own swap is most of it: what others left is not what to change.
 starved_run_root
-mkdir "$ROOT/left-large" || cannot_run "making the folder of the advice row"
+make_left_folder "$ROOT/left-large"
 journal_left large-suite "$RECORDED_LEFT_MIB" "$ROOT/left-large"
 rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
 check "a run starved by its own swap is told to do less at once, and no folder" \
@@ -2751,7 +2787,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=188
+EXPECTED_ROWS=189
 
 # ==============================================================================
 section "the count this table is documented as running"
