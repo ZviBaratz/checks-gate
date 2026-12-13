@@ -96,7 +96,8 @@ configurable, without any setting a caller could change from its own environment
 ## Documentation
 
 - [docs/guide.md](docs/guide.md): using and operating it — options, the journal, windows and
-  holds, the needs table, nesting, the fallback, and the known gaps.
+  holds, the needs table, nesting, the fallback, and the known gaps. "Other machines" is how the
+  laptop can show what a build server runs, and how to add one.
 - [docs/design.md](docs/design.md): why it is built this way.
 - [SECURITY.md](SECURITY.md): reporting a way around the gate.
 
@@ -105,6 +106,7 @@ configurable, without any setting a caller could change from its own environment
 ```bash
 bash scripts/test-checks.sh      # hermetic: stubs systemd-run and systemctl
 bash scripts/test-checks-format.sh   # hermetic: the files other programs read, and the labels
+bash scripts/test-checks-link.sh     # hermetic: the link to another machine, with a stand-in for ssh
 bash scripts/test-install.sh     # hermetic
 # Against the real user manager. Run it directly, never through checks:
 systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-systemd.sh

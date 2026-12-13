@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+#
+# bin/checks-link — the link to another machine: holds one ssh connection to it, and keeps
+# $XDG_RUNTIME_DIR/checks/machines/<name> saying what that machine runs and whether it answers. It
+# is that file's one writer. A program on the laptop reads the file and connects to nothing.
+# Run as the user service checks-link@<name>. Guide: docs/guide.md, "Other machines".
+#
+# The connection runs the machine's checks-report, by the forced command of the link's own key. Each
+# line the report sends is checked (lib/link-line.sh): a good one rewrites the file whole; a bad or
+# over-long one is dropped and the file stays as it was. The report sends a line at least once a
+# minute, so a connection silent for SILENCE_LIMIT_S is taken as hung and closed.
+#
+# When the connection ends, the file says `reachable: false`, and keeps the last values with their
+# time. The link tries again after FIRST_RETRY_S, then twice as long each time, up to
+# LONGEST_RETRY_S; a connection that gave a good line starts the count again. While the machine
+# answers, nothing on the laptop repeats by itself: the link only waits for the next line.
+#
+# Stopped, it closes the connection, which ends the report, and removes the file: with no link,
+# no file.
+#
+# Usage: checks-link NAME
+#   NAME  the machine's ssh name, as `ssh NAME` reaches it
+#
+# Exit: 0 stopped; 2 could not run (no XDG_RUNTIME_DIR, a missing module or tool, bash below 5.1,
+#       the folder could not be made); 64 usage.
+#
+# Settings: CHECKS_LINK_KEY, the key's path (default ~/.ssh/checks-link).
+# Test seams, honoured only when CHECKS_TEST_ROOT is an existing directory
+# (scripts/test-checks-link.sh): the folder moves under it, as for checks; CHECKS_TEST_SSH runs in
+# place of ssh; CHECKS_TEST_SLEEP in place of sleep; CHECKS_TEST_LINK_SILENCE_S in place of
+# SILENCE_LIMIT_S.
+
+set -uo pipefail
+
+readonly EXIT_STOPPED=0
+readonly EXIT_COULD_NOT_RUN=2
+readonly EXIT_USAGE=64
+readonly MINIMUM_BASH_MAJOR=5 MINIMUM_BASH_MINOR=1
+
+readonly FIRST_RETRY_S=15
+readonly LONGEST_RETRY_S=600
+# Two and a half times the report's longest quiet stretch, of one minute.
+readonly SILENCE_LIMIT_S=150
+# An ssh name: what `Host` in ssh_config can match, and nothing a path or an option could use.
+readonly MACHINE_NAME_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+# Of a status from `read -t`, above this is the time running out.
+readonly READ_TIMEOUT_STATUS_ABOVE=128
+
+if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
+      (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
+    printf 'checks-link: bash %s is older than %d.%d\n' "$BASH_VERSION" "$MINIMUM_BASH_MAJOR" \
+        "$MINIMUM_BASH_MINOR" >&2
+    exit "$EXIT_COULD_NOT_RUN"
+fi
+
+# say MESSAGE — one line on standard error, which the user service sends to the journal.
+say() { printf 'checks-link: %s\n' "$*" >&2; }
+
+if (( $# != 1 )) || [[ ! $1 =~ $MACHINE_NAME_PATTERN ]]; then
+    say "usage: checks-link NAME, an ssh name of letters, digits, '.', '_' and '-'"
+    exit "$EXIT_USAGE"
+fi
+readonly MACHINE_NAME=$1
+
+script_path=$(readlink -f -- "${BASH_SOURCE[0]}") || exit "$EXIT_COULD_NOT_RUN"
+readonly LIB_DIR="${script_path%/*}/../lib"
+# shellcheck source=SCRIPTDIR/../lib/link-line.sh
+source "$LIB_DIR/link-line.sh" || { say "cannot load $LIB_DIR/link-line.sh"; exit "$EXIT_COULD_NOT_RUN"; }
+
+ssh_command='ssh'
+sleep_command='sleep'
+silence_limit_s=$SILENCE_LIMIT_S
+if [[ ${CHECKS_TEST_ROOT-} == /* && -d ${CHECKS_TEST_ROOT-} ]]; then
+    runtime_dir="$CHECKS_TEST_ROOT/runtime/checks"
+    ssh_command=${CHECKS_TEST_SSH:-$ssh_command}
+    sleep_command=${CHECKS_TEST_SLEEP:-$sleep_command}
+    silence_limit_s=${CHECKS_TEST_LINK_SILENCE_S:-$silence_limit_s}
+elif [[ ${XDG_RUNTIME_DIR-} == /* ]]; then
+    runtime_dir="$XDG_RUNTIME_DIR/checks"
+else
+    say "XDG_RUNTIME_DIR is not an absolute path"
+    exit "$EXIT_COULD_NOT_RUN"
+fi
+readonly MACHINES_DIR="$runtime_dir/machines"
+readonly MACHINE_FILE="$MACHINES_DIR/$MACHINE_NAME"
+readonly KEY_PATH="${CHECKS_LINK_KEY:-$HOME/.ssh/checks-link}"
+# No password prompt and no host-key question: a service has no one to answer. ServerAlive lets
+# ssh itself end a connection whose packets stop, as after a suspend.
+readonly -a SSH_OPTIONS=(-T -o BatchMode=yes -o IdentitiesOnly=yes -i "$KEY_PATH"
+                         -o ConnectTimeout=20 -o ServerAliveInterval=60 -o ServerAliveCountMax=3)
+
+for tool in mv rm "$ssh_command" "$sleep_command"; do
+    command -v "$tool" >/dev/null || { say "$tool is required"; exit "$EXIT_COULD_NOT_RUN"; }
+done
+mkdir -p -- "$MACHINES_DIR" || { say "cannot make $MACHINES_DIR"; exit "$EXIT_COULD_NOT_RUN"; }
+
+# Bytes, not characters, whatever the locale: the line limit is in bytes.
+export LC_ALL=C
+
+ssh_pid=''
+from_report_fd=''
+to_report_fd=''
+waiter_pid=''
+
+# close_connection — ends the connection's ssh if it still runs, reaps it, and closes its pipe.
+close_connection() {
+    if [[ -n $ssh_pid ]]; then
+        kill -TERM "$ssh_pid" 2>/dev/null
+        wait "$ssh_pid" 2>/dev/null
+        ssh_pid=''
+    fi
+    if [[ -n $from_report_fd ]]; then
+        exec {from_report_fd}<&- {to_report_fd}>&-
+        from_report_fd='' to_report_fd=''
+    fi
+}
+
+# stop — the service is stopped: closes the connection, removes the file, and exits.
+stop() {
+    trap - TERM INT HUP
+    [[ -z $waiter_pid ]] || kill -TERM "$waiter_pid" 2>/dev/null
+    close_connection
+    rm -f -- "$MACHINE_FILE" "$MACHINES_DIR/.tmp-$$"
+    exit "$EXIT_STOPPED"
+}
+trap stop TERM INT HUP
+
+# write_state IS_REACHABLE — rewrites the file, saying so on standard error when it cannot.
+write_state() {
+    write_machine_file "$MACHINE_FILE" "$MACHINE_NAME" "$1" || say "cannot write $MACHINE_FILE"
+}
+
+# drop_rest_of_line — reads and discards up to the end of the line the last read cut short.
+# Succeeds when it reached the end of the line, fails when the connection ended first.
+drop_rest_of_line() {
+    local rest_of_line
+    while :; do
+        IFS= read -r -t "$silence_limit_s" -n "$LINK_LINE_MAX_BYTES" -u "$from_report_fd" rest_of_line || return 1
+        (( ${#rest_of_line} == LINK_LINE_MAX_BYTES )) || return 0
+    done
+}
+
+# hold_connection — opens the connection and takes its lines until it ends. Sets
+# connection_gave_a_line when at least one was good.
+hold_connection() {
+    local line read_status dropped_lines=0
+    connection_gave_a_line=''
+    # ssh's input is a pipe the link holds open and never writes. It is the report's input on the
+    # machine: when the link ends, killed included, the pipe closes, and the report ends with it.
+    coproc LINK_SSH { exec "$ssh_command" "${SSH_OPTIONS[@]}" -- "$MACHINE_NAME"; }
+    ssh_pid=$LINK_SSH_PID
+    # bash forgets a coprocess's descriptors once it ends, lines unread or not: keep copies.
+    local coprocess_output=${LINK_SSH[0]} coprocess_input=${LINK_SSH[1]}
+    exec {from_report_fd}<&"$coprocess_output" {to_report_fd}>&"$coprocess_input"
+    exec {coprocess_output}<&- {coprocess_input}>&-
+    while :; do
+        IFS= read -r -t "$silence_limit_s" -n "$LINK_LINE_MAX_BYTES" -u "$from_report_fd" line
+        read_status=$?
+        if (( read_status > READ_TIMEOUT_STATUS_ABOVE )); then
+            say "no line from $MACHINE_NAME in ${silence_limit_s} s: closing the connection"
+            break
+        fi
+        # A line cut short at the end of the connection is no line.
+        (( read_status == 0 )) || break
+        if (( ${#line} == LINK_LINE_MAX_BYTES )); then
+            dropped_lines=$((dropped_lines + 1))
+            drop_rest_of_line || break
+            continue
+        fi
+        if ! take_line "$line"; then
+            dropped_lines=$((dropped_lines + 1))
+            continue
+        fi
+        connection_gave_a_line=yes
+        write_state yes
+    done
+    close_connection
+    (( dropped_lines == 0 )) || say "dropped $dropped_lines line(s) from $MACHINE_NAME that failed the check"
+}
+
+retry_s=$FIRST_RETRY_S
+while :; do
+    hold_connection
+    write_state no
+    [[ -z $connection_gave_a_line ]] || retry_s=$FIRST_RETRY_S
+    say "the connection to $MACHINE_NAME ended: trying again in $retry_s s"
+    # In the background, so that a stop is handled at once and not after the wait.
+    "$sleep_command" "$retry_s" &
+    waiter_pid=$!
+    wait "$waiter_pid"
+    waiter_pid=''
+    retry_s=$(( retry_s * 2 ))
+    (( retry_s <= LONGEST_RETRY_S )) || retry_s=$LONGEST_RETRY_S
+done

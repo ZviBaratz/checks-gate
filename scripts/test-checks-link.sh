@@ -1,0 +1,419 @@
+#!/usr/bin/env bash
+#
+# scripts/test-checks-link.sh
+# ===========================
+#
+# State table for the link to another machine: bin/checks-report, which runs on the machine, and
+# bin/checks-link, which holds the connection and writes machines/<name> on the laptop. Guide:
+# docs/guide.md, "Other machines".
+#
+# HERMETIC. No connection is made: a stand-in for ssh plays each connection from a list, running
+# the real report in place where a row needs it, and a stand-in for sleep records each wait and
+# returns at once. Every row runs under a fresh CHECKS_TEST_ROOT, so the machines folder, the
+# report's /proc and its slot folder are files in the table's temporary directory.
+#
+# "Could not run" is exit 2, never a pass. The suite asserts its own row total.
+#
+# Requires: bash >= 5.1, cat, cut, getconf, grep, head, mkfifo, mktemp, paste, python3, sed, seq, stat,
+# tail, tr, wc. No sudo, no network.
+#
+# Usage: bash scripts/test-checks-link.sh
+
+set -uo pipefail
+
+REPOSITORY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+LINK_COMMAND="$REPOSITORY_DIR/bin/checks-link"
+REPORT_COMMAND="$REPOSITORY_DIR/bin/checks-report"
+GUIDE_PATH="$REPOSITORY_DIR/docs/guide.md"
+
+PASS=0; FAIL=0
+ok()    { printf '  \033[0;32m✓\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
+bad()   { printf '  \033[1;31m✗\033[0m %s\n' "$*"; FAIL=$((FAIL+1)); }
+# check NAME ACTUAL EXPECTED — one row: passes when ACTUAL is EXPECTED, byte for byte.
+check() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1 — expected '$3', got '$2'"; fi; }
+# cannot_run REASON — the table could not run: says why on stderr and exits 2.
+# Never called inside $(…), where the exit would end only the substitution.
+cannot_run() { printf '\033[1;31mCANNOT RUN\033[0m: %s\n' "$*" >&2; exit 2; }
+# section TITLE — prints a section heading.
+section() { printf '\n%s\n' "$1"; }
+
+readonly MINIMUM_BASH_MAJOR=5 MINIMUM_BASH_MINOR=1
+if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
+      (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
+    cannot_run "bash $BASH_VERSION is older than $MINIMUM_BASH_MAJOR.$MINIMUM_BASH_MINOR"
+fi
+for tool in cat cut getconf grep head mkfifo mktemp paste python3 sed seq stat tail tr wc; do
+    command -v "$tool" >/dev/null || cannot_run "$tool is required"
+done
+[[ -r $GUIDE_PATH ]] || cannot_run "$GUIDE_PATH cannot be read"
+
+while IFS= read -r seam_name; do unset "$seam_name"; done < <(compgen -v CHECKS_TEST_)
+unset CHECKS_LINK_KEY
+
+readonly MACHINE=testbox
+readonly REPORT_PERIOD_S=0.05
+readonly SILENCE_LIMIT_S=1
+readonly WAIT_FOR_POLL_S=0.05
+readonly WAIT_FOR_TIMEOUT_S=20
+# The design's measure: gone 2 s after the laptop's side was killed.
+readonly REPORT_GONE_WITHIN_S=2
+readonly OVER_LONG_LINE_BYTES=9000
+# The waits between connections, from the first failure to the eighth: they double up to ten minutes.
+readonly EXPECTED_RETRY_WAITS='15 30 60 120 240 480 600 600'
+readonly MADE_UP_TOKEN=madeup5token7
+# A line the report could send, with no job; and one with a job.
+readonly GOOD_LINE=$'format=1\tload1=0.50\tcpus=16\tmem_available_mib=30000\tslots_total=2\tload_limit=12\twaiting=0\taccepting=yes\trefuses_because='
+readonly GOOD_LINE_WITH_JOB=$'format=1\tload1=2.00\tcpus=16\tmem_available_mib=29000\tslots_total=2\tload_limit=12\twaiting=1\taccepting=yes\trefuses_because=\tjob=npm test|web|1700000000|checks|r-1'
+
+T="$(mktemp -d)" || cannot_run "mktemp"
+background_pids=()
+# cleanup_table — kills what a row left running, then removes the temp dir.
+cleanup_table() {
+    local background_pid
+    for background_pid in "${background_pids[@]}"; do
+        # A group that has ended is the usual case, not a fault.
+        kill -KILL -- "-$background_pid" 2>/dev/null
+    done
+    rm -rf -- "${T:?}"
+}
+trap cleanup_table EXIT
+
+# The stand-in for ssh. The Nth connection does what line N of $ROOT/connections says; past the
+# list, or with no list, it fails as ssh does when it cannot connect.
+#   lines FILE  sends FILE's lines, then the connection ends
+#   fifo        sends what the table writes to $ROOT/lines, until the table closes it
+#   report      runs the real report, as sshd would, with the connection's input
+#   silent      sends nothing and stays open
+readonly SSH_STAND_IN="$T/ssh"
+cat >"$SSH_STAND_IN" <<'STUB' || cannot_run "writing $SSH_STAND_IN"
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$CHECKS_TEST_ROOT/ssh-calls"
+connection_number=$(wc -l <"$CHECKS_TEST_ROOT/ssh-calls")
+behaviour=$(sed -n "${connection_number}p" "$CHECKS_TEST_ROOT/connections" 2>/dev/null)
+case $behaviour in
+    lines\ *) cat -- "${behaviour#lines }" ;;
+    fifo) cat -- "$CHECKS_TEST_ROOT/lines" ;;
+    report)
+        "$REPORT_UNDER_TEST" "$CHECKS_TEST_ROOT/slots" <&0 &
+        printf '%s\n' "$!" >"$CHECKS_TEST_ROOT/report-pid"
+        wait "$!" ;;
+    silent) exec sleep 1000 ;;
+    *) printf 'ssh: connect to host: Connection refused\n' >&2; exit 255 ;;
+esac
+STUB
+# The stand-in for sleep: records the wait, and stops the link once $ROOT/stop-after-waits waits
+# have been recorded. With $ROOT/hold-waits it waits until it is stopped, as a real wait would.
+readonly SLEEP_STAND_IN="$T/sleep"
+cat >"$SLEEP_STAND_IN" <<'STUB' || cannot_run "writing $SLEEP_STAND_IN"
+#!/usr/bin/env bash
+printf '%s\n' "$1" >>"$CHECKS_TEST_ROOT/waits"
+stop_after=$(cat "$CHECKS_TEST_ROOT/stop-after-waits" 2>/dev/null)
+if [[ -n $stop_after ]] && (( $(wc -l <"$CHECKS_TEST_ROOT/waits") >= stop_after )); then
+    kill -TERM "$PPID"
+fi
+[[ ! -e $CHECKS_TEST_ROOT/hold-waits ]] || exec sleep 1000
+exit 0
+STUB
+chmod +x "$SSH_STAND_IN" "$SLEEP_STAND_IN" || cannot_run "chmod the stand-ins"
+export REPORT_UNDER_TEST="$REPORT_COMMAND"
+
+# newroot — a fresh CHECKS_TEST_ROOT, exported as ROOT, with the stand-ins in force, a /proc of
+# plain files for the report (load 0.50, 16000 MiB available), an empty slot folder, and the
+# machine's file path in MACHINE_FILE.
+newroot() {
+    ROOT="$(mktemp -d "$T/root.XXXXXX")" || cannot_run "mktemp for a test root"
+    mkdir -p "$ROOT/proc" "$ROOT/slots" || cannot_run "making $ROOT"
+    printf '0.50 0.40 0.30 1/100 1\n' >"$ROOT/proc/loadavg" || cannot_run "writing loadavg"
+    printf 'MemTotal: 1 kB\nMemAvailable: %d kB\n' $(( 16000 * 1024 )) >"$ROOT/proc/meminfo" ||
+        cannot_run "writing meminfo"
+    export CHECKS_TEST_ROOT="$ROOT" CHECKS_TEST_SSH="$SSH_STAND_IN" CHECKS_TEST_SLEEP="$SLEEP_STAND_IN"
+    export CHECKS_TEST_LINK_SILENCE_S=$SILENCE_LIMIT_S CHECKS_TEST_PROC_DIR="$ROOT/proc"
+    export CHECKS_TEST_REPORT_PERIOD_S=$REPORT_PERIOD_S
+    unset CHECKS_TEST_REPORT_LOOKS
+    MACHINE_FILE="$ROOT/runtime/checks/machines/$MACHINE"
+}
+
+# connections BEHAVIOUR... — the stand-in's list of connections, one a line.
+connections() { printf '%s\n' "$@" >"$ROOT/connections" || cannot_run "writing the connections"; }
+
+# start_link [NAME] — starts the link in the background, in a process group of its own, and sets
+# link_pid.
+start_link() {
+    set -m
+    "$LINK_COMMAND" "${1:-$MACHINE}" </dev/null >"$ROOT/link_out" 2>&1 &
+    link_pid=$!
+    set +m
+    disown "$link_pid"
+    background_pids+=("$link_pid")
+}
+
+# wait_for WHAT COMMAND... — polls COMMAND until it succeeds; a table that waits in vain for WHAT
+# could not run.
+wait_for() {
+    local awaited=$1 deadline_s=$(( EPOCHSECONDS + WAIT_FOR_TIMEOUT_S ))
+    shift
+    until "$@" >/dev/null 2>&1; do
+        (( EPOCHSECONDS < deadline_s )) ||
+            cannot_run "no $awaited within $WAIT_FOR_TIMEOUT_S s; the link said: $(cat "$ROOT/link_out" 2>/dev/null)"
+        sleep "$WAIT_FOR_POLL_S"
+    done
+}
+
+# field EXPRESSION — prints EXPRESSION of the machine's file, parsed as JSON and named `f`, or
+# `not-json` when the file does not parse, or `no-file`. EXPRESSION is Python, and is only ever a
+# literal written in this table: the file's contents are data, never evaluated.
+field() {
+    python3 -I -c '
+import json, sys
+try:
+    f = json.load(open(sys.argv[1]))
+except FileNotFoundError:
+    print("no-file"); sys.exit()
+except ValueError:
+    print("not-json"); sys.exit()
+print(json.dumps(eval(sys.argv[2])))' "$MACHINE_FILE" "$1"
+}
+
+# file_says EXPRESSION VALUE — succeeds when EXPRESSION of the machine's file is VALUE.
+file_says() { [[ $(field "$1") == "$2" ]]; }
+# link_is_gone — succeeds when the link has ended.
+link_is_gone() { ! kill -0 "$link_pid" 2>/dev/null; }
+# stop_link — stops the link and waits until it is gone.
+stop_link() { kill -TERM "$link_pid" 2>/dev/null; wait_for "end of the link" link_is_gone; }
+# waits_recorded COUNT — succeeds when the stand-in for sleep has recorded COUNT waits.
+waits_recorded() { [[ -r $ROOT/waits ]] && (( $(wc -l <"$ROOT/waits") >= $1 )); }
+# report_pid_is_known — succeeds when the stand-in has started a report.
+report_pid_is_known() { [[ -s $ROOT/report-pid ]]; }
+
+# run_report LOOKS — runs the report for LOOKS looks on the root's /proc and slot folder, with its
+# input held open, and prints what it sent.
+run_report() {
+    local held_input_fifo="$ROOT/held-input"
+    mkfifo "$held_input_fifo"
+    CHECKS_TEST_REPORT_LOOKS=$1 "$REPORT_COMMAND" "$ROOT/slots" <>"$held_input_fifo"
+}
+
+# ==============================================================================
+section "the report, on the machine"
+
+newroot
+check "it sends one line when it starts, then one every six looks when nothing changes" \
+      "$(run_report 13 | wc -l)" 3
+
+newroot
+loadavg_fifo="$ROOT/proc/loadavg"
+rm -f "$loadavg_fifo" && mkfifo "$loadavg_fifo"
+{ for load in 0.50 0.50 0.75 0.75; do printf '%s 0 0 1/1 1\n' "$load" >"$loadavg_fifo"; done; } &
+report_lines=$(run_report 4 | grep -o 'load1=[0-9.]*' | paste -sd' ' -)
+wait
+check "it sends a line as soon as what it sees changes, and not again for the same" \
+      "$report_lines" "load1=0.50 load1=0.75"
+
+newroot
+check "it sends a line in the documented shape: format first, the machine's numbers, no job" \
+      "$(CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null | tr '\t' ' ')" \
+      "format=1 load1=0.50 cpus=$(getconf _NPROCESSORS_ONLN) mem_available_mib=16000 slots_total= load_limit= waiting= accepting= refuses_because="
+
+newroot
+"$REPORT_COMMAND" "$ROOT/slots" </dev/null >/dev/null & report_pid=$!
+background_pids+=("$report_pid")
+report_end=still-running
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$report_pid" 2>/dev/null || { wait "$report_pid"; report_end="ended $?"; break; }
+    sleep 0.1
+done
+check "it ends, status 0, at the end of its input: the end of the connection" "$report_end" "ended 0"
+
+newroot
+"$REPORT_COMMAND" "$ROOT/slots" </dev/null >&- 2>/dev/null
+check "it ends, status 1, when a line cannot be written" "$?" 1
+
+# A job of ours, live, with a token in its label; one with a plain label; a dead one.
+newroot
+own_start_time=$(cut -d' ' -f22 "/proc/$$/stat")
+mkdir -p "$ROOT/proc/$$" && cp "/proc/$$/stat" "$ROOT/proc/$$/stat"
+printf 'label=curl -u me:%s\nproject=web\nstarted_at=100\nsource=checks\nremote_run=r-1\n' "$MADE_UP_TOKEN" \
+    >"$ROOT/slots/$$-$own_start_time"
+printf 'label=cargo build\nproject=api\nstarted_at=90\nsource=builder\n' >"$ROOT/slots/1-1"
+report_line=$(CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null)
+check "a job whose label is not plain words goes with an empty label, and a dead slot is passed over" \
+      "$(grep -o 'job=[^	]*' <<<"$report_line")" "job=|web|100|checks|r-1"
+check "the token in that label is nowhere in the line" "$(grep -c -F "$MADE_UP_TOKEN" <<<"$report_line")" 0
+
+# admission_with LIMITS WAITING — prints accepting and refuses_because as the report sends them,
+# with the one live job above, load 0.50 and 16000 MiB available.
+admission_with() {
+    printf '%s\n' "$1" | tr ' ' '\n' >"$ROOT/slots/limits"
+    printf '%s\n' "$2" >"$ROOT/slots/waiting"
+    CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null |
+        grep -o 'waiting=[^	]*	accepting=[^	]*	refuses_because=[^	]*' | tr '\t' ' '
+}
+rm -f "$ROOT/slots/1-1"
+check "by suite-slot's limits it would take a check" \
+      "$(admission_with 'slots_total=2 load_limit=12 mem_floor_mib=2000' 3)" \
+      "waiting=3 accepting=yes refuses_because="
+check "every slot taken: it refuses, because of slots" \
+      "$(admission_with 'slots_total=1 load_limit=12 mem_floor_mib=2000' 0)" \
+      "waiting=0 accepting=no refuses_because=slots"
+check "the load at its limit: it refuses, because of load" \
+      "$(admission_with 'slots_total=2 load_limit=0.5 mem_floor_mib=2000' 0)" \
+      "waiting=0 accepting=no refuses_because=load"
+check "too little memory: it refuses, because of memory" \
+      "$(admission_with 'slots_total=2 load_limit=12 mem_floor_mib=20000' 0)" \
+      "waiting=0 accepting=no refuses_because=memory"
+check "with no limits published it does not guess" \
+      "$(admission_with 'slots_total=2' x)" "waiting= accepting= refuses_because="
+
+# ==============================================================================
+section "the link, on the laptop"
+
+newroot
+mkfifo "$ROOT/lines"
+connections fifo
+start_link
+exec {lines_fd}>"$ROOT/lines"
+whole_after_each_line=''
+previous_inode=''
+for load in 1.00 2.00 3.00; do
+    printf '%s\n' "${GOOD_LINE/load1=0.50/load1=$load}" >&"$lines_fd"
+    wait_for "load $load in the file" file_says 'f["load1"]' "$load"
+    inode=$(stat -c %i "$MACHINE_FILE")
+    [[ $inode != "$previous_inode" ]] || whole_after_each_line+=" written in place at $load"
+    previous_inode=$inode
+    whole_after_each_line+=$(field '"" if f["reachable"] and f["state_at"] == f["checked_at"] else " stale"' | tr -d '"')
+done
+check "after each line the file is whole and new, renamed into place, and says the machine answers" \
+      "$whole_after_each_line" ""
+check "no half-written file is left beside it" "$(ls -A "$ROOT/runtime/checks/machines")" "$MACHINE"
+
+printf '%s\n' "$GOOD_LINE_WITH_JOB" >&"$lines_fd"
+wait_for "the job in the file" file_says 'len(f["jobs"])' 1
+check "a job is an object with its five fields" "$(field 'f["jobs"][0]')" \
+      '{"label": "npm test", "project": "web", "started_at": 1700000000, "source": "checks", "remote_run": "r-1"}'
+check "accepting is true or false, and an empty value is null" \
+      "$(field '[f["accepting"], f["refuses_because"]]')" '[true, null]'
+
+bad_lines=(
+    "${GOOD_LINE/format=1/format=2}"
+    "${GOOD_LINE/	cpus=16/}	colour=red"
+    "${GOOD_LINE/cpus=16/cpus=16x}"
+    "${GOOD_LINE/load1=0.50/load1=99999}"
+    "${GOOD_LINE}	load1=0.60"
+    "${GOOD_LINE}	job=npm \"test|web|1|checks|"
+    "${GOOD_LINE}	job=npm test|web|1|checks"
+    "${GOOD_LINE}	job=npm test|web|1|nobody|"
+    "${GOOD_LINE}	job=curl -u me:$MADE_UP_TOKEN|web|1|checks|"
+    "no format at all"
+)
+# The check alone, on each: none may be taken, and what was kept stays as it was.
+(
+    # shellcheck source=SCRIPTDIR/../lib/link-line.sh
+    source "$REPOSITORY_DIR/lib/link-line.sh"
+    take_line "$GOOD_LINE_WITH_JOB" || printf 'the good line was refused; '
+    kept_before="${machine_values[*]}|$machine_jobs_json|$machine_state_at"
+    for bad_line in "${bad_lines[@]}"; do
+        ! take_line "$bad_line" || printf 'taken: %s; ' "$bad_line"
+    done
+    [[ "${machine_values[*]}|$machine_jobs_json|$machine_state_at" == "$kept_before" ]] ||
+        printf 'what was kept changed'
+) >"$ROOT/bad_lines_taken"
+check "each of ${#bad_lines[@]} bad lines fails the check, and leaves what was kept as it was" \
+      "$(cat "$ROOT/bad_lines_taken")" ""
+
+for bad_line in "${bad_lines[@]}"; do printf '%s\n' "$bad_line" >&"$lines_fd"; done
+printf '%s\n' "${GOOD_LINE/load1=0.50/load1=7.00}" >&"$lines_fd"
+wait_for "the good line after the bad ones" file_says 'f["load1"]' 7.0
+check "the token of a dropped line is nowhere in the file" "$(grep -c -F "$MADE_UP_TOKEN" "$MACHINE_FILE")" 0
+
+head -c "$OVER_LONG_LINE_BYTES" /dev/zero | tr '\0' 'x' >&"$lines_fd"
+printf '\n%s\n' "${GOOD_LINE/load1=0.50/load1=8.00}" >&"$lines_fd"
+wait_for "the good line after the over-long one" file_says 'f["load1"]' 8.0
+check "an over-long line is dropped, all of it, and the next line is read whole" \
+      "$(field 'f["load1"], f["reachable"]')" '[8.0, true]'
+
+state_before_end=$(field 'f["state_at"], f["load1"]')
+exec {lines_fd}>&-
+wait_for "reachable false" file_says 'f["reachable"]' false
+check "the end of the connection sets reachable to false, and keeps the last values with their time" \
+      "$(field 'f["state_at"], f["load1"]')" "$state_before_end"
+check "the bad and the over-long lines are counted, in the service's journal" \
+      "$(grep -c -F "dropped $(( ${#bad_lines[@]} + 1 )) line(s)" "$ROOT/link_out")" 1
+stop_link
+check "stopped, the link removes the file: with no link, no file" "$(field 'f')" '"no-file"'
+
+newroot
+: >"$ROOT/hold-waits"
+start_link
+wait_for "the first wait" waits_recorded 1
+check "a machine that never answered: the file says so, with no values" \
+      "$(field '[f["reachable"], f["state_at"], f["load1"], f["jobs"]]')" '[false, null, null, []]'
+stop_link
+
+newroot
+printf '8\n' >"$ROOT/stop-after-waits"
+start_link
+wait_for "eight waits" waits_recorded 8
+wait_for "end of the link" link_is_gone
+check "a machine away: the waits between tries double, from 15 s up to 10 minutes" \
+      "$(paste -sd' ' "$ROOT/waits")" "$EXPECTED_RETRY_WAITS"
+check "each try is one ssh, by the machine's name, with its own key and no prompt" \
+      "$(tail -n 1 "$ROOT/ssh-calls")" \
+      "-T -o BatchMode=yes -o IdentitiesOnly=yes -i $HOME/.ssh/checks-link -o ConnectTimeout=20 -o ServerAliveInterval=60 -o ServerAliveCountMax=3 -- $MACHINE"
+
+newroot
+printf '%s\n' "$GOOD_LINE" >"$ROOT/one-line"
+connections fail fail "lines $ROOT/one-line" fail
+printf '4\n' >"$ROOT/stop-after-waits"
+start_link
+wait_for "four waits" waits_recorded 4
+wait_for "end of the link" link_is_gone
+check "a connection that gave a good line starts the waits again from 15 s" \
+      "$(paste -sd' ' "$ROOT/waits")" "15 30 15 30"
+
+newroot
+connections silent
+printf '1\n' >"$ROOT/stop-after-waits"
+start_link
+wait_for "the wait after the silent connection" waits_recorded 1
+wait_for "end of the link" link_is_gone
+check "a connection silent for the limit is closed as hung" \
+      "$(grep -c "no line from $MACHINE in ${SILENCE_LIMIT_S} s" "$ROOT/link_out")" 1
+
+# From end to end, with the real report on the other side of the stand-in.
+newroot
+connections report
+start_link
+wait_for "a report" report_pid_is_known
+report_pid=$(cat "$ROOT/report-pid")
+wait_for "the report's line in the file" file_says 'f["mem_available_mib"]' 16000
+check "the report's line reaches the file" "$(field 'f["load1"], f["reachable"], f["jobs"]')" '[0.5, true, []]'
+kill -KILL "$link_pid"
+report_left=alive
+for _ in $(seq 1 $(( REPORT_GONE_WITHIN_S * 10 ))); do
+    kill -0 "$report_pid" 2>/dev/null || { report_left=gone; break; }
+    sleep 0.1
+done
+check "the report ends with its connection: gone within ${REPORT_GONE_WITHIN_S} s of the link being killed" \
+      "$report_left" gone
+
+newroot
+check "a name that is not an ssh name is refused, status 64" \
+      "$("$LINK_COMMAND" -oProxyCommand=x 2>/dev/null; printf '%s' "$?")|$("$LINK_COMMAND" ../x 2>/dev/null; printf '%s' "$?")" \
+      "64|64"
+
+# --- the row total ------------------------------------------------------------
+# The total catches a row that VANISHED: every row that still ran would pass in silence and the
+# suite would print a green total.
+EXPECTED_ROWS=31
+
+check "docs/guide.md says $EXPECTED_ROWS rows" \
+      "$(grep -c -F "**\`scripts/test-checks-link.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1
+
+if (( PASS + FAIL != EXPECTED_ROWS )); then
+    printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \
+        "$EXPECTED_ROWS" "$((PASS + FAIL))"
+    FAIL=$((FAIL + 1))
+fi
+
+printf '\n=== %d passed, %d failed ===\n' "$PASS" "$FAIL"
+(( FAIL == 0 )) || exit 1

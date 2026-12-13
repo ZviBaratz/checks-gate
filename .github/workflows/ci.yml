@@ -109,6 +109,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/test-checks-format.sh
 
+      - name: Run the state table of the link to another machine
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-checks-link.sh
+
       - name: Run the installer's state table
         if: ${{ !cancelled() }}
         run: bash scripts/test-install.sh

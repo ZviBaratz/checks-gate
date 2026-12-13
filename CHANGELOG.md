@@ -12,6 +12,12 @@ All notable changes to this project are documented here. The format follows
   waits: the guide's "Reading the gate's state". A ticket has two new keys: `format=1`, and
   `waits_on`, which is `turn`, `run`, `memory`, `window` or `unknown`. Everything that read a ticket
   before still can.
+- **The link to another machine:** `checks-link@<name>`, a user service, holds one ssh connection to a
+  machine such as a build server and keeps `$XDG_RUNTIME_DIR/checks/machines/<name>` saying what that
+  machine runs and whether it answers. On the machine, `checks-report` runs while the connection is open
+  and ends with it. Each line is checked before it is written; the link retries a machine that is away,
+  more slowly each time, up to once in 10 minutes. The guide's "Other machines" says how to add one.
+  Nothing is turned on until you do.
 - **A label looks past `timeout`, `systemd-run`, `bash` and `python -m`** to the command they start,
   as it did past `env`: `timeout 600 npm test` is `npm test`. When `checks` cannot tell for certain,
   the label is the wrapper's own name. A command's need is looked up as before.
