@@ -21,23 +21,41 @@ All notable changes to this project are documented here. The format follows
 - **A label looks past `timeout`, `systemd-run`, `bash` and `python -m`** to the command they start,
   as it did past `env`: `timeout 600 npm test` is `npm test`. When `checks` cannot tell for certain,
   the label is the wrapper's own name. A command's need is looked up as before.
-- **A heavy run starved of memory is stopped, with exit status 122,** instead of crawling until the
-  two-hour run limit with every other call waiting behind it (#14). It is starved when, for ten
-  minutes in a row, `checks.slice` is at its `MemoryHigh` with its `MemorySwapMax` used up, and the
-  run is stalled on memory for at least 3% of the last minute. A `checks:` line gives the
-  readings and what to change, and the journal has a new event, `starved`. Where swap is missing,
-  or full before the slice's allowance is used, a starved run is not told apart.
-- **The journal's `detail` says how long a run starved:** `starved_s=N`, its longest stretch, on
-  the end event of any run that did.
 - **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
   likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
   `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
   every later run has that much less, until they are deleted. `checks` deletes nothing.
 - **A run stopped as starved by what ended runs left is told which folders:** the largest three that
   the journal records and that still hold a file from then.
+- **`--status` says what the budget counts and how many slots are held.** For a head of the queue
+  it also says how long ago it first waited on memory or on the budget, how many calls are behind
+  it, and whether a call that fits may still pass it.
+- **A ticket has a new key, `head_waits_since`,** and the journal's `detail` has `beside=N` and
+  `passed_head=1`. The journal's columns are as they were. The runtime directory has two new lock
+  files, `slot-2.lock` and `admission.lock`.
 
 ### Changed
 
+- **Up to two heavy runs are live at once, where there was one.** A second run starts beside a live
+  one when both fit a budget of 6144 MiB, each live run counted at the larger of its need and its
+  scope's `memory.peak` so far. A run that needs more than the budget runs alone, as does an
+  `--exclusive` run, and nothing starts beside a run that cannot be counted: one in place, or one
+  whose peak cannot be read. The slice's limits are unchanged, and bound the two runs together.
+- **A call that fits may start ahead of the head of the queue,** while the head could not start:
+  for 10 minutes from the head's first wait on memory or on the budget. A head behind two live runs
+  has not begun them. After them nothing passes it. An `--exclusive` head is never passed. Calls
+  that pass do not go in their order of arrival among themselves.
+- **Of two starved runs the one admitted later is stopped first.** The earlier one's time towards
+  its stop does not count while the later one is stalled too.
+- **A run stopped as starved is told when a run still live beside it holds most of the swap,** and
+  to rerun once that run has ended, where it was told that ended runs had left it.
+- **A run killed at the slice's ceiling beside another run is told that the ceiling is for the
+  two,** and that the kernel kills the largest process in the slice, in whichever run it is.
+- **What a run left in memory leaves out what the other live run holds,** and goes unsaid when
+  another heavy run's end was journaled while it ran.
+- **A slice that holds a run no record explains is read scope by scope,** and the waiter's line names
+  the scope. A lock that cannot be used reads `a slot's lock cannot be used` or `the admission lock
+  cannot be used`.
 - **A label leaves out a second word that has a digit or a `:` in it,** as a token or a
   `user:password` has: `make e2e` is now `make`. It also leaves out the second word of `echo` and `printf`, and a first
   word that is an assignment or a whole command line.
@@ -47,6 +65,27 @@ All notable changes to this project are documented here. The format follows
 - **The argument of an `env` option that `checks` does not know no longer reaches the label.**
 - **A call interrupted as its run was about to start is journaled before its run record goes,** as
   every other run is.
+- **A `starved` line's `detail` holds `memory.high=` and `memory.swap.max=` once,** as read when the
+  run was stopped. On a slice with the wrong limits they were there twice.
+- **The docs give the lowest pressure read once a starved run had stalled as it was:** 6.02, so the
+  3% that counts as stalled is half of it. They also say that a stall from outside the slice
+  counts, and that one that has ended counts for up to three and a half minutes more.
+
+## 0.2.0 - 2026-12-13
+
+### Added
+
+- **A heavy run starved of memory is stopped, with exit status 122,** instead of crawling until the
+  two-hour run limit with every other call waiting behind it (#14). It is starved when, for ten
+  minutes in a row, `checks.slice` is at its `MemoryHigh` with its `MemorySwapMax` used up, and the
+  run is stalled on memory for at least 3% of the last minute. A `checks:` line gives the
+  readings and what to change, and the journal has a new event, `starved`. Where swap is missing,
+  or full before the slice's allowance is used, a starved run is not told apart.
+- **The journal's `detail` says how long a run starved:** `starved_s=N`, its longest stretch, on
+  the end event of any run that did.
+
+### Fixed
+
 - **The docs no longer say that running out of swap ends in a kill.** Between `MemoryHigh` and
   `MemoryMax` the kernel throttles a run and leaves it alive.
 

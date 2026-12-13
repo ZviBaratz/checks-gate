@@ -20,9 +20,9 @@ belong to one user: another user's calls have their own.
   (`CPUWeight=20`, `MemoryHigh=6G`, `MemoryMax=8G`, `MemorySwapMax=2G`). The run reads its own
   cgroup and the slice's limits back from the kernel's files, and the journal says
   `contained=yes` only when both are what they should be.
-- **The slot outlives the gate.** A run is admitted only when no earlier run is alive, and two
-  things say so: the run records, and the slice's own `populated` state. A `checks` killed with
-  SIGKILL does not free the machine while the command it started still runs.
+- **A slot outlives the gate.** A run is admitted only when the runs still alive leave room for
+  it, and two things say what is alive: the run records, and the slice's own `populated` state. A
+  `checks` killed with SIGKILL does not free the machine while the command it started still runs.
 - **A command is never run twice.** When no scope can be made, the command runs once, in place,
   uncontained, and the journal and the caller are told.
 - **A run starved of memory does not hold the queue.** At the slice's memory and swap limits the
@@ -31,9 +31,13 @@ belong to one user: another user's calls have their own.
 
 ## How a call is admitted
 
-- **A queue, first come first served.** An `--exclusive` call (a measurement that wants the
-  machine to itself) goes ahead of heavy ones.
-- **One run at a time.**
+- **A queue, in order of arrival,** but for the two exceptions below. An `--exclusive` call (a
+  measurement that wants the machine to itself) goes ahead of heavy ones.
+- **Two runs at a time, within a memory budget.** A second run starts beside a live one when
+  both fit 6144 MiB, each live run counted at its need or at what it has used so far, whichever
+  is more. A run that needs more, and an `--exclusive` one, runs alone.
+- **A call that fits may pass a head that cannot start,** for ten minutes from the head's first
+  wait on memory or on the budget. After that nothing passes it.
 - **Live free memory.** MemAvailable must be at least 2048 MiB plus the command's need:
   `--needs-mib`, else a row of the needs table, else 1536 MiB.
 - **Windows and holds.** A workflow can register files that mean "I have the machine"; while one
@@ -90,7 +94,7 @@ the slice starts with the first run's scope. `./install.sh --remove` takes the l
 ## Status
 
 0.1.0 is the gate as it was built and run on one machine. Its limits, the memory floor and the
-needs table are that machine's, written as constants. 0.2.0 is planned to make them
+needs table are that machine's, written as constants. A later version is planned to make them
 configurable, without any setting a caller could change from its own environment.
 
 ## Documentation

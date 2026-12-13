@@ -2,8 +2,9 @@
 # ====================
 # The cgroup every heavy run of `checks` (bin/checks) runs in: each run is a
 # transient scope in this slice, made by `systemd-run --user --scope
-# --slice=checks.slice`, and one run at a time is admitted. A USER unit, linked to
-# ~/.config/systemd/user/ by install.sh and loaded by the daemon-reload it runs.
+# --slice=checks.slice`, and at most two runs at a time are admitted. A USER
+# unit, linked to ~/.config/systemd/user/ by install.sh and loaded by the
+# daemon-reload it runs.
 # Nothing enables or starts it: the first run's scope starts it.
 #
 # A top-level slice of the user manager, beside app.slice (desktop apps, and

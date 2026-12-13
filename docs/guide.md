@@ -10,8 +10,9 @@ and how it is tested. The reasoning behind each choice is in [design.md](design.
 the memory: test suites, `pre-commit run --all-files`, linters, builds. Each call:
 
 1. takes a ticket in one queue, shared by every shell and project of the user;
-2. waits until no registered window or hold blocks it, it is next in the queue, no earlier run
-   is still alive, and `MemAvailable` is at least a floor plus the command's need;
+2. waits until no registered window or hold blocks it, it is next in the queue or may pass the
+   call that is, there is room for it beside the runs still alive, and `MemAvailable` is at least
+   a floor plus the command's need;
 3. runs the command in a transient systemd scope in `checks.slice`, which gives it a low CPU
    weight and a memory ceiling;
 4. checks from the kernel's own files that the command ran where it was meant to, and journals
@@ -32,7 +33,7 @@ What it does not do:
   a reboot except the journal.
 - **It learns nothing from past runs.** A command's need comes from the call, a table, or a
   default.
-- **It runs one heavy command at a time, for one user, on one machine.** The queue lives in the
+- **It runs at most two heavy commands at a time, for one user, on one machine.** The queue lives in the
   user's runtime directory and the slice in the user's own systemd manager, so another user's
   calls have a queue and a slice of their own.
 
@@ -131,7 +132,7 @@ checks --status
 
   Each line names what blocks it (a hold, a window, the call ahead, the live run, memory) and
   for how long. A waiter polls every 10 s.
-- **A waiter holds no lock.** Only the admitted call holds the slot.
+- **A waiter holds no lock.** Only an admitted call holds a slot.
 - **A call moved to the background keeps its place.** The ticket belongs to the `checks`
   process, not to the terminal. A shell, or an agent's shell tool, that moves a long call to the
   background does not lose its turn.
@@ -182,6 +183,35 @@ checks --status
   journal's `contained` column says which kind each run was.
 - **Inside a heavy run it is refused with 64.** It would measure the throttle.
 
+### Two runs at once
+
+Up to two heavy runs are live together, when both fit a memory budget of 6144 MiB: the line at
+which `checks.slice` starts to throttle what is in it.
+
+- **A live run counts at its need, or at what it has used so far when that is more.** That is its
+  scope's `memory.peak`. Most calls state no need, and the default of 1536 MiB does not see a suite
+  that grows to 4 GiB. Its peak does.
+- **A second run starts when the two together are within the budget.** With nothing live any run
+  starts, whatever its need: a run that needs more than the budget runs alone.
+- **Nothing starts beside a run that cannot be counted:** a run in place, a run whose `memory.peak`
+  cannot be read, or an `--exclusive` run. An `--exclusive` call still waits until nothing is live.
+- **A call that fits may go past the head of the queue,** when the head could not start now. That
+  holds for 10 minutes from the head's first wait on memory or on the budget: the two waits a
+  smaller call does not share. A head behind two live runs has not begun them, since nothing could
+  pass it then. After them nothing passes it, and the calls behind it wait their turn. An
+  `--exclusive` head is never passed.
+- **Calls that go past the head do not go in their order of arrival.** Each decides for itself at
+  its own poll, so of two that fit, the one whose poll comes first starts first.
+- **`--needs-mib` is what keeps two large runs apart from their start.** Claim what the run uses. A
+  claim that is too large makes the run wait for a quiet slice. One that is too small lets a second
+  run start beside it before its real use shows.
+
+A call that does not fit says so:
+
+```
+checks: cargo test — waiting: live run: heavy 'pre-commit run', pid 41210, for 3m, scope checks-41187-912345.scope; no room beside it for this run's need of 3000 MiB in the budget of 6144 MiB (3410 MiB counted)
+```
+
 ## Exit status
 
 | Status | Meaning | What the caller does |
@@ -213,8 +243,10 @@ heavy run.
 verdict:
 
 - **an OOM kill counted in the slice's `memory.events`:** killed at the 8G ceiling, journaled
-  `oom-kill`. For an exclusive run the count is `app.slice`'s, shared with every application,
-  and the line says so;
+  `oom-kill`. The ceiling is for the two runs together, and the kernel kills the largest process
+  in the slice: either run may be the one killed, also the one that did not grow. A run killed
+  beside another is told so. For an exclusive run the count is `app.slice`'s, shared with every
+  application, and the line says so;
 - **no OOM kill counted:** the line points at `journalctl -u systemd-oomd`, which kills with
   SIGKILL without counting one.
 
@@ -227,14 +259,24 @@ The line gives the readings:
 checks: cargo test — stopped: starved of memory for 10m at the limits of checks.slice (memory 6144 of 6144 MiB; swap 2047 of 2048 MiB, 1228 of it this run's own; stalled 12.88% of the last minute); rerun as it is, it would likely starve again: give it less to do at once, such as fewer parallel jobs
 ```
 
-- **When most of the swap is not the run's own,** the line says so instead: runs that have ended left
-  it there, for example as files in a `/tmp` held in memory. A smaller run would starve too, until
-  those files are gone. It names up to three folders that the journal says such runs left and that
-  still hold a file from then, the largest first. A folder emptied since, or removed and made again,
-  is not named: clearing it would free nothing.
+- **When most of the swap is not the run's own,** the line says so instead, and whose it is:
+  - **a run still live beside it** holds at least as much of the rest as ended runs left. The line
+    gives that run's share and says to rerun once it has ended. It does not say the run would
+    starve again;
+  - **runs that have ended** left most of the rest, for example as files in a `/tmp` held in
+    memory. A smaller run would starve too, until those files are gone. The line names up to three
+    folders that the journal says such runs left and that still hold a file from then, the largest
+    first. A folder emptied since, or removed and made again, is not named: clearing it would free
+    nothing;
+  - **the other run's share cannot be read:** the line blames nobody, and says to rerun once that
+    run has ended.
 - **A higher `--needs-mib` does not help.** It changes when a run is admitted, not how much it may
   use.
 - **Only heavy runs in a scope are watched.**
+- **Of two starved runs the one admitted later is stopped first.** While the later one is stalled
+  too, the earlier one's time towards its stop does not count: it is held, and goes on once the
+  later run is stopped or gets on. A later run whose `checks` was killed spares nothing, since
+  nobody would stop it.
 
 **128 + N:** while waiting, the ticket is removed; while running, the run is stopped. Both are
 journaled `interrupted`. No other signal is trapped. One that ends a waiter, SIGQUIT for
@@ -273,9 +315,11 @@ stale. It prints five sections, for example:
 ```
 live runs
   heavy 'pre-commit run', pid 41210, for 3m, scope checks-41187-912345.scope, needs 1536 MiB
+  budget: 3410 of 6144 MiB counted, 1 of 2 slots held
 
 queue, in admission order
-  1. heavy 'cargo test', pid 41355, needs 3000 MiB, waiting: live run: heavy 'pre-commit run', pid 41210, scope checks-41187-912345.scope (for 2m)
+  1. heavy 'cargo test', pid 41355, needs 3000 MiB, waiting: live run: heavy 'pre-commit run', pid 41210, scope checks-41187-912345.scope; no room beside it for this run's need of 3000 MiB in the budget of 6144 MiB (for 2m)
+  the head first waited on memory or the budget 2m ago, with 0 behind it; a call that fits may pass it for another 8m
 
 windows and holds
   no windows registered
@@ -293,6 +337,11 @@ memory
 
 - **A run whose `checks` was killed** reads `its checks is gone`. A slice populated by a run no
   record explains is named too.
+- **`budget:`** says what the live runs count for and how many of the two slots they hold, or that
+  one of them cannot be counted, so that nothing starts beside it. It is absent when nothing is live.
+- **`the head first waited`** is printed for a head that has waited on memory or on the budget:
+  how long ago it first did, how many calls are behind it, and for how long a call that fits may
+  still pass it. A head that has only waited for a slot has no such line.
 - **A ticket nobody has touched for 60 s** is marked `stalled`: its owner is stopped or starved,
   and the queue passes over it without removing it.
 - **A registered directory that is gone** is named under windows and holds.
@@ -326,7 +375,7 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
 | `run_s` | seconds run, counted poll by poll |
 | `peak_mib` | the scope's `memory.peak`, page cache included; empty when unknown |
 | `leftovers` | how many processes were stopped after the command returned |
-| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB. The path is last, as it may hold spaces |
+| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did; `beside=N`, how many other runs were live when it started or when it ended, whichever is more, when any were; `passed_head=1` when it started ahead of the head of the queue; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB. The path is last, as it may hold spaces |
 
 - **Events:** `started`, `ended`, `gave-up`, `interrupted`, `nested`, `stale-admission`,
   `run-limit`, `starved`, `oom-kill`.
@@ -335,7 +384,8 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
   stopped at once.
 - **A `starved` line's `detail`** also holds what was read when the run was stopped: the slice's
   `memory.current`, `memory.high`, `memory.swap.current` and `memory.swap.max`, how much of that
-  swap was the run's own (`run_swap`), and the run's `full_avg60`.
+  swap was the run's own (`run_swap`), and the run's `full_avg60`. With `limits-mismatch`, the slice's
+  other two limits come first, as found when the run started; each limit is there once.
 - **A `checks` killed with SIGKILL journals nothing.** Its run record is removed once stale.
 - **`contained`** takes one of these values:
   - `yes`: in `checks.slice`, with the limits `checks` expects;
@@ -385,12 +435,13 @@ This section is version 1 of the format. What it does not name may change withou
 | `reason` | why it waits, as a sentence for people. Empty until the gate has looked once |
 | `waits_on` | the same as one word, for a program: see below |
 | `since` | when the present reason began, in seconds since 1970. It starts again whenever the reason changes, and that is whenever another call becomes the next one |
+| `head_waits_since` | when the call, at the head of the queue, first waited on `memory`, or on `run` with a slot free and no room in the budget, in seconds since 1970. Empty until then, also for a head behind two live runs. It never starts again |
 
 | `waits_on` | The call waits because |
 |---|---|
 | `window` | a registered window or hold blocks every call |
 | `turn` | another call goes first |
-| `run` | an earlier run is still alive |
+| `run` | an earlier run is still alive, and there is no room beside it |
 | `memory` | too little memory is available |
 | `unknown` | the gate has not looked yet, or cannot use its own lock |
 
@@ -398,10 +449,15 @@ This section is version 1 of the format. What it does not name may change withou
   something is in the way, that counts as being in the way, and `reason` says so.
 - **The order of the queue:** `exclusive` calls first, then the earliest `<arrival>`, then the lowest
   pid. A file not touched for 60 s is passed over: its owner is stopped, starved or gone.
+- **A call behind the first in that order may start before it,** while the first is `heavy`, waits on
+  `run` or `memory` and could not start: for 600 s from its `head_waits_since`. Such a call's own
+  `waits_on` names what stops it, and is `turn` only once that time is over.
+- **A ticket with no `head_waits_since`** was written by an earlier `checks`. Read it as empty: no
+  call passes it.
 - **A ticket can outlive its call** when `checks` was killed, until a later call removes it. The call
   is gone when no process has that `pid` with that `start_time`.
-- **A ticket with no `format`** was written by `checks` 0.1.0. Its other keys mean the same. It has no
-  `waits_on`, so read that as `unknown`.
+- **A ticket with no `format`** was written by `checks` 0.2.0 or earlier. Its other keys mean the same.
+  It has no `waits_on`, so read that as `unknown`.
 
 ### A run
 
@@ -423,6 +479,7 @@ This section is version 1 of the format. What it does not name may change withou
 - **A run can outlive its `checks`,** when that was killed: `outer_pid` is gone, the run goes on, and
   the queue waits for it. **A file can outlive its run** then too, until a later call removes it.
 - **A run with no `child_pid` yet is starting,** as long as its `outer_pid` lives.
+- **Two `heavy` runs can be alive at once.** An `exclusive` run is alive alone.
 - **A `checks` call inside a run has no file:** it is part of that run.
 - **A call is in neither folder for a moment,** between leaving the queue and starting to run.
 
@@ -637,8 +694,8 @@ window /home/me/work/plan/window.lock
 
 ### Replacing a script's own queue
 
-A second queue beside `checks` admits a second heavy run, which is what the one slot exists to
-prevent. Make such a script a shim:
+A second queue beside `checks` admits runs that the budget does not count, which is what the one
+queue exists to prevent. Make such a script a shim:
 
 ```bash
 exec checks [options] -- "$@"
@@ -687,15 +744,37 @@ exec checks [options] -- "$@"
 ## Limits and known gaps
 
 - **Opt-in, not enforcement.** A caller that does not use `checks` is not gated.
-- **One slot.** A holder exemption for windows, opening and closing windows through `checks`, and
-  a per-call load cap are not built.
+- **Two slots and one budget, for every machine.** The budget of 6144 MiB and the 10 minutes of
+  passing are constants in `lib/config.sh`, not settings. A holder exemption for windows, opening
+  and closing windows through `checks`, and a per-call load cap are not built.
+- **Two runs that both grow after they start can pass the budget together.** A live run is counted
+  at its peak so far, which says nothing of what it will use. The two then share the slice's 6G and
+  8G as one run does: the slice throttles them, and one that starves is stopped.
+- **A peak never goes down, and it includes page cache.** A run that used 5 GiB for a minute counts
+  5 GiB until it ends, so a call may wait for room that the kernel would have given.
+- **A peak leaves out swap.** A run counts for what it held in RAM at most, and may hold up to the
+  slice's 2G of swap more than it counts for.
+- **Two calls can be admitted on the same free memory.** `MemAvailable` does not show what a run
+  just admitted is about to use. With 3600 MiB available two default calls can both start, where
+  one needs 3584 and the two together 5120. Each start had 2048 MiB plus its need available, as
+  the rule says; with one run at a time the second would have waited for the first.
+- **Either of two runs may be OOM-killed.** At the slice's 8G the kernel kills the largest process
+  in it, which need not be in the run that grew.
+- **A head that is passed waits longer.** Calls that fit start ahead of it for 10 minutes, and it
+  then waits for those runs too.
+- **Two live runs share the slice's OOM kill count.** A run that ends with 137 for another reason
+  while the other is OOM-killed is journaled `oom-kill` too.
+- **What a run left in memory goes unsaid when another heavy run's end was journaled while it
+  ran,** since what was left may be either's, and beside a run whose scope cannot be read. A run
+  whose `checks` was killed journals no end: what it left is then counted as left by the run
+  that outlived it.
 - **Children started through the service manager leave the scope.** A suite's child started with
   `systemd-run --user` or by D-Bus activation runs outside the run's scope: neither contained nor
   stopped with it. A `checks` call from such a child is not inside the admitted scope. It reads
   `CHECKS_ADMITTED` as stale, queues behind the run it is part of, and gives up at 75 after the
   hour.
 - **A caller can step around the queue through its environment.**
-  - A private `XDG_RUNTIME_DIR` gives a call a queue and a slot of its own.
+  - A private `XDG_RUNTIME_DIR` gives a call a queue and slots of its own.
   - A private `XDG_CONFIG_HOME`, or `HOME`, gives it an empty window registry.
   - `CHECKS_TEST_ROOT` naming any existing absolute directory does both, and turns on the other
     `CHECKS_TEST_*` test seams, including the one that replaces `/proc/meminfo`.
@@ -712,12 +791,12 @@ exec checks [options] -- "$@"
     can). The command runs at once, in place and uncontained, with no ticket and no memory floor,
     and is journaled only as `nested`. The check stops an admission inherited by accident, not
     one set on purpose.
-  - Taking the directories from the account is planned for v0.2.0. The seams and the hand-set
-    admission have no fix yet.
+  - Taking the directories from the account is planned for a later version. The seams and the
+    hand-set admission have no fix yet.
 - **An unknown command admitted at 3.5 GiB can grow to the slice's 8G plus 2G of swap** before it
   is killed. Only one that starves on the way is stopped sooner.
 - **A starved run is not told apart where swap is missing,** or fills before the slice has used its
-  2G. It holds the slot until the run limit.
+  2G. It holds its slot until the run limit.
 - **Only a heavy run in a scope is stopped as starved.** An exclusive run has no limits to starve
   at, and a run in place has no cgroup to read. A starving run whose `checks` was killed is
   bounded only by systemd, at the run limit plus 300 s.
@@ -733,7 +812,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (189 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (257 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 
@@ -749,10 +828,11 @@ processes, with stubs for `systemd-run` and `systemctl`. The stub models both ca
   running in place (the floor, the slot, both witnesses, giving up, signals, timers and
   descriptors, the run limit, leftovers); running in a scope (nesting, never rerunning, the
   placement check, leftovers, OOM kills); a run starved of memory; what a run leaves in memory;
-  `--status`; and a row that
+  two runs at once (the slots, the budget, what cannot be counted, the locks, passing the head, the
+  later of two starved runs, what a run left beside another); `--status`; and a row that
   fails when the sentence above does not name the table's total.
 
-**The real check, `scripts/test-checks-systemd.sh` (12 rows), runs against the user manager and
+**The real check, `scripts/test-checks-systemd.sh` (13 rows), runs against the user manager and
 the kernel's files.** Run it directly, never through `checks`: inside a run it would find
 `checks.slice` populated by the run it is part of, and its calls would wait on that run.
 
@@ -761,7 +841,8 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 ```
 
 - **It checks:** the slice loaded from its file; a heavy run placed in `checks.slice` with its
-  limits proved, and an exclusive one in `app.slice`; the four limits read back; arguments byte
+  limits proved, and an exclusive one in `app.slice`; the four limits read back; two heavy runs
+  live at once, each in a scope of its own; arguments byte
   for byte; the caller's signal dispositions; a stop ending a child that ignores SIGTERM; a
   leftover stopped and counted; a file left in `/dev/shm` measured and its folder named; a real
   OOM kill journaled `oom-kill`; and a slice with no unit
@@ -777,7 +858,7 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-checks-format.sh`** (66 rows, hermetic) is the table for
+**`scripts/test-checks-format.sh`** (71 rows, hermetic) is the table for
 [what other programs read](#reading-the-gates-state): every documented key in files the gate and the
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear
 nowhere.
@@ -791,5 +872,5 @@ only bad lines, or a line that never ends.
 
 - **Each table asserts its own row total.** "Could not run" is exit 2, never a pass.
 - **A mutation sweep of your own goes through `checks` one mutant per call**, never as one call
-  around the whole sweep. One call would hold the only slot for the sweep's whole length, and
+  around the whole sweep. One call would hold a slot for the sweep's whole length, and
   be stopped with 124 at the run limit.

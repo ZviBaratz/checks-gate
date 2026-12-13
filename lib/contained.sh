@@ -219,25 +219,36 @@ contained_run_limit_reached() {
 # contained_run_starved RECORD — a run starved for MAX_STARVED_MS: says so
 # (starved_run_line), stops the run (stop_contained_run), journals `starved`
 # with the readings that stopped it, and removes RECORD, unless the scope could
-# not be stopped.
+# not be stopped. On a slice with the wrong limits the placement check has put
+# them in the detail: the two that are read again here replace its own, since
+# they are what the stop was decided on.
 contained_run_starved() {
     local record_path=$1 scope_was_stopped=1
     starved_run_line
     stop_contained_run TERM || scope_was_stopped=0
+    drop_run_detail_field memory.high
+    drop_run_detail_field memory.swap.max
     add_run_detail "$(starved_readings_text)"
     end_run starved "$STARVED_STATUS" ''
     (( scope_was_stopped )) && record_remove "$record_path"
 }
 
 # oom_kill_line KIND — prints, on stderr, the line for a run of KIND killed by
-# an OOM kill its slice counted.
+# an OOM kill its slice counted. A heavy run that had another beside it
+# (runs_beside_count) is told so: the ceiling is for the runs together, and
+# the kernel kills the largest process in the slice, which need not be in the
+# run that grew.
 oom_kill_line() {
+    local shared_ceiling_text=''
     if [[ $1 == "$TICKET_KIND_EXCLUSIVE" ]]; then
         printf 'checks: %s — killed by an OOM kill (exit %s), read from the oom_kill count of %s; that count is %s'"'"'s, shared with the sessions, so the kill may not have been this run'"'"'s own; its peak is unknown\n' \
             "$RUN_LABEL" "$SIGKILL_STATUS" "$EXCLUSIVE_SLICE_NAME" "$EXCLUSIVE_SLICE_NAME" >&2
     else
-        printf 'checks: %s — killed at the slice'"'"'s %s ceiling: an OOM kill, counted in %s'"'"'s memory.events; its peak is unknown\n' \
-            "$RUN_LABEL" "$SLICE_MEMORY_MAX" "$SLICE_NAME" >&2
+        if (( $(runs_beside_count) > 0 )); then
+            shared_ceiling_text='; another run was live beside it, and the ceiling is for the two together: the kernel kills the largest process in the slice, in whichever run it is'
+        fi
+        printf 'checks: %s — killed at the slice'"'"'s %s ceiling: an OOM kill, counted in %s'"'"'s memory.events; its peak is unknown%s\n' \
+            "$RUN_LABEL" "$SLICE_MEMORY_MAX" "$SLICE_NAME" "$shared_ceiling_text" >&2
     fi
 }
 
@@ -300,7 +311,8 @@ finish_contained_run() {
 # OOM count, starts the scope (start_scope_stage), records the child in RECORD
 # and waits poll by poll, adding each poll to RUN_MS; at MAX_RUN_MS it stops
 # the scope (contained_run_limit_reached), and so it does once a heavy run has
-# starved for MAX_STARVED_MS (contained_run_starved); an exclusive run is
+# starved for MAX_STARVED_MS with no later run starved beside it
+# (contained_run_starved; starvation.sh's STARVED_DUE_MS); an exclusive run is
 # outside the slice whose limits starve. When the child returns, a run whose
 # inner stage never wrote `started` is run once in place (run_in_place, its
 # reason journaled as the detail); any other ends with finish_contained_run.
@@ -342,13 +354,13 @@ run_contained() {
         RUN_MS=$(( RUN_MS + POLL_ELAPSED_MS ))
         (( RUN_CHILD_REAPED )) && break
         if [[ $run_kind == "$TICKET_KIND_HEAVY" ]]; then
-            count_starved_poll "$scope_dir"
+            count_starved_poll "$scope_dir" "$record_path"
         fi
         if (( RUN_MS >= MAX_RUN_MS )); then
             contained_run_limit_reached "$record_path"
             return "$RUN_LIMIT_STATUS"
         fi
-        if (( STARVED_MS >= MAX_STARVED_MS )); then
+        if (( STARVED_DUE_MS >= MAX_STARVED_MS )); then
             contained_run_starved "$record_path"
             return "$STARVED_STATUS"
         fi

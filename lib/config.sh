@@ -13,7 +13,19 @@
 # the readonly ATTRIBUTE, which no caller environment can supply, so an
 # exported SLOTS=9 cannot skip the declarations: they overwrite it.
 if [[ $(declare -p SLOTS 2>/dev/null) != 'declare -r'* ]]; then
-    readonly SLOTS=1
+    # Two heavy runs at once, decided 2026-12-13 (docs/design.md, "Decided").
+    readonly SLOTS=2
+    # What the heavy runs live at once may add up to, a second run's need
+    # included: the slice's MemoryHigh, the line past which they are throttled
+    # together. Each live run counts at the larger of its need and its scope's
+    # peak so far (records.sh). Measured 2026-12-13 (docs/design.md, "Two runs
+    # at once"): 84% of runs peak under 1 GiB, and two together add to 6 GiB or
+    # less in 95 of 100 pairs.
+    readonly RUNS_BUDGET_MIB=6144
+    # A run that fits may start ahead of a head that cannot, for this long from
+    # the head's first wait on memory or on the budget. Every wait on memory that ended
+    # in a start cleared within 6 minutes; the stall this ends lasted 41.
+    readonly MAX_PASSED_S=600
     readonly MIN_AVAILABLE_MIB=2048
     readonly UNKNOWN_NEED_MIB=1536
     readonly MAX_NEED_MIB=8192
@@ -31,10 +43,11 @@ if [[ $(declare -p SLOTS 2>/dev/null) != 'declare -r'* ]]; then
     readonly MAX_STARVED_S=600
     # This much of a limit counts as at it.
     readonly STARVED_AT_LIMIT_PERCENT=98
-    # The least `full avg60` of memory pressure that counts as stalled. With the
-    # starved runs the whole machine read 7.0 to 13.9; with a healthy run of 1 h
-    # 53 min that had reached both limits, 0.2. Time is what spares a healthy
-    # run that stalls for a few minutes: one read 6.5.
+    # The least `full avg60` of memory pressure that counts as stalled: half the
+    # lowest reading of a starved run once it had stalled. From then on the whole
+    # machine read 6.02 to 13.9; with a healthy run of 1 h 53 min that had
+    # reached both limits, 0.2.
+    # Time is what spares a healthy run that stalls for a few minutes: one read 6.5.
     readonly STARVED_MIN_FULL_PRESSURE_PERCENT=3
     # A heavy run that leaves this much in memory is told so
     # (left-in-memory.sh): 3% of what the slice may hold in swap. On 2026-12-13
@@ -113,13 +126,14 @@ resolve_timing_ms() {
 
 # checks_load_settings — resolves everything the other modules read: whether
 # test seams are honoured (CHECKS_TEST_ROOT_IN_FORCE), SLICE_NAME, CHECKS_SELF,
-# the paths RUNTIME_DIR, QUEUE_DIR, RUNS_DIR, SLOT_LOCK_PATH, STATE_DIR,
+# the paths RUNTIME_DIR, QUEUE_DIR, RUNS_DIR, SLOT_LOCK_PATHS (one lock a slot;
+# SLOT_LOCK_PATH is the first), ADMISSION_LOCK_PATH, STATE_DIR,
 # JOURNAL_PATH, WINDOWS_DIR, USER_MANAGER_CGROUP_PATH, USER_CGROUP_DIR,
 # SLICE_CGROUP_DIR, MEMINFO_PATH,
 # SELF_CGROUP_PATH, SYSTEMD_RUN_BIN and SYSTEMCTL_BIN, TEST_SCOPE_MEMORY_MAX,
 # TEST_MEMORY_FILE_DIRS,
-# and the timings POLL_MS, NOTICE_MS, MAX_WAIT_MS, MAX_RUN_MS, MAX_STARVED_MS
-# and STALLED_AFTER_MS. Safe to call again (a table calls it once per test root).
+# and the timings POLL_MS, NOTICE_MS, MAX_WAIT_MS, MAX_RUN_MS, MAX_STARVED_MS,
+# MAX_PASSED_MS and STALLED_AFTER_MS. Safe to call again (a table calls it once per test root).
 # With no usable XDG_RUNTIME_DIR, RUNTIME_DIR and the paths under it are empty
 # and ensure_runtime_dir says so. Prints the reason and returns 64 when a
 # timing seam is not a number of seconds; else returns 0.
@@ -149,11 +163,20 @@ checks_load_settings() {
         STATE_DIR="$state_home/checks"
         WINDOWS_DIR="$config_home/checks/windows.d"
     fi
-    QUEUE_DIR='' RUNS_DIR='' SLOT_LOCK_PATH=''
+    QUEUE_DIR='' RUNS_DIR='' SLOT_LOCK_PATH='' ADMISSION_LOCK_PATH=''
+    SLOT_LOCK_PATHS=()
     if [[ -n $RUNTIME_DIR ]]; then
         QUEUE_DIR="$RUNTIME_DIR/queue"
         RUNS_DIR="$RUNTIME_DIR/runs"
+        # The first slot keeps the name the one slot had; each further slot
+        # adds its number: slot-2.lock.
         SLOT_LOCK_PATH="$RUNTIME_DIR/slot.lock"
+        SLOT_LOCK_PATHS=("$SLOT_LOCK_PATH")
+        local slot_number
+        for (( slot_number = 2; slot_number <= SLOTS; slot_number++ )); do
+            SLOT_LOCK_PATHS+=("$RUNTIME_DIR/slot-$slot_number.lock")
+        done
+        ADMISSION_LOCK_PATH="$RUNTIME_DIR/admission.lock"
     fi
     JOURNAL_PATH="$STATE_DIR/journal.tsv"
 
@@ -180,6 +203,7 @@ checks_load_settings() {
     resolve_timing_ms MAX_WAIT_MS CHECKS_TEST_MAX_WAIT_S "$MAX_WAIT_S" || return
     resolve_timing_ms MAX_RUN_MS CHECKS_TEST_MAX_RUN_S "$MAX_RUN_S" || return
     resolve_timing_ms MAX_STARVED_MS CHECKS_TEST_MAX_STARVED_S "$MAX_STARVED_S" || return
+    resolve_timing_ms MAX_PASSED_MS CHECKS_TEST_MAX_PASSED_S "$MAX_PASSED_S" || return
     resolve_timing_ms STALLED_AFTER_MS CHECKS_TEST_STALLED_AFTER_S "$STALLED_AFTER_S" || return
     return 0
 }

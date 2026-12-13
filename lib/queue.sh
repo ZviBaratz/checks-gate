@@ -1,18 +1,23 @@
 # shellcheck shell=bash
 #
 # lib/queue.sh — the ticket queue of `checks` (docs/design.md, "Admission:
-# a queue, then one slot"). A caller that wants to run takes a ticket, a small
+# a queue, then two slots"). A caller that wants to run takes a ticket, a small
 # file in QUEUE_DIR named <arrival-µs>-<pid>, and only the ticket at the head
-# may try for the slot. The head is an exclusive ticket before any heavy one,
+# may try for a slot, or one that may pass it for a while (admission.sh). The
+# head is an exclusive ticket before any heavy one,
 # then the lowest arrival, then the lowest pid, so the order is total. Reads
 # QUEUE_DIR and STALLED_AFTER_MS from checks_load_settings.
 #
 # A ticket is key=value lines: format (TICKET_FORMAT), pid, start_time (field 22
 # of /proc/PID/stat, so a reused pid is told from its predecessor), kind (heavy
 # or exclusive), label, need_mib, reason, waits_on (a WAITS_ON_* word: what the
-# reason comes to, for a reader) and since (epoch seconds the current reason
-# began). Its mtime is the owner's heartbeat: a ticket nobody touches is
-# "stalled" and passed over.
+# reason comes to, for a reader), since (epoch seconds the current reason
+# began) and head_waits_since (epoch seconds at which the ticket, at the head of
+# the queue, first waited on memory or on the budget; empty until then: a run
+# that fits may start ahead of such a head for MAX_PASSED_S from it,
+# admission.sh).
+# Its mtime is the owner's heartbeat: a ticket nobody touches is "stalled" and
+# passed over.
 #
 # Other programs read these files: the keys, the file's name and the order are a
 # documented format (docs/guide.md, "Reading the gate's state"). Within one
@@ -132,14 +137,16 @@ read_ticket_identity() {
 }
 
 # write_ticket_file TICKET PID START_TIME KIND LABEL NEED_MIB REASON SINCE
-# WAITS_ON — writes the ticket's lines to QUEUE_DIR/.tmp-<this pid> and renames
-# that into place, so a reader sees all of a ticket or none. A newline in the
-# label or reason becomes a space. Returns 1, saying why, when it cannot write.
+# WAITS_ON [HEAD_WAITS_SINCE] — writes the ticket's lines to
+# QUEUE_DIR/.tmp-<this pid> and renames that into place, so a reader sees all
+# of a ticket or none. A newline in the label or reason becomes a space.
+# Returns 1, saying why, when it cannot write.
 write_ticket_file() {
-    local ticket_path=$1 label=${5//$'\n'/ } reason=${7//$'\n'/ }
+    local ticket_path=$1 label=${5//$'\n'/ } reason=${7//$'\n'/ } head_waits_since=${10-}
     local half_written_path="$QUEUE_DIR/.tmp-$$"
     local -a ticket_lines=("format=$TICKET_FORMAT" "pid=$2" "start_time=$3" "kind=$4" "label=$label"
-                           "need_mib=$6" "reason=$reason" "waits_on=$9" "since=$8")
+                           "need_mib=$6" "reason=$reason" "waits_on=$9" "since=$8"
+                           "head_waits_since=$head_waits_since")
     if ! printf '%s\n' "${ticket_lines[@]}" >"$half_written_path" ||
        ! mv -f -- "$half_written_path" "$ticket_path"; then
         printf 'checks: could not write the ticket %s\n' "$ticket_path" >&2
@@ -201,7 +208,22 @@ ticket_set_reason() {
     write_ticket_file "$ticket_path" "$(ticket_field "$ticket_path" pid)" \
         "$(ticket_field "$ticket_path" start_time)" "$(ticket_field "$ticket_path" kind)" \
         "$(ticket_field "$ticket_path" label)" "$(ticket_field "$ticket_path" need_mib)" \
-        "$new_reason" "$EPOCHSECONDS" "$waits_on"
+        "$new_reason" "$EPOCHSECONDS" "$waits_on" "$(ticket_field "$ticket_path" head_waits_since)"
+}
+
+# ticket_set_head_waits_since TICKET EPOCH_SECONDS — records since when TICKET,
+# at the head of the queue, has waited on memory or on the budget, keeping every
+# other line. Does nothing when that is the value already there. Returns 1 when
+# TICKET cannot be read or written.
+ticket_set_head_waits_since() {
+    local ticket_path=$1 head_waits_since=$2
+    [[ -r $ticket_path ]] || return 1
+    [[ $(ticket_field "$ticket_path" head_waits_since) == "$head_waits_since" ]] && return 0
+    write_ticket_file "$ticket_path" "$(ticket_field "$ticket_path" pid)" \
+        "$(ticket_field "$ticket_path" start_time)" "$(ticket_field "$ticket_path" kind)" \
+        "$(ticket_field "$ticket_path" label)" "$(ticket_field "$ticket_path" need_mib)" \
+        "$(ticket_field "$ticket_path" reason)" "$(ticket_field "$ticket_path" since)" \
+        "$(ticket_field "$ticket_path" waits_on)" "$head_waits_since"
 }
 
 # ticket_remove TICKET — removes TICKET; one already gone is not an error.

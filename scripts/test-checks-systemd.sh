@@ -456,6 +456,32 @@ limits_text=$(run_checks_stdout -- cat "$HEAVY_SLICE_CGROUP_DIR/memory.high" "$H
 rc=$?
 check "the four limits read back from the cgroup files" "$rc:${limits_text//$'\n'/ }" "0:$EXPECTED_SLICE_LIMITS"
 
+# Two runs at once: the second is admitted while the first is live, since the
+# kernel's memory.peak of the first's scope can be read and both fit the budget.
+newroot
+rm -f "$T/first_cgroup"
+# shellcheck disable=SC2016  # $1 is the inner shell's, by design
+env -u CHECKS_ADMITTED "$CHECKS_COMMAND" --needs-mib "$ROW_NEED_MIB" --label first-of-two -- \
+    bash -c 'cat /proc/self/cgroup >"$1"; exec sleep 60' _ "$T/first_cgroup" </dev/null >"$T/first_out" 2>&1 &
+checks_pid=$!
+wait_for "$COMMAND_START_WAIT_S" test -s "$T/first_cgroup" ||
+    cannot_run "the first of two runs never started (see $T/first_out)"
+second_cgroup_text=$(run_checks_stdout -- cat /proc/self/cgroup)
+rc=$?
+first_alive_at_second_end=no
+kill -0 "$checks_pid" 2>/dev/null && first_alive_at_second_end=yes
+second_contained=$(journal_field contained)
+second_detail=$(journal_field detail)
+kill -TERM "$checks_pid"
+wait "$checks_pid"
+checks_pid=''
+first_cgroup_text=$(<"$T/first_cgroup")
+scopes_are_two=no
+[[ ${first_cgroup_text##*/} != "${second_cgroup_text##*/}" ]] && scopes_are_two=yes
+check "two heavy runs are live in checks.slice at once, each in a scope of its own, the second proved contained" \
+      "$rc:$(cgroup_placement "$first_cgroup_text" "$HEAVY_SCOPE_CGROUP_NEEDLE"):$(cgroup_placement "$second_cgroup_text" "$HEAVY_SCOPE_CGROUP_NEEDLE"):$scopes_are_two:$first_alive_at_second_end:$second_contained:$second_detail" \
+      "0:placed:placed:yes:yes:yes:beside=1"
+
 # --- the command, through the real scope ------------------------------------------
 printf '\nthe command, through the real scope\n'
 
@@ -554,7 +580,7 @@ done
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED (an early exit, a deleted block, an
 # unset variable under `set -u`): every row that still ran would pass in silence.
-EXPECTED_ROWS=12
+EXPECTED_ROWS=13
 
 if (( PASS + FAIL != EXPECTED_ROWS )); then
     printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \
