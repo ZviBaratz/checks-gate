@@ -1,8 +1,11 @@
 # lib/needs.tsv — the seed need table of `checks` (docs/design.md, "A
 # command's need"): how many MiB a known command needs available before it may
-# start. A command matches by the basename of its first word, then of its
-# second, after a leading `env` with its options and assignments; a command
-# that matches no line needs UNKNOWN_NEED_MIB, and --needs-mib overrides both.
+# start. A command matches by the words its label is made from, past `env`,
+# `timeout`, `systemd-run`, `bash` or `sh`, and `python -m`: the basename of
+# the program, then of the script an interpreter runs, then (with no wrapper
+# but `env` in front) of the program's first argument. A command that matches no line needs UNKNOWN_NEED_MIB, as
+# does a `bash -c` string that runs more than that command; --needs-mib
+# overrides both.
 #
 # One line per name: NAME<TAB>MiB. Lines starting with # are comments.
 #

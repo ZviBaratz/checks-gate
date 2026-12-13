@@ -21,7 +21,7 @@ All notable changes to this project are documented here. The format follows
   Nothing is turned on until you do.
 - **A label looks past `timeout`, `systemd-run`, `bash` and `python -m`** to the command they start,
   as it did past `env`: `timeout 600 npm test` is `npm test`. When `checks` cannot tell for certain,
-  the label is the wrapper's own name. A command's need is looked up as before.
+  the label is the wrapper's own name.
 - **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
   likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
   `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
@@ -60,6 +60,10 @@ All notable changes to this project are documented here. The format follows
 - **A label leaves out a second word that has a digit or a `:` in it,** as a token or a
   `user:password` has: `make e2e` is now `make`. It also leaves out the second word of `echo` and `printf`, and a first
   word that is an assignment or a whole command line.
+- **A command's need is looked up past the same wrappers as its label,** where it stopped at `env`:
+  `timeout 600 pre-commit run` now needs 1088 MiB, as `pre-commit run` does, not the default 1536,
+  and `bash -x scripts/test-x.sh` matches `test-x.sh`. A `bash -c` string that runs more than the
+  command its label names needs the default, as does a wrapper option the label does not know.
 
 ### Fixed
 

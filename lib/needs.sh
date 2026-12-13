@@ -43,12 +43,24 @@ load_known_needs() {
 }
 
 # need_for_command ARGV... — prints the need of the command ARGV in MiB: the
-# seed table's value for the basename of its first word (after command_words
-# drops a leading env, its options and assignments), else for the basename of
-# its second word, else UNKNOWN_NEED_MIB. A table that cannot be read is said
-# on stderr and counts as no match, so the call waits for the larger, unknown
-# need rather than failing. Returns 0.
+# seed table's value for the first of these basenames it holds, else
+# UNKNOWN_NEED_MIB. The words are those its label is made from
+# (find_labelled_words in words.sh), past `env`, `timeout`, `systemd-run`,
+# `bash` or `sh`, and `python -m`: the program's name, the script an
+# interpreter runs, then the program's first argument. That last one only
+# where no wrapper but `env` was crossed, as before: inside one,
+# `timeout 60 make pre-commit` would claim what pre-commit needs. So
+# `timeout 600 pre-commit run` needs what `pre-commit run` does. A `-c` string
+# that runs more than its labelled command (after it, or by `source`, `.`,
+# `command` or `trap` before it) needs UNKNOWN_NEED_MIB, as does a
+# wrapper whose command cannot be told for certain: a need too small for what
+# runs is the fault to avoid, a need too large only waits longer. A table that
+# cannot be read is said on stderr and counts as no match, so the call waits
+# for the larger, unknown need rather than failing. Returns 0.
 need_for_command() {
+    # As in command_label: the patterns the words are read with mean the same
+    # in every locale.
+    local LC_ALL=C
     local -A known_needs_mib=()
     if ! load_known_needs known_needs_mib; then
         # Lines read before the bad one are dropped too: a half-read table
@@ -57,10 +69,19 @@ need_for_command() {
         printf 'checks: every command is taken to need %s MiB until the need table is fixed\n' \
             "$UNKNOWN_NEED_MIB" >&2
     fi
-    command_words "$@"
-    local command_word word_name
-    for command_word in "${COMMAND_WORDS[@]:0:2}"; do
-        path_basename word_name "$command_word"
+    local -a LABEL_WORDS
+    local LABEL_SCRIPT_NAME LABEL_COMMAND_IS_ALONE LABEL_PAST_WRAPPER
+    find_labelled_words "$@"
+    if (( ! LABEL_COMMAND_IS_ALONE )); then
+        printf '%s\n' "$UNKNOWN_NEED_MIB"
+        return 0
+    fi
+    local lookup_word word_name
+    local -a lookup_words=("${LABEL_WORDS[0]-}" "$LABEL_SCRIPT_NAME")
+    (( LABEL_PAST_WRAPPER )) || lookup_words+=("${LABEL_WORDS[1]-}")
+    for lookup_word in "${lookup_words[@]}"; do
+        [[ -n $lookup_word ]] || continue
+        path_basename word_name "$lookup_word"
         [[ -n $word_name ]] || continue
         if [[ -n ${known_needs_mib[$word_name]-} ]]; then
             printf '%s\n' "${known_needs_mib[$word_name]}"

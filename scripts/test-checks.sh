@@ -1204,6 +1204,38 @@ check "a seed need by command name" "$(need_for_command pre-commit run --all-fil
 check "a seed need after env and assignments" "$(need_for_command env A=1 pre-commit run)" 1088
 check "an unknown command needs 1536" "$(need_for_command frobnicate --all)" 1536
 
+# --- a command's need, through the wrappers its label sees through -----------
+check "a seed need behind timeout" "$(need_for_command timeout 600 pre-commit run)" 1088
+check "a seed need behind systemd-run" \
+      "$(need_for_command systemd-run --user --scope -p MemoryMax=1G pre-commit run)" 1088
+check "a seed need behind wrappers one inside the other" \
+      "$(need_for_command env A=1 timeout -k 5 600 bash scripts/test-resource-pulse-gjs.sh)" 640
+check "a seed need of a script, past the shell's options" \
+      "$(need_for_command bash -x scripts/test-resource-pulse-gjs.sh)" 640
+check "a seed need of the one command of a bash -c string" \
+      "$(need_for_command bash -c 'cd /repo && pre-commit run --all-files')" 1088
+check "a seed need by the second word, where no wrapper is known" \
+      "$(need_for_command nice pre-commit run)" 1088
+check "an unknown command behind timeout needs 1536" "$(need_for_command timeout 600 frobnicate)" 1536
+check "behind a wrapper, the program's first argument is not looked up" \
+      "$(need_for_command timeout 60 make pre-commit)" 1536
+check "in a bash -c string, the program's first argument is not looked up" \
+      "$(need_for_command bash -c 'parallel pre-commit ::: a b')" 1536
+check "past python -m, the module's first argument is not looked up" \
+      "$(need_for_command python3 -m pytest pre-commit)" 1536
+check "behind a wrapper option that is not known, the need is 1536" \
+      "$(need_for_command timeout --bogus 600 pre-commit run)" 1536
+check "a bash -c string that goes on past its first command needs 1536" \
+      "$(need_for_command bash -c 'pre-commit run; frobnicate')" 1536
+check "a bash -c string that sources a script before its command needs 1536" \
+      "$(need_for_command bash -c '. ./heavy.sh && pre-commit run')" 1536
+check "a bash -c string that runs a program through command before its own needs 1536" \
+      "$(need_for_command bash -c 'command frobnicate; pre-commit run')" 1536
+check "a bash -c string piped on needs 1536" \
+      "$(need_for_command bash -c 'pre-commit run | tee log')" 1536
+check "a bash -c string past its first command, inside another wrapper, needs 1536" \
+      "$(need_for_command timeout 600 bash -c 'pre-commit run && frobnicate')" 1536
+
 # --- this section's settings and helpers ---------------------------------------
 # Every call here polls every ADMISSION_POLL_S and repeats a notice every
 # ADMISSION_NOTICE_S; WIDE_MAX_WAIT_S bounds a wait only a broken row reaches.
@@ -1433,6 +1465,20 @@ check "the floor counts --needs-mib" \
 admission_root
 set_available_mib "$LARGE_AVAILABLE_MIB"
 check "a need of exactly 8192 is accepted" "$(run_checks --needs-mib "$LARGEST_NEED_MIB" -- true)" 0
+
+# A script the seed table knows, run behind timeout: the call records the
+# table's need, and --needs-mib still wins over it.
+printf '#!/bin/bash\nexit 0\n' >"$T/test-repo-checks.sh"
+admission_root
+set_available_mib "$LARGE_AVAILABLE_MIB"
+rc=$(run_checks -- timeout 600 bash "$T/test-repo-checks.sh")
+check "a call behind timeout records the seed need of what it starts" \
+      "$rc:$(journal_has need_mib=128):$(journal_has need_mib="$UNKNOWN_NEED_MIB")" "0:1:0"
+admission_root
+set_available_mib "$LARGE_AVAILABLE_MIB"
+rc=$(run_checks --needs-mib "$NEED_UNDER_FLOOR_ROW_MIB" -- timeout 600 bash "$T/test-repo-checks.sh")
+check "--needs-mib wins over the seed need behind a wrapper" \
+      "$rc:$(journal_has need_mib="$NEED_UNDER_FLOOR_ROW_MIB"):$(journal_has need_mib=128)" "0:1:0"
 
 admission_root
 set_available_mib "$FLOOR_ROW_AVAILABLE_MIB"
@@ -3841,7 +3887,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=257
+EXPECTED_ROWS=275
 
 # ==============================================================================
 section "the count this table is documented as running"

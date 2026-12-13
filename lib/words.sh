@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 #
-# lib/words.sh — what a command is called: its words after a
-# leading `env`, and its label (docs/design.md, "Observability"). The label is what the
+# lib/words.sh — what a command is called: its label, and the words
+# it is made from (docs/design.md, "Observability"). The label is what the
 # journal, tickets and --status carry, never the full command line, which can
 # hold secrets in assignments, flags and URLs.
 #
@@ -11,8 +11,8 @@
 # would be taken for the command. One that is not known, or anything else that
 # cannot be told for certain, ends the search, and the label is the wrapper's
 # own name. A short label is a nuisance; a wrong word in it can be a secret.
-# A command's need is looked up by command_words alone (needs.sh), which skips
-# only `env`: what the label sees through changes no admission.
+# A command's need is looked up by the same words (needs.sh): a wrapper in
+# front of a known command does not make it claim more memory than it needs.
 
 # Guarded as config.sh's constants are, so a second source does not fail.
 if [[ $(declare -p SUBCOMMAND_PATTERN 2>/dev/null) != 'declare -r'* ]]; then
@@ -71,6 +71,9 @@ if [[ $(declare -p SUBCOMMAND_PATTERN 2>/dev/null) != 'declare -r'* ]]; then
     # Commands that only prepare the one the string is for.
     readonly SHELL_SETUP_COMMANDS=' cd pushd popd set shopt export declare readonly unset source . ulimit umask
  trap command test mkdir rm sleep : true echo exit '
+    # Of those, the ones that can run a program or a script of their own: a
+    # string that uses one runs more than the command its label names.
+    readonly SHELL_SETUP_COMMANDS_THAT_RUN_CODE=' source . command trap '
     readonly SHELL_RESERVED_WORDS=' if then elif else fi for while until do done case esac in select function time coproc '
 fi
 
@@ -84,56 +87,6 @@ path_basename() {
     done
     [[ $trimmed_path == / ]] || trimmed_path=${trimmed_path##*/}
     printf -v "$variable_name" '%s' "$trimmed_path"
-}
-
-# command_words ARGV... — sets the array COMMAND_WORDS to ARGV less a leading
-# `env` (by basename), its options and its NAME=value assignments. `-u` and
-# `-C` (and `--unset`, `--chdir`) take the word after them along; inside a
-# cluster such as `-iu`, the rest of the word is their argument when there is
-# one. After `-S` (`--split-string`) the words are a string env splits itself,
-# so COMMAND_WORDS is just `env`, as it is when nothing follows the
-# assignments. Like env, a word holding `=` before the command is an
-# assignment. Prints nothing; returns 0.
-command_words() {
-    COMMAND_WORDS=("$@")
-    (( $# > 0 )) || return 0
-    local first_word_name
-    path_basename first_word_name "$1"
-    [[ $first_word_name == env ]] || return 0
-
-    local -a argument_words=("$@")
-    local word_index=1 options_ended=0 word option_letters option_letter letter_index
-    while (( word_index < ${#argument_words[@]} )); do
-        word=${argument_words[word_index]}
-        if (( ! options_ended )) && [[ $word == -- ]]; then
-            options_ended=1
-        elif (( ! options_ended )) && [[ $word == --* ]]; then
-            case $word in
-                --split-string|--split-string=*) COMMAND_WORDS=(env); return 0 ;;
-                --unset|--chdir) word_index=$(( word_index + 1 )) ;;   # their argument is the next word
-            esac
-        elif (( ! options_ended )) && [[ $word == -* ]]; then
-            option_letters=${word#-}
-            for (( letter_index = 0; letter_index < ${#option_letters}; letter_index++ )); do
-                option_letter=${option_letters:letter_index:1}
-                case $option_letter in
-                    S) COMMAND_WORDS=(env); return 0 ;;
-                    u|C)
-                        # Last in its cluster, its argument is the next word;
-                        # otherwise it is the rest of this one.
-                        (( letter_index == ${#option_letters} - 1 )) && word_index=$(( word_index + 1 ))
-                        break
-                        ;;
-                esac
-            done
-        elif [[ $word != *=* ]]; then
-            break
-        fi
-        word_index=$(( word_index + 1 ))
-    done
-    COMMAND_WORDS=("${argument_words[@]:word_index}")
-    (( ${#COMMAND_WORDS[@]} > 0 )) || COMMAND_WORDS=(env)
-    return 0
 }
 
 # read_options FLAG_LETTERS VALUE_LETTERS FINAL_LETTERS LONG_FLAGS LONG_VALUES WORD...
@@ -193,9 +146,14 @@ read_options() {
 # (SHELL_SETUP_COMMANDS). It reads plain words, blanks and separators alone, and
 # stops at the first character that means anything else to a shell: a quote, a
 # `$`, a redirection, a comment, or the end of MAX_SHELL_STRING_CHARS. So it
-# never takes a piece of a quoted text for a command. Returns 1 when it stops before it has found the command's name.
+# never takes a piece of a quoted text for a command. Sets SHELL_STRING_IS_WHOLE
+# to 1 when that command is the last thing in STRING, so it is all STRING runs
+# but for what only prepares it; else to 0, as when it goes on past a separator,
+# stops at a character it does not read, or skipped a setup command that can
+# run code of its own (SHELL_SETUP_COMMANDS_THAT_RUN_CODE). Returns 1 when it
+# stops before it has found the command's name.
 read_shell_string_command() {
-    local rest=${1:0:MAX_SHELL_STRING_CHARS} word
+    local rest=${1:0:MAX_SHELL_STRING_CHARS} word skipped_code_runner=0
     # The quote makes a word that is cut short one that is not whole.
     (( ${#1} <= MAX_SHELL_STRING_CHARS )) || rest+='"'
     SHELL_STRING_WORDS=()
@@ -205,6 +163,8 @@ read_shell_string_command() {
             rest=${rest:${#BASH_REMATCH[0]}}
             (( ${#SHELL_STRING_WORDS[@]} > 0 )) || continue
             [[ $SHELL_SETUP_COMMANDS == *" ${SHELL_STRING_WORDS[0]} "* ]] || break
+            [[ $SHELL_SETUP_COMMANDS_THAT_RUN_CODE != *" ${SHELL_STRING_WORDS[0]} "* ]] ||
+                skipped_code_runner=1
             SHELL_STRING_WORDS=()
             continue
         fi
@@ -218,6 +178,9 @@ read_shell_string_command() {
         fi
         SHELL_STRING_WORDS+=("$word")
     done
+    [[ $rest =~ $SHELL_BLANKS_PATTERN ]] && rest=${rest:${#BASH_REMATCH[0]}}
+    SHELL_STRING_IS_WHOLE=0
+    [[ -n $rest ]] || (( skipped_code_runner )) || SHELL_STRING_IS_WHOLE=1
     word=${SHELL_STRING_WORDS[0]-}
     [[ $word =~ $PROGRAM_WORD_PATTERN && $SHELL_SETUP_COMMANDS != *" $word "* &&
        $SHELL_RESERVED_WORDS != *" $word "* ]]
@@ -272,7 +235,8 @@ see_through_systemd_run() {
 }
 
 # see_through_shell WORD... — as see_through_env, for bash and sh: the
-# command of a `-c` string (read_shell_string_command). A script is not seen
+# command of a `-c` string (read_shell_string_command), and
+# LABEL_COMMAND_IS_ALONE set to 0 when the string goes on past it. A script is not seen
 # through: it sets LABEL_SCRIPT_NAME (label_script) and returns 1. With `-s` the
 # words after the options are arguments, never a script. bash also takes a long
 # option with one dash (`-rcfile FILE`), which reads as a row of letters here:
@@ -287,6 +251,7 @@ see_through_shell() {
     done
     if [[ $OPTION_LETTERS_SEEN == *c* ]]; then
         read_shell_string_command "$first_operand" || return 1
+        (( SHELL_STRING_IS_WHOLE )) || LABEL_COMMAND_IS_ALONE=0
         WRAPPED_WORDS=("${SHELL_STRING_WORDS[@]}")
         return 0
     fi
@@ -297,6 +262,8 @@ see_through_shell() {
 # label_python NAME WORD... — sets LABEL_WORDS, and LABEL_SCRIPT_NAME for a
 # script, for the python called NAME with the arguments WORD...: `-m MODULE` is
 # labelled as a command called MODULE, and the code of `-c` never shows.
+# Sets LABEL_PAST_WRAPPER to 1 for `-m`, as find_labelled_words does for a
+# wrapper it sees through.
 label_python() {
     LABEL_WORDS=("$1")
     shift
@@ -305,7 +272,7 @@ label_python() {
     case $FINAL_OPTION_LETTER in
         m)
             [[ $FINAL_OPTION_VALUE =~ $PYTHON_MODULE_PATTERN ]] &&
-                LABEL_WORDS=("$FINAL_OPTION_VALUE" "${@:OPTION_WORD_COUNT+1}")
+                LABEL_WORDS=("$FINAL_OPTION_VALUE" "${@:OPTION_WORD_COUNT+1}") LABEL_PAST_WRAPPER=1
             ;;
         '') label_script "${*:OPTION_WORD_COUNT+1:1}" ;;
     esac
@@ -316,11 +283,16 @@ label_python() {
 # command that ARGV's label is for, past every wrapper, one inside the other:
 # the wrapper's name alone when what it runs cannot be told, as when that seems
 # to start with a dash. Sets LABEL_SCRIPT_NAME to the script an interpreter runs, else
-# to nothing.
+# to nothing. Sets LABEL_COMMAND_IS_ALONE to 1 when that command is all ARGV
+# runs but for its wrappers and what only prepares it, and to 0 when a `-c`
+# string on the way runs more after it: the label names the first command, but
+# a need must not be that command's alone. Sets LABEL_PAST_WRAPPER to 1 when
+# the words were found inside a wrapper other than `env` (`timeout`,
+# `systemd-run`, a `-c` string, `python -m`), else to 0.
 find_labelled_words() {
     local program_name
     local -a WRAPPED_WORDS=("$@")
-    LABEL_WORDS=() LABEL_SCRIPT_NAME=''
+    LABEL_WORDS=() LABEL_SCRIPT_NAME='' LABEL_COMMAND_IS_ALONE=1 LABEL_PAST_WRAPPER=0
     while (( ${#WRAPPED_WORDS[@]} > 0 )); do
         LABEL_WORDS=("${WRAPPED_WORDS[@]}")
         path_basename program_name "${LABEL_WORDS[0]}"
@@ -338,6 +310,9 @@ find_labelled_words() {
         esac
         LABEL_WORDS=("$program_name")
         [[ ${WRAPPED_WORDS[0]-} != -* ]] || WRAPPED_WORDS=()
+        if [[ $program_name != env ]] && (( ${#WRAPPED_WORDS[@]} > 0 )); then
+            LABEL_PAST_WRAPPER=1
+        fi
     done
 }
 
@@ -353,7 +328,11 @@ command_label() {
     local LC_ALL=C
     local program_word label_text second_word second_word_name
     local -a LABEL_WORDS
-    local LABEL_SCRIPT_NAME
+    # The label reads neither LABEL_COMMAND_IS_ALONE nor LABEL_PAST_WRAPPER;
+    # they are local only so that find_labelled_words does not set them for the
+    # caller.
+    # shellcheck disable=SC2034
+    local LABEL_SCRIPT_NAME LABEL_COMMAND_IS_ALONE LABEL_PAST_WRAPPER
     find_labelled_words "$@"
     program_word=${LABEL_WORDS[0]-}
     if [[ ! -f $program_word && ! $program_word =~ $PROGRAM_WORD_PATTERN ]]; then
