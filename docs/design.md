@@ -397,7 +397,12 @@ inner call would wait on its own run until it gave up.
   and `python -m`. A third of one workstation's 5,567 runs were labelled with such a name alone. It
   gives up rather than guess, since a word it misreads can be a secret: an unknown option ends the
   search, and a `bash -c` string is read only up to the first character that is not plain. A
-  command's need is still looked up by its own first two words, past `env` alone.
+  command's need is looked up by the words the label is made from, as
+  [A command's need](#a-commands-need) lists them.
+- **The script that `npm run` and the like start is named after the subcommand:** `npm run lint`.
+  One project's typecheck, lint and build all read `npm run` before, so a tile could not tell them
+  apart. The name passes the subcommand's rule, and the need is not looked up by it: what a script
+  needs is the project's, and no seed row names one.
 - **The gate's files are the interface for other programs,** as a documented format with a version
   ([guide](guide.md#reading-the-gates-state)). `waits_on` says in one word what `reason` says in a
   sentence, so no program takes the sentence apart.

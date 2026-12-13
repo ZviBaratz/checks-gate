@@ -55,8 +55,10 @@ readonly PERIOD_S=10
 readonly HEARTBEAT_LOOKS=6
 readonly KIB_PER_MIB=1024
 # A label is a program's name and at most one more word; a project is a repository's name.
-# Its second word has no digit, as the gate's labels: a token's has.
-readonly LABEL_PATTERN='^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}( [A-Za-z][A-Za-z._+-]{0,31})?$'
+# Its second word has no digit, as the gate's labels: a token's has. A third word only follows
+# the subcommands whose script the gate names (SCRIPT_RUNNER_SUBCOMMANDS in lib/words.sh):
+# `npm run lint`, the script as short as the gate's subcommands.
+readonly LABEL_PATTERN='^([A-Za-z0-9][A-Za-z0-9._+-]{0,31}( [A-Za-z][A-Za-z._+-]{0,31})?|(npm|pnpm) (run|run-script) [a-z][a-z_-]{0,19}|(yarn|bun) run [a-z][a-z_-]{0,19}|deno task [a-z][a-z_-]{0,19})$'
 readonly PROJECT_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
 # Numbers as JSON writes them, no leading zero, in the ranges the link takes (lib/link-line.sh).
 readonly WHOLE_NUMBER_PATTERN='^(0|[1-9][0-9]{0,11})$'

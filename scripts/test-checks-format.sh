@@ -574,6 +574,42 @@ check_label bash bash -rcfile settings scripts/test-x.sh
 check_label bash bash -c 'for word in a b; do make; done'
 check_label bash bash
 
+# Every command that only prepares is passed over, wherever the list of them
+# breaks its line: a word read as the command's name would be its label.
+setup_commands_not_passed_over=''
+read -r -d '' -a setup_command_names <<<"$SHELL_SETUP_COMMANDS"
+for setup_command_name in "${setup_command_names[@]}"; do
+    [[ $(command_label bash -c "$setup_command_name x && make test") == "make test" ]] ||
+        setup_commands_not_passed_over+="$setup_command_name "
+done
+check "each of the ${#setup_command_names[@]} commands that only prepare is passed over in a bash -c string" \
+      "${setup_commands_not_passed_over}found_some=$(( ${#setup_command_names[@]} > 0 ))" "found_some=1"
+
+# A program whose subcommand only starts a script of the project's is named
+# with that script, which passes the rule a subcommand passes. In doubt, as
+# with an option before it, a digit or a colon, the label stays the subcommand.
+check_label "npm run typecheck" npm run typecheck
+check_label "npm run lint" npm run lint
+check_label "npm run build" npm run build -- --mode production
+check_label "npm run-script lint" npm run-script lint
+check_label "pnpm run lint" pnpm run lint
+check_label "pnpm run-script lint" pnpm run-script lint
+check_label "yarn run build" yarn run build
+check_label "bun run test" bun run test
+check_label "deno task build" deno task build
+check_label "npm run lint" timeout 600 npm run lint
+check_label "npm run lint" bash -c 'cd web && npm run lint | tail -n 5'
+check_label "npm run lint" /usr/local/bin/npm run lint
+check_label "npm run" npm run build:prod
+check_label "npm run" npm run test2
+check_label "npm run" npm run --silent lint
+check_label "npm run" npm run abcdefghijklmnopqrstu
+check_label "npm run" npm run
+check_label "npm" npm --prefix web run lint
+check_label "make test" make test all
+check_label "cargo run" cargo run release
+check_label "uv run" uv run pytest
+
 # A string can be a whole script, and the call is not in the queue until its
 # label is made.
 # Made before the clock starts: making it takes longer than labelling it.
@@ -654,10 +690,16 @@ for secret in "$MADE_UP_TOKEN" "$MADE_UP_PASSWORD"; do
     expect_no_leak bash -c "curl -u me:$secret https://example.invalid"
     expect_no_leak bash -c "curl https://me:$secret@example.invalid/x"
     expect_no_leak bash -c make "$secret"
+    expect_no_leak npm run lint "$secret"
+    expect_no_leak npm run --token "$secret"
+    expect_no_leak npm run "build:$secret"
+    expect_no_leak bash -c "npm run lint $secret"
 done
 check "$leak_case_count command lines with a made-up secret: none of the labels has it" "$leaking_labels" ""
 check "a first argument with a digit in it, as a token has, is no subcommand" \
       "$(command_label login "$MADE_UP_TOKEN")" login
+check "a script name with a digit in it, as a token has, is not named" \
+      "$(command_label npm run "$MADE_UP_TOKEN")" "npm run"
 
 # From end to end: in everything the gate writes while the call waits, while it
 # runs, and after.
@@ -691,7 +733,7 @@ check "the ticket, the record, the journal and the scope's description have the 
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in
 # silence and the suite would print a green total.
-EXPECTED_ROWS=71
+EXPECTED_ROWS=94
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-format.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1

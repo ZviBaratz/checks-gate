@@ -869,7 +869,8 @@ check "env's options and every assignment are skipped" "$(command_label env -i A
 check "a flag in word two is dropped" "$(command_label curl -u a:b https://example.invalid)" curl
 check "an existing script in word two gives its basename" "$(command_label bash "$T/test-x.sh")" "bash test-x.sh"
 check "an interpreter's flag never reaches the label" "$(command_label python3 -m pytest)" pytest
-check "a subcommand in word two is kept" "$(command_label npm run typecheck)" "npm run"
+check "a subcommand in word two is kept" "$(command_label npm test)" "npm test"
+check "the script npm run starts is kept after it" "$(command_label npm run typecheck)" "npm run typecheck"
 # The two words sit on either side of the 20-character limit (21 and 20), so
 # moving the limit either way fails one of the rows.
 check "a lower-case word two longer than 20 characters is dropped" "$(command_label tool abcdefghijklmnopqrstu)" tool
@@ -1214,6 +1215,11 @@ check "a seed need of a script, past the shell's options" \
       "$(need_for_command bash -x scripts/test-resource-pulse-gjs.sh)" 640
 check "a seed need of the one command of a bash -c string" \
       "$(need_for_command bash -c 'cd /repo && pre-commit run --all-files')" 1088
+check "a bash -c string that sets umask before its command is labelled and needs as that command" \
+      "$(command_label bash -c 'cd /repo && umask 022 && pre-commit run'):$(need_for_command bash -c 'cd /repo && umask 022 && pre-commit run')" \
+      "pre-commit run:1088"
+check "the script npm run starts moves no need: it is still looked up by npm and run" \
+      "$(need_for_command npm run pre-commit):$(need_for_command timeout 60 npm run pre-commit)" "1536:1536"
 check "a seed need by the second word, where no wrapper is known" \
       "$(need_for_command nice pre-commit run)" 1088
 check "an unknown command behind timeout needs 1536" "$(need_for_command timeout 600 frobnicate)" 1536
