@@ -20,8 +20,8 @@
 # Usage: checks-report [SLOT_DIR]
 #   SLOT_DIR  the folder suite-slot writes; default $XDG_RUNTIME_DIR/suite-slot
 #
-# Exit: 0 the connection ended; 1 a line could not be written, or killed by SIGPIPE (141) when the
-#       connection is gone; 2 could not run.
+# Exit: 0 the connection ended; 141, killed by SIGPIPE, when a line cannot be written because the
+#       connection is gone; 1 when it cannot be written otherwise; 2 could not run.
 #
 # Test seams, honoured only when CHECKS_TEST_ROOT is an existing directory
 # (scripts/test-checks-link.sh): CHECKS_TEST_PROC_DIR in place of /proc,

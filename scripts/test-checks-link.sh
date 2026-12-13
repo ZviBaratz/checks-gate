@@ -240,9 +240,11 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 check "it ends, status 0, at the end of its input: the end of the connection" "$report_end" "ended 0"
 
+# Its input held open, so only a write that fails can end it: the reader is gone at once.
 newroot
-"$REPORT_COMMAND" "$ROOT/slots" </dev/null >&- 2>/dev/null
-check "it ends, status 1, when a line cannot be written" "$?" 1
+mkfifo "$ROOT/held-input"
+"$REPORT_COMMAND" "$ROOT/slots" <>"$ROOT/held-input" 2>/dev/null | :
+check "it ends when a line cannot be written: killed by SIGPIPE, status 141" "${PIPESTATUS[0]}" 141
 
 # A job of ours, live, with a token in its label; one with a plain label; a dead one.
 newroot

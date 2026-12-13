@@ -25,6 +25,7 @@
 # Exit: 0 stopped; 2 could not run (no XDG_RUNTIME_DIR, a missing module or tool, bash below 5.1,
 #       the folder could not be made); 64 usage.
 #
+# The silence limit is whole seconds: SILENCE_LIMIT_S, and CHECKS_TEST_LINK_SILENCE_S.
 # Settings: CHECKS_LINK_KEY, the key's path (default ~/.ssh/checks-link).
 # Test seams, honoured only when CHECKS_TEST_ROOT is an existing directory
 # (scripts/test-checks-link.sh): the folder moves under it, as for checks; CHECKS_TEST_SSH runs in
@@ -46,6 +47,7 @@ readonly SILENCE_LIMIT_S=150
 readonly MACHINE_NAME_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
 # Of a status from `read -t`, above this is the time running out.
 readonly READ_TIMEOUT_STATUS_ABOVE=128
+readonly MICROSECONDS_PER_SECOND=1000000
 readonly CONNECT_TIMEOUT_S=20
 # ssh's own check of a quiet connection: a probe after this long with nothing received, and the
 # connection given up after this many probes unanswered.
@@ -150,6 +152,15 @@ drop_rest_of_line() {
     done
 }
 
+# time_left_until DEADLINE_US — sets REPLY to the seconds left until DEADLINE_US, microseconds
+# since 1970, as a decimal `read -t` takes. Fails when none are left.
+time_left_until() {
+    local microseconds_left=$(( $1 - ${EPOCHREALTIME/./} ))
+    (( microseconds_left > 0 )) || return 1
+    printf -v REPLY '%d.%06d' $(( microseconds_left / MICROSECONDS_PER_SECOND )) \
+        $(( microseconds_left % MICROSECONDS_PER_SECOND ))
+}
+
 # drop_line WHY — counts a dropped line, and says so in the journal for the first of a connection.
 drop_line() {
     dropped_lines=$((dropped_lines + 1))
@@ -159,7 +170,7 @@ drop_line() {
 # hold_connection — opens the connection and takes its lines until it ends, or until no good line
 # came for silence_limit_s. Sets connection_gave_a_line when at least one was good.
 hold_connection() {
-    local line read_status good_line_deadline_s seconds_left
+    local line read_status good_line_deadline_us
     dropped_lines=0
     connection_gave_a_line=''
     # ssh's input is a pipe the link holds open and never writes. It is the report's input on the
@@ -170,11 +181,10 @@ hold_connection() {
     local coprocess_output=${LINK_SSH[0]} coprocess_input=${LINK_SSH[1]}
     exec {from_report_fd}<&"$coprocess_output" {to_report_fd}>&"$coprocess_input"
     exec {coprocess_output}<&- {coprocess_input}>&-
-    good_line_deadline_s=$(( EPOCHSECONDS + silence_limit_s ))
+    good_line_deadline_us=$(( ${EPOCHREALTIME/./} + silence_limit_s * MICROSECONDS_PER_SECOND ))
     while :; do
-        seconds_left=$(( good_line_deadline_s - EPOCHSECONDS ))
-        if (( seconds_left > 0 )); then
-            IFS= read -r -t "$seconds_left" -n "$READ_CHUNK_BYTES" -u "$from_report_fd" line
+        if time_left_until "$good_line_deadline_us"; then
+            IFS= read -r -t "$REPLY" -n "$READ_CHUNK_BYTES" -u "$from_report_fd" line
             read_status=$?
         else
             read_status=$(( READ_TIMEOUT_STATUS_ABOVE + 1 ))
@@ -196,7 +206,7 @@ hold_connection() {
             continue
         fi
         connection_gave_a_line=yes
-        good_line_deadline_s=$(( EPOCHSECONDS + silence_limit_s ))
+        good_line_deadline_us=$(( ${EPOCHREALTIME/./} + silence_limit_s * MICROSECONDS_PER_SECOND ))
         write_state yes
     done
     close_connection
