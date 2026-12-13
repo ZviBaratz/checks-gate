@@ -22,6 +22,10 @@ All notable changes to this project are documented here. The format follows
 - **A label looks past `timeout`, `systemd-run`, `bash` and `python -m`** to the command they start,
   as it did past `env`: `timeout 600 npm test` is `npm test`. When `checks` cannot tell for certain,
   the label is the wrapper's own name.
+- **A label names the script that `npm run` starts:** `npm run lint`, where it was `npm run`. So for
+  `npm run-script`, `pnpm run`, `pnpm run-script`, `yarn run`, `bun run` and `deno task` too. The name
+  passes the rule a subcommand passes; a command's need is not looked up by it. The link to another
+  machine takes such a label of three words from `checks-report`, and no other.
 - **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
   likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
   `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
@@ -68,6 +72,9 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - **The argument of an `env` option that `checks` does not know no longer reaches the label.**
+- **`umask` in a `bash -c` string is passed over as a command that only prepares,** as `cd` is:
+  `bash -c 'cd web && umask 022 && pre-commit run'` is `pre-commit run`, where it was `umask`, and
+  needs 1088 MiB as `pre-commit` does, where it needed the default 1536.
 - **A call interrupted as its run was about to start is journaled before its run record goes,** as
   every other run is.
 - **A `starved` line's `detail` holds `memory.high=` and `memory.swap.max=` once,** as read when the
