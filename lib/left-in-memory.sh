@@ -13,10 +13,13 @@
 # its own scope, and is left out both times; and a run during which another
 # heavy run ended is told nothing, since the difference is then not its own.
 #
-# Which folder is a guess, since the kernel does not tell whose a page is: the
-# one with the most that was written during the run, as long as it can account
-# for what was left. Other programs write to /tmp too: one that holds more than
-# was left is not the run's, and one that holds less than half explains little.
+# Which folder is a guess, since the kernel does not tell whose a page is: of
+# the entries of /tmp in which files were written during the run, the one whose
+# size is closest to what was left, as long as it can account for it. Other
+# programs write to /tmp too: one that holds more than was left is not the
+# run's, and one that holds less than half explains little. The folder named is
+# the deepest in that entry that holds all those files: a folder that many runs
+# share, such as pytest's, is not named whole.
 #
 # Doubt is never said: a slice file that cannot be read prints nothing, and a
 # run's status never depends on any of this.
@@ -139,32 +142,74 @@ find_memory_dirs() {
     return 0
 }
 
-# find_left_folder LEFT_BYTES — sets LEFT_FOLDER to the entry of a memory
-# directory (find_memory_dirs) in which this user's files written since
-# RUN_STARTED_AT take the most, among those that can account for LEFT_BYTES
-# (LEFT_FOLDER_LEAST_PERCENT to LEFT_FOLDER_MOST_PERCENT of it), and
-# LEFT_FOLDER_BYTES to what they take. LEFT_FOLDER is empty when there is none.
-# A file's change time decides: cp and npm set a modification time of old.
+# narrow_common_folder FOLDER PATH_BELOW — sets COMMON_FOLDER to the deepest
+# folder, below a memory directory, that holds both FOLDER and PATH_BELOW, a
+# file's path there: FOLDER with components dropped from its end until it is
+# PATH_BELOW's folder or one of its parents. An empty FOLDER stands for no file
+# yet: COMMON_FOLDER is then PATH_BELOW's folder, or PATH_BELOW itself for a
+# file at the top of the memory directory, which is an entry of its own.
+narrow_common_folder() {
+    local file_folder=${2%/*}
+    COMMON_FOLDER=$1
+    if [[ -z $COMMON_FOLDER ]]; then
+        COMMON_FOLDER=$file_folder
+        return 0
+    fi
+    # Quoted, the folder is matched as written, whatever characters it holds.
+    # Files of one entry share its first component, so the loop stops there.
+    while [[ $file_folder != "$COMMON_FOLDER" && $file_folder != "$COMMON_FOLDER"/* &&
+             $COMMON_FOLDER == */* ]]; do
+        COMMON_FOLDER=${COMMON_FOLDER%/*}
+    done
+}
+
+# find_left_folder LEFT_BYTES — sets LEFT_FOLDER to where this user's files
+# written since RUN_STARTED_AT most likely account for LEFT_BYTES, and
+# LEFT_FOLDER_BYTES to what they take. Each entry of a memory directory
+# (find_memory_dirs) is weighed by what such files take in it: of the entries
+# that can account for LEFT_BYTES (LEFT_FOLDER_LEAST_PERCENT to
+# LEFT_FOLDER_MOST_PERCENT of it), the one closest to it wins. LEFT_FOLDER is
+# the deepest folder in that entry that holds every one of those files
+# (narrow_common_folder): a folder many runs share is not named whole. It is
+# empty when no entry can account for LEFT_BYTES. A file's change time decides:
+# cp and npm set a modification time of old.
 find_left_folder() {
-    local left_bytes=$1 block_count memory_dir path_below entry_path entry_bytes
-    local -A bytes_by_entry=()
+    local left_bytes=$1 block_count memory_dir path_below entry_name entry_path entry_bytes
+    local entry_distance best_distance=''
+    local -A bytes_by_entry=() folder_below_by_entry=()
     LEFT_FOLDER='' LEFT_FOLDER_BYTES=0
     find_memory_dirs
     (( ${#MEMORY_DIRS[@]} > 0 )) || return 0
     # Other users' directories cannot be read, and hold nothing of the run's.
     while IFS=$'\t' read -r -d '' block_count memory_dir path_below; do
-        entry_path="$memory_dir/${path_below%%/*}"
+        entry_name=${path_below%%/*}
+        entry_path="$memory_dir/$entry_name"
         bytes_by_entry[$entry_path]=$(( ${bytes_by_entry[$entry_path]:-0} + block_count * FIND_BLOCK_BYTES ))
+        narrow_common_folder "${folder_below_by_entry[$entry_path]-}" "$path_below"
+        folder_below_by_entry[$entry_path]=$COMMON_FOLDER
     done < <(find "${MEMORY_DIRS[@]}" -xdev -type f -user "$UID" -newerct "@$RUN_STARTED_AT" \
                   -printf '%b\t%H\t%P\0' 2>/dev/null)
     for entry_path in "${!bytes_by_entry[@]}"; do
         entry_bytes=${bytes_by_entry[$entry_path]}
-        if (( entry_bytes > LEFT_FOLDER_BYTES &&
-              entry_bytes * WHOLE_PERCENT <= left_bytes * LEFT_FOLDER_MOST_PERCENT &&
-              entry_bytes * WHOLE_PERCENT >= left_bytes * LEFT_FOLDER_LEAST_PERCENT )); then
-            LEFT_FOLDER=$entry_path LEFT_FOLDER_BYTES=$entry_bytes
+        (( entry_bytes * WHOLE_PERCENT <= left_bytes * LEFT_FOLDER_MOST_PERCENT &&
+           entry_bytes * WHOLE_PERCENT >= left_bytes * LEFT_FOLDER_LEAST_PERCENT )) || continue
+        entry_distance=$(( entry_bytes - left_bytes ))
+        (( entry_distance < 0 )) && entry_distance=$(( -entry_distance ))
+        if [[ -z $best_distance ]] || (( entry_distance < best_distance )); then
+            # The entry's path less its name is the memory directory, and the
+            # folder below that starts with the entry's name.
+            LEFT_FOLDER="${entry_path%/*}/${folder_below_by_entry[$entry_path]}"
+            LEFT_FOLDER_BYTES=$entry_bytes best_distance=$entry_distance
         fi
     done
+}
+
+# set_printable_path PATH — sets PRINTABLE_PATH to PATH with each control
+# character replaced by a space, as the journal does with a line break and a
+# tab: a folder's name cannot split a line on stderr, nor send the terminal a
+# sequence. The path is for reading, not to be used.
+set_printable_path() {
+    PRINTABLE_PATH=${1//[[:cntrl:]]/ }
 }
 
 # report_left_in_memory — once a heavy run has ended and its scope is stopped:
@@ -188,7 +233,8 @@ report_left_in_memory() {
     find_left_folder "$left_bytes"
     folder_text='in files checks could not place'
     if [[ -n $LEFT_FOLDER ]]; then
-        folder_text="most likely $LEFT_FOLDER ($(( LEFT_FOLDER_BYTES / BYTES_PER_MIB )) MiB)"
+        set_printable_path "$LEFT_FOLDER"
+        folder_text="most likely $PRINTABLE_PATH ($(( LEFT_FOLDER_BYTES / BYTES_PER_MIB )) MiB)"
         add_run_detail "left_path=$LEFT_FOLDER"
     fi
     printf 'checks: %s — left %s MiB in memory when it ended, %s; until they are deleted, every later run has that much less of the memory and swap of %s\n' \
@@ -220,7 +266,8 @@ recorded_left_folders_text() {
     while (( named_count < MAX_FOLDERS_NAMED )) &&
           IFS=$'\t' read -r left_mib left_time recorded_label left_path; do
         holds_what_was_left "$left_path" "$left_time" || continue
-        folders_text+="${folders_text:+, }$left_path ($left_mib MiB, left by $recorded_label"
+        set_printable_path "$left_path"
+        folders_text+="${folders_text:+, }$PRINTABLE_PATH ($left_mib MiB, left by $recorded_label"
         folders_text+=" on ${left_time:0:JOURNAL_DATE_LENGTH})"
         named_count=$(( named_count + 1 ))
     done < <(awk -F'\t' '

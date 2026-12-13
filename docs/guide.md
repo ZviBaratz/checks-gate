@@ -303,9 +303,16 @@ checks: npm test — left 764 MiB in memory when it ended, most likely /tmp/suit
 
 - **The size is measured:** what the slice holds in swap and in files in RAM, after the run less
   before it.
-- **The folder is a guess:** the entry of `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` in which the most
-  was written during the run, if it holds between half and 110% of that size. Otherwise the line says
-  `checks` could not place the files.
+- **The folder is a guess:** of the entries of `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` in which
+  files were written during the run, the one where what was written comes closest to that size, if it
+  is between half and 110% of it. The line names the deepest folder in that entry that holds all those
+  files: a run that wrote below `/tmp/pytest-of-you/pytest-7` is told that folder, not
+  `/tmp/pytest-of-you`, which other runs share, unless something else of yours wrote in that shared
+  folder while it ran. `checks` cannot tell whose a file is. If no entry fits, the line says `checks` could not
+  place the files.
+- **A control character in a folder's name is shown as a space,** here and in the advice to a starved
+  run, so a name cannot break the line. The journal keeps the name as it is, except a line break or
+  a tab, which become a space there too.
 - **`checks` deletes nothing.** The files may be wanted.
 - **The journal keeps both,** as `left_mib=N left_path=PATH` in `detail`:
 
@@ -840,7 +847,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (278 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (282 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 

@@ -2537,6 +2537,22 @@ readonly LEFT_BYTES=$(( LEFT_MIB * 1024 * 1024 ))
 readonly ALREADY_HELD_BYTES=893386752
 # Larger than what the run left, so it cannot be the run's.
 readonly OTHER_PROGRAM_MIB=200
+# What a run left, written as two files of half of it.
+readonly HALF_LEFT_MIB=$(( LEFT_MIB / 2 ))
+# Two folders that fit beside the run's own of LEFT_MIB: one larger and closer
+# (106%), one smaller and farther (86%).
+readonly CLOSE_LARGER_MIB=74
+readonly FARTHER_SMALLER_MIB=60
+# A folder's name with a line break and an escape sequence, and how a line on
+# stderr shows it: each control character a space.
+readonly CONTROL_CHARACTERS_NAME=$'odd\e[2Jname\nchecks: fake'
+readonly CONTROL_CHARACTERS_SHOWN='odd [2Jname checks: fake'
+# How the journal keeps that name: the line break a space, the escape as it is.
+readonly CONTROL_CHARACTERS_JOURNALED=$'odd\e[2Jname checks: fake'
+# A recorded folder's name with an escape sequence, which the journal keeps,
+# and how the advice shows it.
+readonly ESCAPE_CHARACTER_NAME=$'left\e[2Jescape'
+readonly ESCAPE_CHARACTER_SHOWN='left [2Jescape'
 readonly LEFT_ROW_LABEL=left-row
 # The folder the 12-07 run left, and how the journal told of it.
 readonly RECORDED_LEFT_MIB=764
@@ -2584,12 +2600,17 @@ run_leaving() {
 said_left() {
     grep -c -F 'in memory when it ended' "$T/out"
 }
+# remove_memory_dir — removes the files a row of this section left in
+# MEMORY_DIR, so that they do not add up while the table runs.
+remove_memory_dir() {
+    rm -rf -- "${MEMORY_DIR:?}" || cannot_run "removing $MEMORY_DIR"
+}
 
 left_root
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/left here/suite/file" "$LEFT_MIB")
 check "a run that leaves files in memory is told how much, and the folder, and the journal has both" \
-      "$rc:$(said_left):$(out_has "$LEFT_ROW_LABEL — left $LEFT_MIB MiB in memory when it ended"):$(out_has "$MEMORY_DIR/left here ($LEFT_MIB MiB)"):$(journal_field detail)" \
-      "0:1:1:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/left here"
+      "$rc:$(said_left):$(out_has "$LEFT_ROW_LABEL — left $LEFT_MIB MiB in memory when it ended"):$(out_has "$MEMORY_DIR/left here/suite ($LEFT_MIB MiB)"):$(journal_field detail)" \
+      "0:1:1:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/left here/suite"
 
 left_root
 rc=$(run_leaving 0 "$ALREADY_HELD_BYTES")
@@ -2614,25 +2635,70 @@ check "a byte under 64 MiB is not said, and 64 MiB is" \
       "$left_just_under $rc:$(said_left):$(journal_field detail)" "0:0: 0:1:left_mib=64"
 
 # Another program fills /tmp while the run lives: more than the run left in all.
+# It is the only folder written, so nothing but the bound keeps it from being
+# named.
 left_root
-rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" \
-    "$MEMORY_DIR/other/file" "$OTHER_PROGRAM_MIB" "$MEMORY_DIR/own/file" "$LEFT_MIB")
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/other/file" "$OTHER_PROGRAM_MIB")
 check "a larger folder another program wrote meanwhile is not blamed on the run" \
-      "$rc:$(journal_field detail):$(out_has "$MEMORY_DIR/other")" "0:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/own:0"
+      "$rc:$(journal_field detail):$(out_has "$MEMORY_DIR/other"):$(out_has 'in files checks could not place')" \
+      "0:left_mib=$LEFT_MIB:0:1"
+remove_memory_dir
 
 left_root
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/small/file" 34)
 check "a folder with less than half of what the run left is not named" \
       "$rc:$(said_left):$(journal_field detail):$(out_has "$MEMORY_DIR/small")" "0:1:left_mib=$LEFT_MIB:0"
 
-# The folder was there before: only what the run wrote in it counts.
+# A folder many runs share, as pytest's is, was there before: only what the run
+# wrote in it counts, and the folder named is the deepest that holds all of
+# that, not the shared one, which holds other runs' files too.
 left_root
-mkdir "$MEMORY_DIR/shared" || cannot_run "making $MEMORY_DIR/shared"
-fallocate -l "${OTHER_PROGRAM_MIB}MiB" "$MEMORY_DIR/shared/old" || cannot_run "writing $MEMORY_DIR/shared/old"
-rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/shared/new" "$LEFT_MIB")
-check "in a folder that was there before, only what was written during the run counts" \
-      "$rc:$(out_has "$MEMORY_DIR/shared ($LEFT_MIB MiB)"):$(journal_field detail)" \
-      "0:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/shared"
+mkdir -p "$MEMORY_DIR/shared/run-1" || cannot_run "making $MEMORY_DIR/shared/run-1"
+fallocate -l "${OTHER_PROGRAM_MIB}MiB" "$MEMORY_DIR/shared/run-1/old" ||
+    cannot_run "writing $MEMORY_DIR/shared/run-1/old"
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" \
+    "$MEMORY_DIR/shared/run-7/first/file" "$HALF_LEFT_MIB" "$MEMORY_DIR/shared/run-7/second/file" "$HALF_LEFT_MIB")
+check "in a folder many runs share, only what the run wrote counts, and the deepest folder that holds it all is named" \
+      "$rc:$(out_has "$MEMORY_DIR/shared/run-7 ($LEFT_MIB MiB)"):$(journal_field detail)" \
+      "0:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/shared/run-7"
+remove_memory_dir
+
+# narrowed_folder PATH_BELOW... — prints the folder narrow_common_folder makes
+# of files at PATH_BELOW..., below a memory directory, taken in that order. Call
+# it in a $(…) only: it loads left-in-memory.sh, which the rest of the table
+# does not call in this shell. Through a run, find decides the order.
+narrowed_folder() {
+    local path_below
+    # shellcheck source=SCRIPTDIR/../lib/left-in-memory.sh
+    source "$CHECKS_LIB_DIR/left-in-memory.sh" || cannot_run "loading left-in-memory.sh"
+    COMMON_FOLDER=''
+    for path_below in "$@"; do
+        narrow_common_folder "$COMMON_FOLDER" "$path_below"
+    done
+    printf '%s' "$COMMON_FOLDER"
+}
+check "the folder named holds every file, in either order, though one name begins another or reads as a pattern" \
+      "$(narrowed_folder e/run-1/f e/run-10/f):$(narrowed_folder e/run-10/f e/run-1/f):$(narrowed_folder 'e/[ab]/f' e/a/f):$(narrowed_folder e/run-7/f e/run-7/g)" \
+      "e:e:e:e/run-7"
+
+# Three folders that could each account for what was left: the closest in size
+# is named, not the largest, nor the smallest.
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/larger/file" "$CLOSE_LARGER_MIB" \
+    "$MEMORY_DIR/own/file" "$LEFT_MIB" "$MEMORY_DIR/smaller/file" "$FARTHER_SMALLER_MIB")
+check "of folders that could each account for what was left, the closest in size is named" \
+      "$rc:$(journal_field detail)" "0:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/own"
+remove_memory_dir
+
+# A folder whose name holds a line break and an escape sequence: the line on
+# stderr stays one line, with a space for each. The journal keeps the path as it
+# is, but for the line break, which it makes a space as it does in any field.
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/$CONTROL_CHARACTERS_NAME/file" "$LEFT_MIB")
+check "a control character in the folder's name is a space on stderr, so the line is not split" \
+      "$rc:$(out_has "$MEMORY_DIR/$CONTROL_CHARACTERS_SHOWN ($LEFT_MIB MiB)"):$(grep -c -e '^checks: fake' -e $'\e' "$T/out"):$(journal_field detail)" \
+      "0:1:0:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/$CONTROL_CHARACTERS_JOURNALED"
+remove_memory_dir
 
 # How the run of 2026-12-07 ended: stopped, so nothing cleaned up after it.
 left_root
@@ -2734,6 +2800,17 @@ rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
 check "a recorded folder emptied since, or made again since, is not named; one written in its record's second is" \
       "$rc:$(out_has left-emptied):$(out_has left-remade):$(out_has "clear that first: $ROOT/left-just-now ($LEFT_MIB MiB, left by late-suite on ${file_changed_time%%T*})")" \
       "122:0:0:1"
+
+# The journal keeps an escape character in a recorded folder's name: the advice
+# shows it as a space, as the line of the run that left it did.
+starved_run_root
+export STUB_RUN_SWAP_BYTES=0
+make_left_folder "$ROOT/$ESCAPE_CHARACTER_NAME"
+journal_left escape-suite "$RECORDED_LEFT_MIB" "$ROOT/$ESCAPE_CHARACTER_NAME"
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "a control character in a recorded folder's name is a space in the advice" \
+      "$rc:$(out_has "clear that first: $ROOT/$ESCAPE_CHARACTER_SHOWN ($RECORDED_LEFT_MIB MiB"):$(grep -c $'\e' "$T/out")" \
+      "122:1:0"
 
 # The run's own swap is most of it: what others left is not what to change.
 starved_run_root
@@ -3893,7 +3970,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=278
+EXPECTED_ROWS=282
 
 # ==============================================================================
 section "the count this table is documented as running"
