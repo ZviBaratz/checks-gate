@@ -33,7 +33,8 @@ readonly LINK_VALUE_PATTERNS
 # The fields of a job, in order, split on `|`.
 readonly -a LINK_JOB_FIELDS=(label project started_at source remote_run)
 declare -A LINK_JOB_PATTERNS=(
-    [label]='^([A-Za-z0-9][A-Za-z0-9._+-]{0,31}( [A-Za-z][A-Za-z._+-]{0,31})?)?$'
+    # As checks-report's LABEL_PATTERN: a program's name and at most two more words.
+    [label]='^([A-Za-z0-9][A-Za-z0-9._+-]{0,31}( [A-Za-z][A-Za-z._+-]{0,31}( [a-z][a-z_-]{0,19})?)?)?$'
     [project]='^([A-Za-z0-9][A-Za-z0-9._-]{0,63})?$'
     [started_at]='^([1-9][0-9]{0,11})?$'
     [source]='^(checks|other)$'

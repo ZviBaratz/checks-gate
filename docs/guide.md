@@ -157,6 +157,11 @@ checks --status
   | `bash -c 'cd web && npm test \| tail'` | `npm test` |
   | `bash -x scripts/test-x.sh` | `bash test-x.sh` |
 
+- **A subcommand that only starts a script of the project's is followed by that script's name:**
+  `npm run lint` is `npm run lint`, where it was `npm run`. So for `npm run`, `npm run-script`,
+  `pnpm run`, `pnpm run-script`, `yarn run`, `bun run` and `deno task`. The name passes the rule a
+  subcommand passes, so `npm run build:prod`, `npm run test2` and `npm run --silent lint` stay
+  `npm run`. A command's need is not looked up by it.
 - **In doubt, the label is the wrapper's own name.** An option `checks` does not know ends the
   search, since its argument could be taken for the command. So does a quote, a `$` or a
   redirection in a `bash -c` string before the command's name: `bash -c 'cd "$DIR" && make'` is
@@ -169,7 +174,8 @@ checks --status
     (`checks -- 'TOKEN=x make'`) is not shown, unless a file has that name. The label is then
     `command`.
   - **What is left:** a secret of at most 20 lower-case letters, `_` and `-`, given as a program's
-    very first argument, reads as a subcommand.
+    very first argument, reads as a subcommand, and given as the script `npm run` or the like starts,
+    as that script's name.
 - **The scope is described as `checks: <label>`** for the same reason. Without
   `--description=`, systemd would write the whole command line into the user journal.
 
@@ -508,7 +514,7 @@ link, there is no file. Every value but `format`, `machine`, `checked_at` and `r
 
 | Key of a job | Holds |
 |---|---|
-| `label` | the program's name and at most one more word with no digit in it. `null` when the machine cannot name it |
+| `label` | the program's name and at most two more words with no digit in them, the third of at most 20 lower-case letters, `_` and `-`: `npm run lint`. `null` when the machine cannot name it |
 | `project` | the repository's name |
 | `started_at` | when it started, by the machine's clock |
 | `source` | `checks` when a `checks` call sent it, `other` for work started there directly |
@@ -834,7 +840,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (275 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (278 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 
@@ -880,12 +886,12 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-checks-format.sh`** (71 rows, hermetic) is the table for
+**`scripts/test-checks-format.sh`** (93 rows, hermetic) is the table for
 [what other programs read](#reading-the-gates-state): every documented key in files the gate and the
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear
 nowhere.
 
-**`scripts/test-checks-link.sh`** (45 rows, hermetic) is the table for
+**`scripts/test-checks-link.sh`** (48 rows, hermetic) is the table for
 [the link to another machine](#other-machines). A stand-in for `ssh` plays each connection, with the
 real report where a row needs it, and a stand-in for `sleep` records each wait. It checks the
 report's lines and when it sends them, its reading of suite-slot's folder, with slots held by real

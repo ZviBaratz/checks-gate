@@ -22,6 +22,10 @@ if [[ $(declare -p SUBCOMMAND_PATTERN 2>/dev/null) != 'declare -r'* ]]; then
     readonly SUBCOMMAND_PATTERN='^[a-z][a-z_-]{0,19}$'
     # Programs whose second word is text, never a subcommand.
     readonly TEXT_PROGRAMS=' echo printf '
+    # A program and its subcommand that only start a script of the project's,
+    # named by the next word: `npm run lint`. The script's name is kept in the
+    # label when it passes SUBCOMMAND_PATTERN, as a subcommand does.
+    readonly SCRIPT_RUNNER_SUBCOMMANDS='|npm run|npm run-script|pnpm run|pnpm run-script|yarn run|bun run|deno task|'
     # What a program's name or path is made of, read whole: the last part of a
     # piece of a command line or of a URL can look like a name.
     readonly PROGRAM_WORD_PATTERN='^[A-Za-z0-9_./~][A-Za-z0-9_./~+-]*$'
@@ -69,8 +73,9 @@ if [[ $(declare -p SUBCOMMAND_PATTERN 2>/dev/null) != 'declare -r'* ]]; then
     readonly SHELL_SEPARATORS_PATTERN=$'^[;&|\n]+'
     readonly SHELL_ASSIGNMENT_PATTERN='^[A-Za-z_][A-Za-z0-9_]*\+?='
     # Commands that only prepare the one the string is for.
-    readonly SHELL_SETUP_COMMANDS=' cd pushd popd set shopt export declare readonly unset source . ulimit umask
- trap command test mkdir rm sleep : true echo exit '
+    # Matched as " WORD ", so its line breaks with a continuation, never a newline in the value.
+    readonly SHELL_SETUP_COMMANDS=" cd pushd popd set shopt export declare readonly unset source . ulimit umask \
+trap command test mkdir rm sleep : true echo exit "
     # Of those, the ones that can run a program or a script of their own: a
     # string that uses one runs more than the command its label names.
     readonly SHELL_SETUP_COMMANDS_THAT_RUN_CODE=' source . command trap '
@@ -320,13 +325,15 @@ find_labelled_words() {
 # wrappers that only start it (find_labelled_words): the basename of its first
 # word, plus the script an interpreter runs, or its second word when that is a
 # subcommand (SUBCOMMAND_PATTERN), or the basename of the second word when it
-# names an existing file. A first word that is neither a file nor made as a
+# names an existing file. After a subcommand that only starts a script of the
+# project's (SCRIPT_RUNNER_SUBCOMMANDS), its third word too when that passes
+# SUBCOMMAND_PATTERN. The need is not looked up by that third word (needs.sh). A first word that is neither a file nor made as a
 # program's name or path is (PROGRAM_WORD_PATTERN) is an assignment, a URL or a whole
 # command line, and is not shown. A caller with --label text passes that through unchanged instead. Returns 0.
 command_label() {
     # So that a-z in a pattern is those 26 letters, in every locale.
     local LC_ALL=C
-    local program_word label_text second_word second_word_name
+    local program_word label_text second_word second_word_name third_word
     local -a LABEL_WORDS
     # The label reads neither LABEL_COMMAND_IS_ALONE nor LABEL_PAST_WRAPPER;
     # they are local only so that find_labelled_words does not set them for the
@@ -345,6 +352,10 @@ command_label() {
         label_text+=" $LABEL_SCRIPT_NAME"
     elif [[ $second_word =~ $SUBCOMMAND_PATTERN ]]; then
         [[ $TEXT_PROGRAMS == *" $label_text "* ]] || label_text+=" $second_word"
+        third_word=${LABEL_WORDS[2]-}
+        if [[ $SCRIPT_RUNNER_SUBCOMMANDS == *"|$label_text|"* && $third_word =~ $SUBCOMMAND_PATTERN ]]; then
+            label_text+=" $third_word"
+        fi
     elif [[ -n $second_word && -e $second_word ]]; then
         path_basename second_word_name "$second_word"
         label_text+=" $second_word_name"

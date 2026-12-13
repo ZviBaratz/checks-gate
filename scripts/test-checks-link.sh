@@ -321,6 +321,17 @@ check "a held slot with no job file is a job with an empty label" \
       "$(jobs_sent)" "job=npm test|web|1700000000|other| job=|||other|"
 release_slots
 
+suite_slot_root
+hold_slot 1
+write_job 1 "$$" "$own_start_time" 'npm run lint'
+hold_slot 2
+write_job 2 "$$" "$own_start_time" 'npm run lint now'
+hold_slot 3
+write_job 3 "$$" "$own_start_time" 'npm run lint2'
+check "a label of three words is sent; one of four, or whose third has a digit, goes empty" \
+      "$(jobs_sent)" "job=npm run lint|web|1700000000|other| job=|web|1700000000|other| job=|web|1700000000|other|"
+release_slots
+
 # Beside slot 1, held: slot 2, free, whose job file's process lives, with a waiter's line and a
 # POSIX lock on its inode; and slot 3, free, with a killed job's file left behind.
 suite_slot_root
@@ -497,6 +508,8 @@ bad_lines=(
     "${GOOD_LINE}	job=npm test|web|1|checks"
     "${GOOD_LINE}	job=npm test|web|1|nobody|"
     "${GOOD_LINE}	job=curl -u me:$MADE_UP_TOKEN|web|1|checks|"
+    "${GOOD_LINE}	job=npm run lint now|web|1|checks|"
+    "${GOOD_LINE}	job=npm run $MADE_UP_TOKEN|web|1|checks|"
     "no format at all"
 )
 # The check alone, on each: none may be taken, and what was kept stays as it was.
@@ -513,6 +526,36 @@ bad_lines=(
 ) >"$ROOT/bad_lines_taken"
 check "each of ${#bad_lines[@]} bad lines fails the check, and leaves what was kept as it was" \
       "$(cat "$ROOT/bad_lines_taken")" ""
+
+# The longest line the report can send: every field and LINK_MAX_JOBS jobs at their longest, each
+# with a label of three words. It must fit the link's limit and be taken whole.
+(
+    # shellcheck source=SCRIPTDIR/../lib/link-line.sh
+    source "$REPOSITORY_DIR/lib/link-line.sh"
+    printf -v longest_program '%032d' 0
+    printf -v longest_subcommand '%32s' ''
+    printf -v longest_script '%20s' ''
+    printf -v longest_name '%064d' 0
+    longest_label="$longest_program ${longest_subcommand// /a} ${longest_script// /b}"
+    longest_job="job=$longest_label|$longest_name|999999999999|checks|$longest_name"
+    longest_line=$'format=1\tload1=9999.99\tcpus=9999\tmem_available_mib=99999999\tslots_total=999'
+    longest_line+=$'\tload_limit=9999.99\twaiting=9999\taccepting=yes\trefuses_because=memory'
+    for (( job_index = 0; job_index < LINK_MAX_JOBS; job_index++ )); do
+        longest_line+=$'\t'"$longest_job"
+    done
+    take_line "$longest_line" && printf 'taken '
+    (( ${#longest_line} <= LINK_LINE_MAX_BYTES )) && printf 'fits'
+) >"$ROOT/longest_line_taken"
+check "the longest line the report can send, with three-word labels, fits the limit and is taken" \
+      "$(cat "$ROOT/longest_line_taken")" "taken fits"
+(
+    # shellcheck source=SCRIPTDIR/../lib/link-line.sh
+    source "$REPOSITORY_DIR/lib/link-line.sh"
+    take_line "${GOOD_LINE}	job=npm run lint|web|1|checks|" && printf '%s' "$machine_jobs_json"
+) >"$ROOT/three_word_label"
+check "a job whose label is three words is taken as it is" \
+      "$(cat "$ROOT/three_word_label")" \
+      '[{"label":"npm run lint","project":"web","started_at":1,"source":"checks","remote_run":null}]'
 
 for bad_line in "${bad_lines[@]}"; do printf '%s\n' "$bad_line" >&"$lines_fd"; done
 printf '%s\n' "${GOOD_LINE/load1=0.50/load1=7.00}" >&"$lines_fd"
@@ -633,7 +676,7 @@ check "a name that is not an ssh name is refused, status 64" \
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in silence and the
 # suite would print a green total.
-EXPECTED_ROWS=45
+EXPECTED_ROWS=48
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-link.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1
