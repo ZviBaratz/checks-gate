@@ -38,6 +38,11 @@ readonly FIND_BLOCK_BYTES=512
 readonly MEMORY_FILESYSTEM_TYPE=tmpfs
 # How many folders the advice to a starved run names.
 readonly MAX_FOLDERS_NAMED=3
+# The journal's time is cut to the second, and its first characters are the
+# date. A file written in the second its run's end event is dated was written
+# before that event, so a file counts as the run's up to a second after it.
+readonly JOURNAL_TIME_SLACK_S=1
+readonly JOURNAL_DATE_LENGTH=10
 
 # read_slice_held_bytes VARIABLE — sets VARIABLE to what SLICE_NAME holds in
 # swap and in files in RAM (the shmem of its memory.stat). Returns 1, printing
@@ -143,16 +148,33 @@ report_left_in_memory() {
         "$RUN_LABEL" "$left_mib" "$folder_text" "$SLICE_NAME" >&2
 }
 
+# holds_what_was_left PATH LEFT_TIME — succeeds when PATH is, or holds, a file
+# last changed no later than LEFT_TIME, the journal's time of the run that left
+# PATH: some of what that run left is still there. A folder that has been
+# emptied since, or removed and made again (by a restart too, which empties
+# every directory held in memory), holds none: clearing it would free nothing
+# of what the journal tells of. Fails too when LEFT_TIME cannot be read as a
+# time, or PATH is gone.
+holds_what_was_left() {
+    local left_path=$1 left_at file_from_then
+    left_at=$(date -d "$2" +%s 2>/dev/null) || return 1
+    file_from_then=$(find "$left_path" -xdev -type f \
+                          ! -newerct "@$(( left_at + JOURNAL_TIME_SLACK_S ))" -print -quit 2>/dev/null)
+    [[ -n $file_from_then ]]
+}
+
 # recorded_left_folders_text — prints the folders the journal says ended runs
-# left in memory, of those that still exist: the MAX_FOLDERS_NAMED largest, as
+# left in memory, of those that still hold a file from then
+# (holds_what_was_left): the MAX_FOLDERS_NAMED largest, as
 # `PATH (N MiB, left by LABEL on DATE), …`. A path left more than once counts as
 # it was left last. Prints nothing when there is none, or no journal.
 recorded_left_folders_text() {
-    local left_mib left_date recorded_label left_path folders_text='' named_count=0
+    local left_mib left_time recorded_label left_path folders_text='' named_count=0
     while (( named_count < MAX_FOLDERS_NAMED )) &&
-          IFS=$'\t' read -r left_mib left_date recorded_label left_path; do
-        [[ -e $left_path ]] || continue
-        folders_text+="${folders_text:+, }$left_path ($left_mib MiB, left by $recorded_label on $left_date)"
+          IFS=$'\t' read -r left_mib left_time recorded_label left_path; do
+        holds_what_was_left "$left_path" "$left_time" || continue
+        folders_text+="${folders_text:+, }$left_path ($left_mib MiB, left by $recorded_label"
+        folders_text+=" on ${left_time:0:JOURNAL_DATE_LENGTH})"
         named_count=$(( named_count + 1 ))
     done < <(awk -F'\t' '
         # The journal columns: 1 is the time, 4 the label, 15 the detail.
@@ -160,7 +182,7 @@ recorded_left_folders_text() {
             sizes = substr($15, RSTART, RLENGTH)
             gsub(/[^0-9]/, "", sizes)
             path = substr($15, RSTART + RLENGTH)
-            line_by_path[path] = sizes "\t" substr($1, 1, 10) "\t" $4 "\t" path
+            line_by_path[path] = sizes "\t" $1 "\t" $4 "\t" path
         }
         END { for (path in line_by_path) print line_by_path[path] }' "$JOURNAL_PATH" 2>/dev/null | sort -rn)
     printf '%s' "$folders_text"
