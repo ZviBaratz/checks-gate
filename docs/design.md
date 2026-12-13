@@ -158,8 +158,14 @@ and 0.06 of a core for twenty.
 
 ## A command's need
 
-- **`--needs-mib`, else a seed table, else 1536 MiB.** The table matches the basename of the
-  first word, then of the second, after a leading `env`.
+- **`--needs-mib`, else a seed table, else 1536 MiB.** The table matches the words the label is
+  made from, past the same wrappers: the program, then the script an interpreter runs, then the
+  program's first argument. A wrapper in front of a known command must not make it claim more
+  than it needs, since with two runs at once the need decides whether a second one starts.
+- **When the command cannot be told for certain, the need is 1536 MiB.** That covers a wrapper
+  option the label does not know and a `bash -c` string that runs more after its first command:
+  the label names that first command, but the need must not be its alone. A need too large only
+  waits longer; one too small admits a run the machine has no room for.
 - **A need above 8192 MiB is refused with 64.** That is the slice's `MemoryMax`: a contained run
   cannot use more, and a call waiting for memory the machine rarely has would hold the head of
   the queue for an hour.

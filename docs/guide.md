@@ -530,9 +530,13 @@ window /home/me/work/plan/window.lock
 - **The need** is `--needs-mib`, else a match in `lib/needs.tsv`, else 1536 MiB.
 - **A call is admitted** only when `MemAvailable` is at least 2048 MiB plus its need.
 - **The table** has one line per name, `NAME<TAB>MiB`. Lines starting with `#` are comments.
-- **A command matches** by the basename of its first word, then of its second, after a leading
-  `env` with its options and assignments: `pre-commit run` matches `pre-commit`, and
-  `bash scripts/test-x.sh` matches `test-x.sh`.
+- **A command matches** by the words its label is made from, past `env`, `timeout`,
+  `systemd-run`, `bash` or `sh`, and `python -m`: the basename of the program, then of the script
+  an interpreter runs, then of the program's first argument. `pre-commit run` and
+  `timeout 600 pre-commit run` match `pre-commit`; `bash -x scripts/test-x.sh` matches `test-x.sh`.
+- **A command that cannot be told for certain needs 1536 MiB:** behind a wrapper option the label
+  does not know, or in a `bash -c` string that runs more after its first command
+  (`bash -c 'pre-commit run | tee log'`). Give such a call `--needs-mib`.
 - **A table that cannot be read, or holds a bad line,** is ignored whole, with a line on stderr.
   Every command then needs 1536 MiB.
 - **`--needs-mib` above 8192 is refused at once with 64.** That is the slice's `MemoryMax`, so a
