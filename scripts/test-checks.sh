@@ -3131,7 +3131,9 @@ check "a populated scope no record explains blocks, though the slice's other run
 printf 'populated 0\n' >"$unrecorded_scope_dir/cgroup.events" || cannot_run "emptying the unrecorded scope"
 export CHECKS_TEST_MAX_WAIT_S=$WIDE_MAX_WAIT_S
 rc=$(run_checks -- "${MARK_RAN[@]}")
-check "a scope that is there and not populated blocks nothing" "$rc:$(ran_marker)" "0:yes"
+# Beside the first run, which is still live: a call that only waited for it to
+# end would have run too.
+check "a scope that is there and not populated blocks nothing" "$rc:$(ran_marker):$(holder_alive first)" "0:yes:yes"
 stop_holders
 
 # --- passing a head that cannot start ---
@@ -3206,6 +3208,9 @@ rc=$(run_checks --needs-mib "$SMALL_NEED_MIB" -- "${MARK_RAN[@]}")
 check "a run that fits goes past a head that does not fit beside the live run, which waits on" \
       "$head_said_since_when:$rc:$(ran_marker):$(detail_fields beside passed_head):$(holder_alive head)" \
       "yes:0:yes:beside=1 passed_head=1:yes"
+# The call behind must still be waiting when its ticket is read: one that had
+# given up has no ticket, and would say nothing either.
+export CHECKS_TEST_MAX_WAIT_S=$WIDE_MAX_WAIT_S
 start_waiter behind --needs-mib "$LARGE_NEED_MIB"
 behind_said_why=no
 wait_for "$TRIGGER_TIMEOUT_S" waiter_has_reason behind && behind_said_why=yes
@@ -3213,8 +3218,11 @@ wait_for "$TRIGGER_TIMEOUT_S" waiter_has_reason behind && behind_said_why=yes
 sleep "$PAST_ONE_SECOND_S"
 head_wait_is_unchanged=no
 [[ -n $head_wait_first && $(waiter_head_wait head) == "$head_wait_first" ]] && head_wait_is_unchanged=yes
+behind_head_wait=$(waiter_head_wait behind)
+behind_still_waits=no
+waiter_ticket behind >/dev/null && behind_still_waits=yes
 check "the head says once since when it waits, and a call behind it says nothing of that" \
-      "$head_wait_is_unchanged:$behind_said_why:$(waiter_head_wait behind)" "yes:yes:"
+      "$head_wait_is_unchanged:$behind_said_why:$behind_still_waits:$behind_head_wait" "yes:yes:yes:"
 stop_holders
 
 # --- two starved runs: the later one is stopped ---
