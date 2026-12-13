@@ -1217,6 +1217,12 @@ check "a seed need of the one command of a bash -c string" \
 check "a seed need by the second word, where no wrapper is known" \
       "$(need_for_command nice pre-commit run)" 1088
 check "an unknown command behind timeout needs 1536" "$(need_for_command timeout 600 frobnicate)" 1536
+check "behind a wrapper, the program's first argument is not looked up" \
+      "$(need_for_command timeout 60 make pre-commit)" 1536
+check "in a bash -c string, the program's first argument is not looked up" \
+      "$(need_for_command bash -c 'parallel pre-commit ::: a b')" 1536
+check "past python -m, the module's first argument is not looked up" \
+      "$(need_for_command python3 -m pytest pre-commit)" 1536
 check "behind a wrapper option that is not known, the need is 1536" \
       "$(need_for_command timeout --bogus 600 pre-commit run)" 1536
 check "a bash -c string that goes on past its first command needs 1536" \

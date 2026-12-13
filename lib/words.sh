@@ -262,6 +262,8 @@ see_through_shell() {
 # label_python NAME WORD... — sets LABEL_WORDS, and LABEL_SCRIPT_NAME for a
 # script, for the python called NAME with the arguments WORD...: `-m MODULE` is
 # labelled as a command called MODULE, and the code of `-c` never shows.
+# Sets LABEL_PAST_WRAPPER to 1 for `-m`, as find_labelled_words does for a
+# wrapper it sees through.
 label_python() {
     LABEL_WORDS=("$1")
     shift
@@ -270,7 +272,7 @@ label_python() {
     case $FINAL_OPTION_LETTER in
         m)
             [[ $FINAL_OPTION_VALUE =~ $PYTHON_MODULE_PATTERN ]] &&
-                LABEL_WORDS=("$FINAL_OPTION_VALUE" "${@:OPTION_WORD_COUNT+1}")
+                LABEL_WORDS=("$FINAL_OPTION_VALUE" "${@:OPTION_WORD_COUNT+1}") LABEL_PAST_WRAPPER=1
             ;;
         '') label_script "${*:OPTION_WORD_COUNT+1:1}" ;;
     esac
@@ -284,11 +286,13 @@ label_python() {
 # to nothing. Sets LABEL_COMMAND_IS_ALONE to 1 when that command is all ARGV
 # runs but for its wrappers and what only prepares it, and to 0 when a `-c`
 # string on the way runs more after it: the label names the first command, but
-# a need must not be that command's alone.
+# a need must not be that command's alone. Sets LABEL_PAST_WRAPPER to 1 when
+# the words were found inside a wrapper other than `env` (`timeout`,
+# `systemd-run`, a `-c` string, `python -m`), else to 0.
 find_labelled_words() {
     local program_name
     local -a WRAPPED_WORDS=("$@")
-    LABEL_WORDS=() LABEL_SCRIPT_NAME='' LABEL_COMMAND_IS_ALONE=1
+    LABEL_WORDS=() LABEL_SCRIPT_NAME='' LABEL_COMMAND_IS_ALONE=1 LABEL_PAST_WRAPPER=0
     while (( ${#WRAPPED_WORDS[@]} > 0 )); do
         LABEL_WORDS=("${WRAPPED_WORDS[@]}")
         path_basename program_name "${LABEL_WORDS[0]}"
@@ -306,6 +310,9 @@ find_labelled_words() {
         esac
         LABEL_WORDS=("$program_name")
         [[ ${WRAPPED_WORDS[0]-} != -* ]] || WRAPPED_WORDS=()
+        if [[ $program_name != env ]] && (( ${#WRAPPED_WORDS[@]} > 0 )); then
+            LABEL_PAST_WRAPPER=1
+        fi
     done
 }
 
@@ -321,10 +328,11 @@ command_label() {
     local LC_ALL=C
     local program_word label_text second_word second_word_name
     local -a LABEL_WORDS
-    # The label does not read LABEL_COMMAND_IS_ALONE; it is local only so that
-    # find_labelled_words does not set it for the caller.
+    # The label reads neither LABEL_COMMAND_IS_ALONE nor LABEL_PAST_WRAPPER;
+    # they are local only so that find_labelled_words does not set them for the
+    # caller.
     # shellcheck disable=SC2034
-    local LABEL_SCRIPT_NAME LABEL_COMMAND_IS_ALONE
+    local LABEL_SCRIPT_NAME LABEL_COMMAND_IS_ALONE LABEL_PAST_WRAPPER
     find_labelled_words "$@"
     program_word=${LABEL_WORDS[0]-}
     if [[ ! -f $program_word && ! $program_word =~ $PROGRAM_WORD_PATTERN ]]; then

@@ -2,8 +2,8 @@
 # command's need"): how many MiB a known command needs available before it may
 # start. A command matches by the words its label is made from, past `env`,
 # `timeout`, `systemd-run`, `bash` or `sh`, and `python -m`: the basename of
-# the program, then of the script an interpreter runs, then of the program's
-# first argument. A command that matches no line needs UNKNOWN_NEED_MIB, as
+# the program, then of the script an interpreter runs, then (with no wrapper
+# but `env` in front) of the program's first argument. A command that matches no line needs UNKNOWN_NEED_MIB, as
 # does a `bash -c` string that runs more than that command; --needs-mib
 # overrides both.
 #

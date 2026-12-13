@@ -160,7 +160,8 @@ and 0.06 of a core for twenty.
 
 - **`--needs-mib`, else a seed table, else 1536 MiB.** The table matches the words the label is
   made from, past the same wrappers: the program, then the script an interpreter runs, then the
-  program's first argument. A wrapper in front of a known command must not make it claim more
+  program's first argument, this last only with no wrapper but `env` in front, since inside one
+  `timeout 60 make pre-commit` would claim what `pre-commit` needs. A wrapper in front of a known command must not make it claim more
   than it needs, since with two runs at once the need decides whether a second one starts.
 - **When the command cannot be told for certain, the need is 1536 MiB.** That covers a wrapper
   option the label does not know and a `bash -c` string that runs more than the command its label

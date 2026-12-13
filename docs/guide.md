@@ -532,7 +532,8 @@ window /home/me/work/plan/window.lock
 - **The table** has one line per name, `NAME<TAB>MiB`. Lines starting with `#` are comments.
 - **A command matches** by the words its label is made from, past `env`, `timeout`,
   `systemd-run`, `bash` or `sh`, and `python -m`: the basename of the program, then of the script
-  an interpreter runs, then of the program's first argument. `pre-commit run` and
+  an interpreter runs, then, with no wrapper but `env` in front, of the program's first argument.
+  `pre-commit run` and
   `timeout 600 pre-commit run` match `pre-commit`; `bash -x scripts/test-x.sh` matches `test-x.sh`.
 - **A command that cannot be told for certain needs 1536 MiB:** behind a wrapper option the label
   does not know, or in a `bash -c` string that runs more than the command its label names: after

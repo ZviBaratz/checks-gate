@@ -47,7 +47,9 @@ load_known_needs() {
 # UNKNOWN_NEED_MIB. The words are those its label is made from
 # (find_labelled_words in words.sh), past `env`, `timeout`, `systemd-run`,
 # `bash` or `sh`, and `python -m`: the program's name, the script an
-# interpreter runs, then the program's first argument. So
+# interpreter runs, then the program's first argument. That last one only
+# where no wrapper but `env` was crossed, as before: inside one,
+# `timeout 60 make pre-commit` would claim what pre-commit needs. So
 # `timeout 600 pre-commit run` needs what `pre-commit run` does. A `-c` string
 # that runs more than its labelled command (after it, or by `source`, `.`,
 # `command` or `trap` before it) needs UNKNOWN_NEED_MIB, as does a
@@ -68,14 +70,16 @@ need_for_command() {
             "$UNKNOWN_NEED_MIB" >&2
     fi
     local -a LABEL_WORDS
-    local LABEL_SCRIPT_NAME LABEL_COMMAND_IS_ALONE
+    local LABEL_SCRIPT_NAME LABEL_COMMAND_IS_ALONE LABEL_PAST_WRAPPER
     find_labelled_words "$@"
     if (( ! LABEL_COMMAND_IS_ALONE )); then
         printf '%s\n' "$UNKNOWN_NEED_MIB"
         return 0
     fi
     local lookup_word word_name
-    for lookup_word in "${LABEL_WORDS[0]-}" "$LABEL_SCRIPT_NAME" "${LABEL_WORDS[1]-}"; do
+    local -a lookup_words=("${LABEL_WORDS[0]-}" "$LABEL_SCRIPT_NAME")
+    (( LABEL_PAST_WRAPPER )) || lookup_words+=("${LABEL_WORDS[1]-}")
+    for lookup_word in "${lookup_words[@]}"; do
         [[ -n $lookup_word ]] || continue
         path_basename word_name "$lookup_word"
         [[ -n $word_name ]] || continue
