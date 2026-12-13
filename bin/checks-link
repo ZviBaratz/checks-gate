@@ -142,15 +142,26 @@ write_state() {
     write_machine_file "$MACHINE_FILE" "$MACHINE_NAME" "$1" || say "cannot write $MACHINE_FILE"
 }
 
-# drop_rest_of_line — reads and discards up to the end of the line the last read cut short.
-# Succeeds when it reached the end of the line, fails when the connection ended or fell silent first.
+# drop_rest_of_line DEADLINE_US — reads and discards up to the end of the line the last read cut
+# short. Succeeds when it reached the end of the line; fails when the connection ended first, or
+# when DEADLINE_US passed, saying so: a line that never ends is no good line either.
 drop_rest_of_line() {
     local rest_of_line
     while :; do
-        IFS= read -r -t "$silence_limit_s" -n "$READ_CHUNK_BYTES" -u "$from_report_fd" rest_of_line || return 1
+        if ! time_left_until "$1"; then
+            say_silent
+            return 1
+        fi
+        IFS= read -r -t "$REPLY" -n "$READ_CHUNK_BYTES" -u "$from_report_fd" rest_of_line || {
+            (( $? <= READ_TIMEOUT_STATUS_ABOVE )) || say_silent
+            return 1
+        }
         (( ${#rest_of_line} == READ_CHUNK_BYTES )) || return 0
     done
 }
+
+# say_silent — says the connection gave no good line within the limit, and is closed.
+say_silent() { say "no good line from $MACHINE_NAME in ${silence_limit_s} s: closing the connection"; }
 
 # time_left_until DEADLINE_US — sets REPLY to the seconds left until DEADLINE_US, microseconds
 # since 1970, as a decimal `read -t` takes. Fails when none are left.
@@ -190,7 +201,7 @@ hold_connection() {
             read_status=$(( READ_TIMEOUT_STATUS_ABOVE + 1 ))
         fi
         if (( read_status > READ_TIMEOUT_STATUS_ABOVE )); then
-            say "no good line from $MACHINE_NAME in ${silence_limit_s} s: closing the connection"
+            say_silent
             break
         fi
         # A line cut short at the end of the connection is no line.
@@ -198,11 +209,11 @@ hold_connection() {
         # One byte more than the limit was asked for: a read that filled it is a line too long.
         if (( ${#line} == READ_CHUNK_BYTES )); then
             drop_line "longer than $LINK_LINE_MAX_BYTES bytes"
-            drop_rest_of_line || break
+            drop_rest_of_line "$good_line_deadline_us" || break
             continue
         fi
         if ! take_line "$line"; then
-            drop_line "$line_refused_because failed the check"
+            drop_line "it failed the check: $line_refused_because"
             continue
         fi
         connection_gave_a_line=yes

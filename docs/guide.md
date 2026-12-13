@@ -451,7 +451,7 @@ link, there is no file. Every value but `format`, `machine`, `checked_at` and `r
 
 | Key of a job | Holds |
 |---|---|
-| `label` | the program's name and at most one more word with no digit in it, as a label here is. `null` when the machine cannot name it |
+| `label` | the program's name and at most one more word with no digit in it. `null` when the machine cannot name it |
 | `project` | the repository's name |
 | `started_at` | when it started, by the machine's clock |
 | `source` | `checks` when a `checks` call sent it, `other` for work started there directly |
@@ -518,14 +518,14 @@ one ssh connection open.
   journal, with what failed.
 - **When the connection ends,** the file says `reachable: false`, and keeps the last values with their
   time. A connection with no good line for 150 s is taken as hung, or as a report the link cannot
-  read, and closed. The link tries again after
+  read, and closed: a line that never ends counts as none. The link tries again after
   15 s, then twice as long each time, up to once in 10 minutes. That is the one thing it repeats by
   itself, and only while the machine is away.
 - **The key** is the link's own, with no passphrase, since a service has no one to type it. On the
   machine it runs `checks-report` and nothing else: no shell, no forwarding, no terminal.
-- **When the network is cut,** rather than the connection closed, the machine's `sshd` notices only by
-  its own keepalive, after two hours by default, and the report runs until then. `ClientAliveInterval 60`
-  in the machine's `sshd_config` makes that three minutes.
+- **When the network is cut,** rather than the connection closed, the machine's kernel gives up on the
+  connection only when its writes have gone unanswered for about 15 minutes, and the report runs until
+  then. `ClientAliveInterval 60` in the machine's `sshd_config` makes that three minutes.
 
 **What it costs** while the machine answers: on the laptop, `ssh` and one shell, and a line about once a
 minute and at each start and end of a job there; on the machine, one shell that looks every 10 s.
@@ -782,12 +782,12 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear
 nowhere.
 
-**`scripts/test-checks-link.sh`** (33 rows, hermetic) is the table for
+**`scripts/test-checks-link.sh`** (34 rows, hermetic) is the table for
 [the link to another machine](#other-machines). A stand-in for `ssh` plays each connection, with the
 real report where a row needs it, and a stand-in for `sleep` records each wait. It checks the
 report's lines and when it sends them, its end with the connection, the check of each line, the file
-after each line, the end of a connection, the waits between tries, and a connection hung or sending
-only bad lines.
+after each line, the end of a connection, the waits between tries, and a connection hung, sending
+only bad lines, or a line that never ends.
 
 - **Each table asserts its own row total.** "Could not run" is exit 2, never a pass.
 - **A mutation sweep of your own goes through `checks` one mutant per call**, never as one call

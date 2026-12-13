@@ -60,12 +60,15 @@ readonly REPORT_GONE_WITHIN_S=2
 # One byte past the longest line the link takes, of 8192 bytes.
 readonly OVER_LONG_PREFIX_BYTES=8193
 # Long enough for a line, short enough that a report every REPORT_PERIOD_S does not speak again.
-readonly QUIET_AFTER_CHANGE_S=1.5
-readonly CHANGE_PERIOD_S=0.5
+# A look a second, so a heartbeat every six: a change is seen within three, and nothing comes for
+# two and a half seconds after it.
+readonly CHANGE_PERIOD_S=1
+readonly CHANGE_SEEN_WITHIN_S=3
+readonly QUIET_AFTER_CHANGE_S=2.5
+# Longer than NEVER_AGAIN_PERIOD_S: the link does not close the connection itself in that row.
+readonly NEVER_SILENT_LIMIT_S=60
 # Longer than any row waits: a report with this period speaks once, then only at the end of its input.
 readonly NEVER_AGAIN_PERIOD_S=30
-# Long enough for the link to have read a line it was sent.
-readonly LINE_SETTLE_S=0.5
 # The waits between connections, from the first failure to the eighth: they double up to ten minutes.
 readonly EXPECTED_RETRY_WAITS='15 30 60 120 240 480 600 600'
 readonly MADE_UP_TOKEN=madeup5token7
@@ -92,6 +95,9 @@ trap cleanup_table EXIT
 #   fifo        sends what the table writes to $ROOT/lines, until the table closes it
 #   report      runs the real report, as sshd would, with the connection's input
 #   silent      sends nothing and stays open
+#   bad         sends a bad line every 0.1 s
+#   endless     sends one line that never ends, 4 KiB every 0.1 s
+# The report's exit status goes to $ROOT/report-status: the stand-in outlives a killed link.
 readonly SSH_STAND_IN="$T/ssh"
 cat >"$SSH_STAND_IN" <<'STUB' || cannot_run "writing $SSH_STAND_IN"
 #!/usr/bin/env bash
@@ -104,7 +110,9 @@ case $behaviour in
     report)
         "$REPORT_UNDER_TEST" "$CHECKS_TEST_ROOT/slots" <&0 &
         printf '%s\n' "$!" >"$CHECKS_TEST_ROOT/report-pid"
-        wait "$!" ;;
+        wait "$!"
+        printf '%s\n' "$?" >"$CHECKS_TEST_ROOT/report-status" ;;
+    endless) while printf '%04096d' 0; do sleep 0.1; done ;;
     silent) exec sleep 1000 ;;
     bad) while printf 'format=1\tcolour=red\n'; do sleep 0.1; done ;;
     *) printf 'ssh: connect to host: Connection refused\n' >&2; exit 255 ;;
@@ -218,11 +226,11 @@ change_report_fd=${CHANGE_REPORT[0]}
 report_lines=''
 IFS= read -r -t "$WAIT_FOR_TIMEOUT_S" -u "$change_report_fd" first_line && report_lines=${first_line:9:10}
 printf '0.75 0 0 1/1 1\n' >"$ROOT/proc/loadavg.new" && mv "$ROOT/proc/loadavg.new" "$ROOT/proc/loadavg"
-IFS= read -r -t "$WAIT_FOR_TIMEOUT_S" -u "$change_report_fd" second_line && report_lines+=" ${second_line:9:10}"
+IFS= read -r -t "$CHANGE_SEEN_WITHIN_S" -u "$change_report_fd" second_line && report_lines+=" ${second_line:9:10}"
 IFS= read -r -t "$QUIET_AFTER_CHANGE_S" -u "$change_report_fd" _ && report_lines+=" again"
 kill "$CHANGE_REPORT_PID" 2>/dev/null
 exec {held_input_fd}<&-
-check "it sends a line as soon as what it sees changes, and not again for the same" \
+check "it sends a line at the first look after a change, not at the next heartbeat, and not again for the same" \
       "$report_lines" "load1=0.50 load1=0.75"
 
 newroot
@@ -244,7 +252,10 @@ check "it ends, status 0, at the end of its input: the end of the connection" "$
 newroot
 mkfifo "$ROOT/held-input"
 "$REPORT_COMMAND" "$ROOT/slots" <>"$ROOT/held-input" 2>/dev/null | :
-check "it ends when a line cannot be written: killed by SIGPIPE, status 141" "${PIPESTATUS[0]}" 141
+report_status=${PIPESTATUS[0]}
+# 1 where the table was started with SIGPIPE ignored, which bash cannot undo.
+[[ $report_status != 1 ]] || report_status=141
+check "it ends when a line cannot be written: killed by SIGPIPE, status 141" "$report_status" 141
 
 # A job of ours, live, with a token in its label; one with a plain label; a dead one.
 newroot
@@ -348,15 +359,13 @@ printf '%s\n' "${GOOD_LINE/load1=0.50/load1=7.00}" >&"$lines_fd"
 wait_for "the good line after the bad ones" file_says 'f["load1"]' 7.0
 check "the token of a dropped line is nowhere in the file" "$(grep -c -F "$MADE_UP_TOKEN" "$MACHINE_FILE")" 0
 
-# Its last part is a good line: were only the first part dropped, the rest would be taken.
+# Its last part is a line of its own, a bad one: were only the first part dropped, the rest would be
+# dropped too, and counted, and the count below would be one higher.
 head -c "$OVER_LONG_PREFIX_BYTES" /dev/zero | tr '\0' 'x' >&"$lines_fd"
-printf '%s\n' "${GOOD_LINE/load1=0.50/load1=9.00}" >&"$lines_fd"
-sleep "$LINE_SETTLE_S"
-load_after_over_long_line=$(field 'f["load1"]')
-printf '%s\n' "${GOOD_LINE/load1=0.50/load1=8.00}" >&"$lines_fd"
+printf 'format=1\tcolour=red\n%s\n' "${GOOD_LINE/load1=0.50/load1=8.00}" >&"$lines_fd"
 wait_for "the good line after the over-long one" file_says 'f["load1"]' 8.0
-check "an over-long line is dropped, all of it, and the next line is read whole" \
-      "$load_after_over_long_line|$(field 'f["load1"], f["reachable"]')" '7.0|[8.0, true]'
+check "an over-long line is dropped, and the next line is read whole" \
+      "$(field 'f["load1"], f["reachable"]')" '[8.0, true]'
 
 state_before_end=$(field 'f["state_at"], f["load1"]')
 : >"$ROOT/hold-waits"
@@ -364,8 +373,8 @@ exec {lines_fd}>&-
 wait_for "reachable false" file_says 'f["reachable"]' false
 check "the end of the connection sets reachable to false, and keeps the last values with their time" \
       "$(field 'f["state_at"], f["load1"]')" "$state_before_end"
-check "the first dropped line is said at once with what failed, and all are counted at the end" \
-      "$(grep -c -F -e "dropped a line from $MACHINE: its first field is not format=1 failed the check" \
+check "the first dropped line is said with what failed, and all are counted, the over-long one as one" \
+      "$(grep -c -F -e "dropped a line from $MACHINE: it failed the check: its first field is not format=1" \
             -e "dropped $(( ${#bad_lines[@]} + 1 )) line(s) from $MACHINE in this connection" "$ROOT/link_out")" 2
 stop_link
 check "stopped, the link removes the file: with no link, no file" "$(field 'f')" '"no-file"'
@@ -417,27 +426,41 @@ check "a connection that sends only bad lines is closed after the limit too, and
       "$(grep -c "no good line from $MACHINE in ${SILENCE_LIMIT_S} s" "$ROOT/link_out")|$(field 'f["reachable"]')" \
       "1|false"
 check "what failed is said once, at the first line" \
-      "$(grep -c -F "dropped a line from $MACHINE: the key colour, unknown or twice failed the check" "$ROOT/link_out")" 1
+      "$(grep -c -F "dropped a line from $MACHINE: it failed the check: the key colour, unknown or twice" "$ROOT/link_out")" 1
+stop_link
+
+newroot
+connections endless
+: >"$ROOT/hold-waits"
+start_link
+wait_for "the wait after the endless line" waits_recorded 1
+check "a line that never ends is dropped, and the connection closed after the limit" \
+      "$(grep -c -e "dropped a line from $MACHINE: longer than 8192 bytes" \
+            -e "no good line from $MACHINE in ${SILENCE_LIMIT_S} s" "$ROOT/link_out")|$(field 'f["reachable"]')" \
+      "2|false"
 stop_link
 
 # From end to end, with the real report on the other side of the stand-in. It speaks once and then
 # waits on its input for longer than the row, so only the end of that input can end it in time.
 newroot
-export CHECKS_TEST_REPORT_PERIOD_S=$NEVER_AGAIN_PERIOD_S
+export CHECKS_TEST_REPORT_PERIOD_S=$NEVER_AGAIN_PERIOD_S CHECKS_TEST_LINK_SILENCE_S=$NEVER_SILENT_LIMIT_S
 connections report
 start_link
 wait_for "a report" report_pid_is_known
 report_pid=$(cat "$ROOT/report-pid")
 wait_for "the report's line in the file" file_says 'f["mem_available_mib"]' 16000
 check "the report's line reaches the file" "$(field 'f["load1"], f["reachable"], f["jobs"]')" '[0.5, true, []]'
+report_before_kill=gone
+kill -0 "$report_pid" 2>/dev/null && report_before_kill=alive
 kill -KILL "$link_pid"
 report_left=alive
 for _ in $(seq 1 $(( REPORT_GONE_WITHIN_S * 10 ))); do
     kill -0 "$report_pid" 2>/dev/null || { report_left=gone; break; }
     sleep 0.1
 done
-check "the report ends with its connection: gone within ${REPORT_GONE_WITHIN_S} s of the link being killed" \
-      "$report_left" gone
+wait_for "the report's status" test -s "$ROOT/report-status"
+check "the report ends with its connection, at the end of its input: gone within ${REPORT_GONE_WITHIN_S} s of the link killed" \
+      "$report_before_kill|$report_left|status $(cat "$ROOT/report-status")" "alive|gone|status 0"
 
 newroot
 check "a name that is not an ssh name is refused, status 64" \
@@ -447,7 +470,7 @@ check "a name that is not an ssh name is refused, status 64" \
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in silence and the
 # suite would print a green total.
-EXPECTED_ROWS=33
+EXPECTED_ROWS=34
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-link.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1
