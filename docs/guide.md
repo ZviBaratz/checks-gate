@@ -496,10 +496,10 @@ link, there is no file. Every value but `format`, `machine`, `checked_at` and `r
 | `checked_at` | when the link last heard from the machine, or last tried to, in seconds since 1970 |
 | `reachable` | `true` while the connection is open and has given a good line, else `false` |
 | `state_at` | when the values below arrived. When the machine stops answering, they stay, with their old time |
-| `accepting` | whether the machine would take a check now, by the limits its `suite-slot` publishes |
+| `accepting` | whether the machine would take a check now, by its `suite-slot`'s limits as the link's key gives them |
 | `refuses_because` | when it would not: `slots`, `load` or `memory` |
 | `load1` | its load over the last minute |
-| `load_limit` | the load at which it takes no check |
+| `load_limit` | the load above which it takes no check |
 | `cpus` | its processors |
 | `mem_available_mib` | its `MemAvailable`, in MiB |
 | `slots_total` | the jobs it runs at once |
@@ -589,14 +589,28 @@ minute and at each start and end of a job there; on the machine, one shell that 
 
 ### What the report reads on the machine
 
-The folder `suite-slot` keeps, `$XDG_RUNTIME_DIR/suite-slot` unless the key's line names another.
-What is missing is sent as nothing, and the file says `null`.
+The folder `suite-slot` keeps, in that script's format 1: `~/.cache/suite-slot` (`XDG_CACHE_HOME` moves
+it), unless the key's line names another. What is missing is sent as nothing, and the file says `null`.
 
 | File | Holds |
 |---|---|
-| `<pid>-<start>` | one for each slot in use, lines of `key=value`: `label`, `project`, `started_at`, `source`, `remote_run`. A slot whose process is gone is passed over |
-| `limits` | `slots_total`, `load_limit` and `mem_floor_mib`, as `key=value` lines. Without all three, `accepting` is `null` |
-| `waiting` | how many jobs wait for a slot, one number |
+| `slot<n>.lock` | one for each slot. A slot is in use while `/proc/locks` holds a lock on this file's inode. The report never takes the lock itself: that would cost a caller its turn |
+| `slot<n>.job` | the job in slot n, lines of `key=value`: `format`, `pid`, `start_time`, `label`, `project`, `started_at` |
+| `waiting/<pid>-<start_time>` | an empty file for each call that waits for a slot or for the load to fall |
+
+- **A slot in use with no job file,** or with one whose process is gone or a zombie, is a job with an
+  empty label: suite-slot can hold a slot without writing the file.
+- **A slot not in use is passed over,** whatever its job file says, and so is a waiting call whose
+  process is gone. A killed job or caller leaves its file behind.
+- **`source` is `other` and `remote_run` empty** for every job: suite-slot does not say what started one.
+- **The limits are in no file.** The key's line gives them to the report as `--slots` and
+  `--load-limit`, suite-slot's `SUITE_SLOTS` and `SUITE_MAX_LOAD`. Without both, `accepting` is `null`.
+  With both, it is `false` while every slot is in use or the load is above its limit, as suite-slot
+  waits then. Memory does not count: suite-slot does not look at it.
+- **A slot above `--slots`,** held under a larger `SUITE_SLOTS`, is sent as a job, but `accepting`
+  counts only the slots suite-slot takes.
+- **When `/proc/locks` cannot be read,** or a slot's lock file cannot, that slot counts as in use while
+  its job file's process lives.
 
 ### Adding a machine
 
@@ -613,9 +627,11 @@ checkout.
    ssh build-box 'mkdir -p ~/.local/bin' && scp bin/checks-report build-box:.local/bin/
    ```
 3. **Let the key run the report and nothing else,** with one line in the machine's
-   `~/.ssh/authorized_keys`:
+   `~/.ssh/authorized_keys`. It gives the report suite-slot's limits, here its defaults: 2 slots, and
+   a wait while the load is above 14. Give the machine's own if it sets `SUITE_SLOTS` or
+   `SUITE_MAX_LOAD`.
    ```bash
-   printf 'restrict,command=".local/bin/checks-report" %s\n' "$(cat ~/.ssh/checks-link.pub)" | ssh build-box 'cat >>~/.ssh/authorized_keys'
+   printf 'restrict,command=".local/bin/checks-report --slots 2 --load-limit 14" %s\n' "$(cat ~/.ssh/checks-link.pub)" | ssh build-box 'cat >>~/.ssh/authorized_keys'
    ```
 4. **Turn the link on:**
    ```bash
@@ -863,10 +879,11 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear
 nowhere.
 
-**`scripts/test-checks-link.sh`** (34 rows, hermetic) is the table for
+**`scripts/test-checks-link.sh`** (45 rows, hermetic) is the table for
 [the link to another machine](#other-machines). A stand-in for `ssh` plays each connection, with the
 real report where a row needs it, and a stand-in for `sleep` records each wait. It checks the
-report's lines and when it sends them, its end with the connection, the check of each line, the file
+report's lines and when it sends them, its reading of suite-slot's folder, with slots held by real
+locks and the kernel's own `/proc/locks`, the limits the guide's key line gives it, its end with the connection, the check of each line, the file
 after each line, the end of a connection, the waits between tries, and a connection hung, sending
 only bad lines, or a line that never ends.
 

@@ -14,7 +14,7 @@
 #
 # "Could not run" is exit 2, never a pass. The suite asserts its own row total.
 #
-# Requires: bash >= 5.1, cat, cut, getconf, grep, head, mkfifo, mktemp, paste, python3, sed, seq, stat,
+# Requires: bash >= 5.1, cat, cut, flock, getconf, grep, head, mkfifo, mktemp, paste, python3, sed, seq, stat,
 # tail, tr, wc. No sudo, no network.
 #
 # Usage: bash scripts/test-checks-link.sh
@@ -42,7 +42,7 @@ if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
       (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
     cannot_run "bash $BASH_VERSION is older than $MINIMUM_BASH_MAJOR.$MINIMUM_BASH_MINOR"
 fi
-for tool in cat cut getconf grep head mkfifo mktemp paste python3 sed seq stat tail tr wc; do
+for tool in cat cut flock getconf grep head mkfifo mktemp paste python3 sed seq stat tail tr wc; do
     command -v "$tool" >/dev/null || cannot_run "$tool is required"
 done
 [[ -r $GUIDE_PATH ]] || cannot_run "$GUIDE_PATH cannot be read"
@@ -239,7 +239,7 @@ check "it sends a line at the first look after a change, not at the next heartbe
 newroot
 check "it sends a line in the documented shape: format first, the machine's numbers, no job" \
       "$(CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null | tr '\t' ' ')" \
-      "format=1 load1=0.50 cpus=$(getconf _NPROCESSORS_ONLN) mem_available_mib=16000 slots_total= load_limit= waiting= accepting= refuses_because="
+      "format=1 load1=0.50 cpus=$(getconf _NPROCESSORS_ONLN) mem_available_mib=16000 slots_total= load_limit= waiting=0 accepting= refuses_because="
 
 newroot
 "$REPORT_COMMAND" "$ROOT/slots" </dev/null >/dev/null & report_pid=$!
@@ -260,41 +260,198 @@ report_status=${PIPESTATUS[0]}
 [[ $report_status != 1 ]] || report_status=141
 check "it ends when a line cannot be written: killed by SIGPIPE, status 141" "$report_status" 141
 
-# A job of ours, live, with a token in its label; one with a plain label; a dead one.
-newroot
-own_start_time=$(cut -d' ' -f22 "/proc/$$/stat")
-mkdir -p "$ROOT/proc/$$" && cp "/proc/$$/stat" "$ROOT/proc/$$/stat"
-printf 'label=curl -u me:%s\nproject=web\nstarted_at=100\nsource=checks\nremote_run=r-1\n' "$MADE_UP_TOKEN" \
-    >"$ROOT/slots/$$-$own_start_time"
-printf 'label=cargo build\nproject=api\nstarted_at=90\nsource=builder\n' >"$ROOT/slots/1-1"
-report_line=$(CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null)
-check "a job whose label is not plain words goes with an empty label, and a dead slot is passed over" \
-      "$(grep -o 'job=[^	]*' <<<"$report_line")" "job=|web|100|checks|r-1"
-check "the token in that label is nowhere in the line" "$(grep -c -F "$MADE_UP_TOKEN" <<<"$report_line")" 0
+# --- suite-slot's folder, format 1 ---------------------------------------------
+# Slots are held as suite-slot holds them: a real flock on slot<n>.lock, kept by the table. The
+# report's /proc gets the kernel's own /proc/locks, copied after each change, so its lines are read
+# as the kernel writes them. A live job is the table's own process; a killed one, pid 1.
 
-# admission_with LIMITS WAITING — prints accepting and refuses_because as the report sends them,
-# with the one live job above, load 0.50 and 16000 MiB available.
-admission_with() {
-    printf '%s\n' "$1" | tr ' ' '\n' >"$ROOT/slots/limits"
-    printf '%s\n' "$2" >"$ROOT/slots/waiting"
-    CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null |
-        grep -o 'waiting=[^	]*	accepting=[^	]*	refuses_because=[^	]*' | tr '\t' ' '
+own_start_time=$(cut -d' ' -f22 "/proc/$$/stat")
+# A zombie that kept its start time: field 3 of its stat is Z, and its name holds a `)`.
+readonly ZOMBIE_PID=99999 ZOMBIE_START_TIME=4242
+held_slot_fds=()
+
+# suite_slot_root — a fresh root whose /proc knows the table's process and the zombie.
+suite_slot_root() {
+    newroot
+    mkdir -p "$ROOT/proc/$$" "$ROOT/proc/$ZOMBIE_PID" || cannot_run "making the report's /proc"
+    cp "/proc/$$/stat" "$ROOT/proc/$$/stat" || cannot_run "copying the table's stat"
+    printf '%s (a) b) Z %s %s 0 0\n' "$ZOMBIE_PID" "$(seq -s ' ' 1 18)" "$ZOMBIE_START_TIME" \
+        >"$ROOT/proc/$ZOMBIE_PID/stat" || cannot_run "writing the zombie's stat"
+    : >"$ROOT/proc/locks" || cannot_run "writing locks"
 }
-rm -f "$ROOT/slots/1-1"
-check "by suite-slot's limits it would take a check" \
-      "$(admission_with 'slots_total=2 load_limit=12 mem_floor_mib=2000' 3)" \
-      "waiting=3 accepting=yes refuses_because="
+
+# copy_locks — gives the report's /proc the kernel's /proc/locks as it is now.
+copy_locks() { cat /proc/locks >"$ROOT/proc/locks" || cannot_run "copying /proc/locks"; }
+
+# hold_slot N — takes slot N's lock as suite-slot does, and keeps it until release_slots.
+hold_slot() {
+    local slot_fd
+    exec {slot_fd}>"$ROOT/slots/slot$1.lock" || cannot_run "opening slot $1's lock"
+    flock -n "$slot_fd" || cannot_run "taking slot $1's lock"
+    held_slot_fds+=("$slot_fd")
+    copy_locks
+}
+
+# release_slots — lets go of every slot the table holds.
+release_slots() {
+    local slot_fd
+    for slot_fd in "${held_slot_fds[@]}"; do exec {slot_fd}>&-; done
+    held_slot_fds=()
+}
+
+# write_job N PID START_TIME LABEL — slot N's job file, of project web, taken at 1700000000.
+write_job() {
+    printf 'format=1\npid=%s\nstart_time=%s\nlabel=%s\nproject=web\nstarted_at=1700000000\n' "$2" "$3" "$4" \
+        >"$ROOT/slots/slot$1.job" || cannot_run "writing slot $1's job"
+}
+
+# jobs_sent — the job fields of one look at the root's slot folder, on one line.
+jobs_sent() {
+    CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null | grep -o 'job=[^	]*' | paste -sd ' '
+}
+
+suite_slot_root
+hold_slot 1
+write_job 1 "$$" "$own_start_time" 'npm test'
+check "a held slot, found by its lock file's inode in /proc/locks, is sent with its job file's label and project" \
+      "$(jobs_sent)" "job=npm test|web|1700000000|other|"
+
+hold_slot 2
+check "a held slot with no job file is a job with an empty label" \
+      "$(jobs_sent)" "job=npm test|web|1700000000|other| job=|||other|"
+release_slots
+
+# Beside slot 1, held: slot 2, free, whose job file's process lives, with a waiter's line and a
+# POSIX lock on its inode; and slot 3, free, with a killed job's file left behind.
+suite_slot_root
+hold_slot 1
+write_job 1 "$$" "$own_start_time" 'npm test'
+: >"$ROOT/slots/slot2.lock"
+write_job 2 "$$" "$own_start_time" 'cargo build'
+free_slot_inode=$(stat -c %i "$ROOT/slots/slot2.lock")
+printf '9: -> FLOCK  ADVISORY  WRITE 1 00:00:%s 0 EOF\n9: POSIX  ADVISORY  WRITE 1 00:00:%s 0 EOF\n' \
+    "$free_slot_inode" "$free_slot_inode" >>"$ROOT/proc/locks"
+: >"$ROOT/slots/slot3.lock"
+write_job 3 1 1 'make test'
+check "a slot not held is passed over, by its own inode: a live job file with only a waiter's or a POSIX lock, and a killed job's file" \
+      "$(jobs_sent)" "job=npm test|web|1700000000|other|"
+release_slots
+
+newroot
+rmdir "$ROOT/slots" || cannot_run "removing the slot folder"
+check "with no slot folder, nobody is said to wait and no job is sent" \
+      "$(CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null | grep -o 'waiting=[^	]*\|job=' | paste -sd ' ')" \
+      "waiting="
+
+suite_slot_root
+hold_slot 1
+write_job 1 1 1 'npm test'
+hold_slot 2
+write_job 2 "$ZOMBIE_PID" "$ZOMBIE_START_TIME" 'cargo build'
+check "a held slot whose job file is a killed job's or a zombie's is a job it cannot name" \
+      "$(jobs_sent)" "job=|||other| job=|||other|"
+release_slots
+
+suite_slot_root
+hold_slot 1
+write_job 1 "$$" "$own_start_time" "curl -u me:$MADE_UP_TOKEN"
+report_line=$(CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null)
+check "a job whose label is not plain words goes with an empty label" \
+      "$(grep -o 'job=[^	]*' <<<"$report_line")" "job=|web|1700000000|other|"
+check "the token in that label is nowhere in the line" "$(grep -c -F "$MADE_UP_TOKEN" <<<"$report_line")" 0
+release_slots
+
+suite_slot_root
+mkdir -p "$ROOT/slots/waiting"
+: >"$ROOT/slots/waiting/$$-$own_start_time"
+: >"$ROOT/slots/waiting/1-1"
+: >"$ROOT/slots/waiting/$ZOMBIE_PID-$ZOMBIE_START_TIME"
+check "it counts the calls that wait, passing over a killed one and a zombie" \
+      "$(CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$ROOT/slots" </dev/null | grep -o 'waiting=[^	]*')" "waiting=1"
+
+suite_slot_root
+hold_slot 1
+write_job 1 "$$" "$own_start_time" 'npm test'
+rm -f "$ROOT/proc/locks"
+: >"$ROOT/slots/slot2.lock"
+write_job 2 1 1 'cargo build'
+check "with /proc/locks unreadable, a slot counts as held while its job file's process lives" \
+      "$(jobs_sent)" "job=npm test|web|1700000000|other|"
+release_slots
+
+# A lock file replaced between two looks, as by a folder made again: the second look reads the new
+# file's inode, not the one it kept.
+suite_slot_root
+: >"$ROOT/slots/slot1.lock"
+write_job 1 "$$" "$own_start_time" 'npm test'
+exec {held_input_fd}<> <(:)
+coproc REPLACED_REPORT { CHECKS_TEST_REPORT_PERIOD_S=$CHANGE_PERIOD_S exec "$REPORT_COMMAND" "$ROOT/slots" <&"$held_input_fd"; }
+background_pids+=("$REPLACED_REPORT_PID")
+replaced_report_fd=${REPLACED_REPORT[0]}
+replaced_jobs=''
+IFS= read -r -t "$WAIT_FOR_TIMEOUT_S" -u "$replaced_report_fd" first_line &&
+    replaced_jobs="$(grep -c 'job=' <<<"$first_line")"
+rm -f "$ROOT/slots/slot1.lock"
+hold_slot 1
+IFS= read -r -t "$CHANGE_SEEN_WITHIN_S" -u "$replaced_report_fd" second_line &&
+    replaced_jobs+=" $(grep -o 'job=[^	]*' <<<"$second_line")"
+kill "$REPLACED_REPORT_PID" 2>/dev/null
+exec {held_input_fd}<&-
+release_slots
+check "a lock file replaced between looks is read by its new inode" \
+      "$replaced_jobs" "0 job=npm test|web|1700000000|other|"
+
+# XDG_CACHE_HOME, as suite-slot reads it, moves the folder.
+suite_slot_root
+mkdir -p "$ROOT/cache" || cannot_run "making the cache folder"
+mv "$ROOT/slots" "$ROOT/cache/suite-slot" || cannot_run "moving the slot folder"
+exec {default_slot_fd}>"$ROOT/cache/suite-slot/slot1.lock" || cannot_run "opening the lock"
+flock -n "$default_slot_fd" || cannot_run "taking the lock"
+copy_locks
+printf 'format=1\npid=%s\nstart_time=%s\nlabel=npm test\nproject=web\nstarted_at=1700000000\n' "$$" "$own_start_time" \
+    >"$ROOT/cache/suite-slot/slot1.job"
+check "named no folder, it reads suite-slot's own: \$XDG_CACHE_HOME/suite-slot" \
+      "$(XDG_CACHE_HOME="$ROOT/cache" CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" </dev/null | grep -o 'job=[^	]*')" \
+      "job=npm test|web|1700000000|other|"
+exec {default_slot_fd}>&-
+
+# admission_with ARGUMENT... — prints the limits, how many wait, accepting and refuses_because as the
+# report sends them, given ARGUMENT..., with one slot held, load 0.50 and nobody waiting.
+suite_slot_root
+hold_slot 1
+write_job 1 "$$" "$own_start_time" 'npm test'
+admission_with() {
+    CHECKS_TEST_REPORT_LOOKS=1 "$REPORT_COMMAND" "$@" "$ROOT/slots" </dev/null |
+        grep -o 'slots_total=.*	refuses_because=[^	]*' | tr '\t' ' '
+}
+check "by suite-slot's limits, given as arguments, it would take a job" \
+      "$(admission_with --slots 2 --load-limit 14)" \
+      "slots_total=2 load_limit=14 waiting=0 accepting=yes refuses_because="
 check "every slot taken: it refuses, because of slots" \
-      "$(admission_with 'slots_total=1 load_limit=12 mem_floor_mib=2000' 0)" \
-      "waiting=0 accepting=no refuses_because=slots"
-check "the load at its limit: it refuses, because of load" \
-      "$(admission_with 'slots_total=2 load_limit=0.5 mem_floor_mib=2000' 0)" \
-      "waiting=0 accepting=no refuses_because=load"
-check "too little memory: it refuses, because of memory" \
-      "$(admission_with 'slots_total=2 load_limit=12 mem_floor_mib=20000' 0)" \
-      "waiting=0 accepting=no refuses_because=memory"
-check "with no limits published it does not guess" \
-      "$(admission_with 'slots_total=2' x)" "waiting= accepting= refuses_because="
+      "$(admission_with --slots 1 --load-limit 14)" \
+      "slots_total=1 load_limit=14 waiting=0 accepting=no refuses_because=slots"
+check "the load above its limit: it refuses, because of load; at its limit it takes, as suite-slot does" \
+      "$(admission_with --slots 2 --load-limit 0.49) | $(admission_with --slots 2 --load-limit 0.5)" \
+      "slots_total=2 load_limit=0.49 waiting=0 accepting=no refuses_because=load | slots_total=2 load_limit=0.5 waiting=0 accepting=yes refuses_because="
+hold_slot 3
+check "a slot held above the limit is a job but leaves suite-slot's own slots free" \
+      "$(admission_with --slots 2 --load-limit 14)" \
+      "slots_total=2 load_limit=14 waiting=0 accepting=yes refuses_because="
+check "with one limit given it does not guess" \
+      "$(admission_with --slots 2)" "slots_total=2 load_limit= waiting=0 accepting= refuses_because="
+bad_argument_status=$("$REPORT_COMMAND" --slots two </dev/null >/dev/null 2>&1; echo "$?")
+check "an argument it does not take: could not run, status 2" "$bad_argument_status" 2
+
+# The guide's line for authorized_keys, its forced command split as a shell splits it: the limits
+# reach the report.
+guide_forced_command=$(grep -o 'command="[^"]*checks-report[^"]*"' "$GUIDE_PATH" | head -n 1)
+guide_forced_command=${guide_forced_command#command=\"}
+guide_forced_command=${guide_forced_command%\"}
+read -r -a guide_report_arguments <<<"$guide_forced_command"
+check "the guide's authorized_keys line gives the report suite-slot's limits, so it says whether it would take a job" \
+      "$(admission_with "${guide_report_arguments[@]:1}")" \
+      "slots_total=2 load_limit=14 waiting=0 accepting=yes refuses_because="
+release_slots
 
 # ==============================================================================
 section "the link, on the laptop"
@@ -476,7 +633,7 @@ check "a name that is not an ssh name is refused, status 64" \
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in silence and the
 # suite would print a green total.
-EXPECTED_ROWS=34
+EXPECTED_ROWS=45
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-link.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1
