@@ -2547,6 +2547,8 @@ readonly FARTHER_SMALLER_MIB=60
 # stderr shows it: each control character a space.
 readonly CONTROL_CHARACTERS_NAME=$'odd\e[2Jname\nchecks: fake'
 readonly CONTROL_CHARACTERS_SHOWN='odd [2Jname checks: fake'
+# How the journal keeps that name: the line break a space, the escape as it is.
+readonly CONTROL_CHARACTERS_JOURNALED=$'odd\e[2Jname checks: fake'
 # A recorded folder's name with an escape sequence, which the journal keeps,
 # and how the advice shows it.
 readonly ESCAPE_CHARACTER_NAME=$'left\e[2Jescape'
@@ -2661,6 +2663,24 @@ check "in a folder many runs share, only what the run wrote counts, and the deep
       "0:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/shared/run-7"
 remove_memory_dir
 
+# narrowed_folder PATH_BELOW... — prints the folder narrow_common_folder makes
+# of files at PATH_BELOW..., below a memory directory, taken in that order. Call
+# it in a $(…) only: it loads left-in-memory.sh, which the rest of the table
+# does not call in this shell. Through a run, find decides the order.
+narrowed_folder() {
+    local path_below
+    # shellcheck source=SCRIPTDIR/../lib/left-in-memory.sh
+    source "$CHECKS_LIB_DIR/left-in-memory.sh" || cannot_run "loading left-in-memory.sh"
+    COMMON_FOLDER=''
+    for path_below in "$@"; do
+        narrow_common_folder "$COMMON_FOLDER" "$path_below"
+    done
+    printf '%s' "$COMMON_FOLDER"
+}
+check "the folder named holds every file, in either order, though one name begins another or reads as a pattern" \
+      "$(narrowed_folder e/run-1/f e/run-10/f):$(narrowed_folder e/run-10/f e/run-1/f):$(narrowed_folder 'e/[ab]/f' e/a/f):$(narrowed_folder e/run-7/f e/run-7/g)" \
+      "e:e:e:e/run-7"
+
 # Three folders that could each account for what was left: the closest in size
 # is named, not the largest, nor the smallest.
 left_root
@@ -2671,12 +2691,13 @@ check "of folders that could each account for what was left, the closest in size
 remove_memory_dir
 
 # A folder whose name holds a line break and an escape sequence: the line on
-# stderr stays one line, with a space for each, and the journal keeps the path.
+# stderr stays one line, with a space for each. The journal keeps the path as it
+# is, but for the line break, which it makes a space as it does in any field.
 left_root
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/$CONTROL_CHARACTERS_NAME/file" "$LEFT_MIB")
 check "a control character in the folder's name is a space on stderr, so the line is not split" \
-      "$rc:$(out_has "$MEMORY_DIR/$CONTROL_CHARACTERS_SHOWN ($LEFT_MIB MiB)"):$(grep -c -e '^checks: fake' -e $'\e' "$T/out")" \
-      "0:1:0"
+      "$rc:$(out_has "$MEMORY_DIR/$CONTROL_CHARACTERS_SHOWN ($LEFT_MIB MiB)"):$(grep -c -e '^checks: fake' -e $'\e' "$T/out"):$(journal_field detail)" \
+      "0:1:0:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/$CONTROL_CHARACTERS_JOURNALED"
 remove_memory_dir
 
 # How the run of 2026-12-07 ended: stopped, so nothing cleaned up after it.
@@ -3949,7 +3970,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=281
+EXPECTED_ROWS=282
 
 # ==============================================================================
 section "the count this table is documented as running"
