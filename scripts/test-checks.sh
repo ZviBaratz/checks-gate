@@ -2627,11 +2627,14 @@ check "a byte under 64 MiB is not said, and 64 MiB is" \
       "$left_just_under $rc:$(said_left):$(journal_field detail)" "0:0: 0:1:left_mib=64"
 
 # Another program fills /tmp while the run lives: more than the run left in all.
+# It is the only folder written, so nothing but the bound keeps it from being
+# named.
 left_root
-rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" \
-    "$MEMORY_DIR/other/file" "$OTHER_PROGRAM_MIB" "$MEMORY_DIR/own/file" "$LEFT_MIB")
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/other/file" "$OTHER_PROGRAM_MIB")
 check "a larger folder another program wrote meanwhile is not blamed on the run" \
-      "$rc:$(journal_field detail):$(out_has "$MEMORY_DIR/other")" "0:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/own:0"
+      "$rc:$(journal_field detail):$(out_has "$MEMORY_DIR/other"):$(out_has 'in files checks could not place')" \
+      "0:left_mib=$LEFT_MIB:0:1"
+remove_memory_dir
 
 left_root
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/small/file" 34)

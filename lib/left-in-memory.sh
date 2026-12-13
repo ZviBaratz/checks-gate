@@ -175,7 +175,7 @@ narrow_common_folder() {
 # cp and npm set a modification time of old.
 find_left_folder() {
     local left_bytes=$1 block_count memory_dir path_below entry_name entry_path entry_bytes
-    local entry_distance best_distance=-1
+    local entry_distance best_distance=''
     local -A bytes_by_entry=() folder_below_by_entry=()
     LEFT_FOLDER='' LEFT_FOLDER_BYTES=0
     find_memory_dirs
@@ -195,7 +195,7 @@ find_left_folder() {
            entry_bytes * WHOLE_PERCENT >= left_bytes * LEFT_FOLDER_LEAST_PERCENT )) || continue
         entry_distance=$(( entry_bytes - left_bytes ))
         (( entry_distance < 0 )) && entry_distance=$(( -entry_distance ))
-        if (( best_distance < 0 || entry_distance < best_distance )); then
+        if [[ -z $best_distance ]] || (( entry_distance < best_distance )); then
             # The entry's path less its name is the memory directory, and the
             # folder below that starts with the entry's name.
             LEFT_FOLDER="${entry_path%/*}/${folder_below_by_entry[$entry_path]}"
