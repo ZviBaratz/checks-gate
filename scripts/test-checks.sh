@@ -3392,10 +3392,18 @@ check "while another call is being admitted, a call waits: 75, not run" \
 # call at that write: it has its slot by then, and must still have the lock for
 # as long as the write is stopped.
 scope_root
+# In a process group of its own, which the row ends whole: the call writes its
+# record in a subshell ($(record_create …)), and that subshell stays stopped at
+# the FIFO, holding both locks, after the call itself is gone. As checks_pid,
+# so cleanup_table ends the group too when the table stops before this row does.
+set -m
 # shellcheck disable=SC2016  # $$ and the words are the inner shell's, by design
 env -u CHECKS_ADMITTED bash -c 'mkfifo "$1/.tmp-$$" && exec "$2" -- true' _ "$RUNS_DIR" "$CHECKS_COMMAND" \
-    >"$T/background_out" 2>&1 &
+    </dev/null >"$T/background_out" 2>&1 &
 stopped_call_pid=$!
+set +m
+disown "$stopped_call_pid"
+checks_pid=$stopped_call_pid
 # Either slot: a probe of the first, as the call tries it, sends the call to
 # the second.
 a_slot_is_held() {
@@ -3411,7 +3419,7 @@ lock_until_the_record=held
 wait_for "$LOCK_STAYS_HELD_FOR_S" admission_lock_is_free && lock_until_the_record=released
 kill -TERM "$stopped_call_pid"
 wait_for "$GONE_TIMEOUT_S" pid_is_gone "$stopped_call_pid" || kill -KILL "$stopped_call_pid"
-wait "$stopped_call_pid" 2>/dev/null
+kill_job_group
 check "the admission lock is held until the call's run record is written" "$lock_until_the_record" held
 
 # A run that arrives between a call's look at the room and its locks: this
