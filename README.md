@@ -65,7 +65,8 @@ A call that waits more than an hour gives up with 75 and runs nothing.
 - Kernel 5.19 or later for the peak memory the journal records; on an older one that column
   is empty.
 - bash 5.1 or later; `flock` and `setsid` (util-linux), `pgrep` (procps), GNU `find` (findutils),
-  `awk`, and coreutils, whose `sort` and `date -d` it uses.
+  an `awk` that splits records at a NUL (mawk 1.3.4 does; BusyBox's does not), and coreutils, whose
+  `sort` and `date -d` it uses.
 
 ## Install
 

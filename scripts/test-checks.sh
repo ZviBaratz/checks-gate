@@ -2732,23 +2732,29 @@ check "in a folder many runs share, only what the run wrote counts, and the deep
       "$rc:$(out_has "$MEMORY_DIR/shared/run-7 ($LEFT_MIB MiB)"):$(journal_field detail)" \
       "0:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/shared/run-7"
 
-# narrowed_folder PATH_BELOW... — prints the folder narrow_common_folder makes
-# of files at PATH_BELOW..., below a memory directory, taken in that order. Call
+# narrowed_folder PATH_BELOW... — prints the folder weigh_entries names for
+# files at PATH_BELOW..., below one memory directory, given in that order. Call
 # it in a $(…) only: it loads left-in-memory.sh, which the rest of the table
 # does not call in this shell. Through a run, find decides the order.
 narrowed_folder() {
-    local path_below
+    local path_below entry_bytes entry_path folder_below=''
     # shellcheck source=SCRIPTDIR/../lib/left-in-memory.sh
     source "$CHECKS_LIB_DIR/left-in-memory.sh" || cannot_run "loading left-in-memory.sh"
-    COMMON_FOLDER=''
-    for path_below in "$@"; do
-        narrow_common_folder "$COMMON_FOLDER" "$path_below"
-    done
-    printf '%s' "$COMMON_FOLDER"
+    {
+        IFS= read -r -d '' entry_bytes && IFS= read -r -d '' entry_path &&
+            IFS= read -r -d '' folder_below
+    } < <(for path_below in "$@"; do
+              printf '0\0%s\0%s\0' "$NARROWED_MEMORY_DIR" "$path_below"
+          done | weigh_entries)
+    printf '%s' "$folder_below"
 }
+# The memory directory narrowed_folder's files are given as found in.
+readonly NARROWED_MEMORY_DIR=/memory
+# Two files whose folders part two steps below the one they share, and a name
+# that reads as a pattern matching a folder above the other file's.
 check "the folder named holds every file, in either order, though one name begins another or reads as a pattern" \
-      "$(narrowed_folder e/run-1/f e/run-10/f):$(narrowed_folder e/run-10/f e/run-1/f):$(narrowed_folder 'e/[ab]/f' e/a/f):$(narrowed_folder e/run-7/f e/run-7/g)" \
-      "e:e:e:e/run-7"
+      "$(narrowed_folder e/run-1/f e/run-10/f):$(narrowed_folder e/run-10/f e/run-1/f):$(narrowed_folder 'e/[ab]/f' e/a/f):$(narrowed_folder e/run-7/f e/run-7/g):$(narrowed_folder e/a/b/f e/x/y/f):$(narrowed_folder 'e/[ab]/f' e/a/x/f)" \
+      "e:e:e:e/run-7:e:e"
 
 # Three folders that could each account for what was left: the closest in size
 # is named, not the largest, nor the smallest.
@@ -2828,6 +2834,9 @@ readonly EQUALLY_CLOSE_LARGER_KIB=1050
 # 110% leaves is a whole number of bytes.
 readonly BOUNDS_ROW_FILE_KIB=1056
 readonly EQUALLY_CLOSE_SMALLER_KIB=950
+# Names with a tab at an edge, where read with a tab in IFS would strip it.
+readonly TAB_LEADING_FOLDER_NAME=$'\tsuite'
+readonly TAB_TRAILING_FILE_NAME=$'top\t'
 # A size no other file in a real /dev/shm is likely to have to the block.
 readonly SHM_ROW_FILE_KIB=1036
 # Folders of the system, each likely to hold a file of root's.
@@ -2945,6 +2954,32 @@ check "a filesystem mounted below a memory directory is not searched" \
       "$(left_folder_found "$SINCE_EVER" "$shm_row_bytes" /dev);$(left_folder_found "$SINCE_EVER" "$shm_row_bytes" "$SHM_ROW_DIR")" \
       ";$SHM_ROW_DIR/own"
 rm -rf -- "$SHM_ROW_DIR"
+
+# A tab at the edge of a name is part of it: a folder whose name starts with
+# one, and a file at the top whose name ends with one, are named as written,
+# not as a path that does not exist.
+left_rows_dir
+{ mkdir "$LEFT_ROWS_DIR/$TAB_LEADING_FOLDER_NAME" &&
+  fallocate -l "${REAL_FILE_KIB}KiB" "$LEFT_ROWS_DIR/$TAB_LEADING_FOLDER_NAME/file"; } ||
+    cannot_run "writing the file of the leading tab row"
+tab_row_bytes=$(allocated_bytes "$LEFT_ROWS_DIR/$TAB_LEADING_FOLDER_NAME/file")
+named_with_tab=$(left_folder_found "$SINCE_EVER" "$tab_row_bytes" "$LEFT_ROWS_DIR")
+left_rows_dir
+fallocate -l "${REAL_FILE_KIB}KiB" "$LEFT_ROWS_DIR/$TAB_TRAILING_FILE_NAME" ||
+    cannot_run "writing the file of the trailing tab row"
+named_with_tab+=";$(left_folder_found "$SINCE_EVER" "$tab_row_bytes" "$LEFT_ROWS_DIR")"
+check "a tab at the start of a folder's name, or at the end of a top file's, is kept in the path named" \
+      "$named_with_tab" "$LEFT_ROWS_DIR/$TAB_LEADING_FOLDER_NAME;$LEFT_ROWS_DIR/$TAB_TRAILING_FILE_NAME"
+
+# Beside a folder of the same name without the tab, which the run did not
+# write to, the folder with the tab is named, not its namesake.
+left_rows_dir
+{ mkdir "$LEFT_ROWS_DIR/$TAB_LEADING_FOLDER_NAME" "$LEFT_ROWS_DIR/${TAB_LEADING_FOLDER_NAME#$'\t'}" &&
+  fallocate -l "${REAL_FILE_KIB}KiB" "$LEFT_ROWS_DIR/$TAB_LEADING_FOLDER_NAME/file"; } ||
+    cannot_run "writing the files of the namesake row"
+check "a folder whose name starts with a tab is named, not the namesake without it" \
+      "$(left_folder_found "$SINCE_EVER" "$tab_row_bytes" "$LEFT_ROWS_DIR")" "$LEFT_ROWS_DIR/$TAB_LEADING_FOLDER_NAME"
+rm -rf -- "$LEFT_ROWS_DIR"
 
 # The table cannot run as root, so a file of root's is another user's: one
 # that would account for what was left exactly is not counted. Looked for in
@@ -4283,7 +4318,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=290
+EXPECTED_ROWS=292
 
 # ==============================================================================
 section "the count this table is documented as running"
