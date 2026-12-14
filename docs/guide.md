@@ -60,8 +60,9 @@ What it does not do:
 - **`XDG_RUNTIME_DIR`** set to an absolute path, as a login session sets it. Without it, as
   under cron, `checks` exits 75.
 - **Tools:** `flock` and `setsid` (util-linux), `pgrep` (procps), GNU `find` (findutils: `-printf`
-  and `-newerct`), `awk`, `sort`, a `date` that takes `-d`, and a `stat` that takes `-c %.3Y` (GNU
-  coreutils' do both).
+  and `-newerct`), an `awk` that splits records at a NUL (mawk 1.3.4 does; BusyBox's does not, and
+  with it what a run left in memory is never placed in a folder), `sort`, a `date` that takes `-d`,
+  and a `stat` that takes `-c %.3Y` (GNU coreutils' do both).
 
 ## Installing
 

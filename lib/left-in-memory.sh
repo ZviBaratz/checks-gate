@@ -149,10 +149,11 @@ find_memory_dirs() {
 # end in a NUL: the bytes those files take, the entry's path, and the deepest
 # folder below the memory directory that holds every one of them, which starts
 # with the entry's name. For a file at the top of a memory directory, an entry of
-# its own, that folder is the file's name. One awk pass, so a run that wrote many
-# files does not cost a shell loop per file; a NUL ends each field, since a name
-# may hold a tab, at its edge too, or a line break. Byte for byte, whatever the
-# locale.
+# its own, that folder is the file's name. One awk pass, so the shell that reads
+# its output takes a step per entry, not per file; a file at the top of a memory
+# directory is an entry of its own, and still takes one. A NUL ends each field,
+# since a name may hold a tab, at its edge too, or a line break. Byte for byte,
+# whatever the locale.
 weigh_entries() {
     LC_ALL=C awk -v block_bytes="$FIND_BLOCK_BYTES" '
         BEGIN { RS = "\0"; ORS = "\0" }

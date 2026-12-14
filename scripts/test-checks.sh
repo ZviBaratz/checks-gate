@@ -2750,9 +2750,11 @@ narrowed_folder() {
 }
 # The memory directory narrowed_folder's files are given as found in.
 readonly NARROWED_MEMORY_DIR=/memory
+# Two files whose folders part two steps below the one they share, and a name
+# that reads as a pattern matching a folder above the other file's.
 check "the folder named holds every file, in either order, though one name begins another or reads as a pattern" \
-      "$(narrowed_folder e/run-1/f e/run-10/f):$(narrowed_folder e/run-10/f e/run-1/f):$(narrowed_folder 'e/[ab]/f' e/a/f):$(narrowed_folder e/run-7/f e/run-7/g)" \
-      "e:e:e:e/run-7"
+      "$(narrowed_folder e/run-1/f e/run-10/f):$(narrowed_folder e/run-10/f e/run-1/f):$(narrowed_folder 'e/[ab]/f' e/a/f):$(narrowed_folder e/run-7/f e/run-7/g):$(narrowed_folder e/a/b/f e/x/y/f):$(narrowed_folder 'e/[ab]/f' e/a/x/f)" \
+      "e:e:e:e/run-7:e:e"
 
 # Three folders that could each account for what was left: the closest in size
 # is named, not the largest, nor the smallest.
