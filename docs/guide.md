@@ -807,8 +807,8 @@ exec checks [options] -- "$@"
 - **Children started through the service manager leave the scope.** A suite's child started with
   `systemd-run --user` or by D-Bus activation runs outside the run's scope: neither contained nor
   stopped with it. A `checks` call from such a child is not inside the admitted scope. It reads
-  `CHECKS_ADMITTED` as stale, queues behind the run it is part of, and gives up at 75 after the
-  hour.
+  `CHECKS_ADMITTED` as stale and queues as a fresh call: it starts beside the run it is part of
+  only when both fit the budget, and otherwise waits for it and gives up at 75 after the hour.
 - **A caller can step around the queue through its environment.**
   - A private `XDG_RUNTIME_DIR` gives a call a queue and slots of its own.
   - A private `XDG_CONFIG_HOME`, or `HOME`, gives it an empty window registry.
@@ -857,12 +857,16 @@ processes, with stubs for `systemd-run` and `systemctl`. The stub models both ca
   temporary directory. No row reaches the real gate.
 - **A few rows of "what a run leaves in memory" call its functions directly,** since through a run
   a seam replaces the search of `/tmp`, `/dev/shm` and the runtime directory. One writes a file of
-  about 1 MiB in the real `/dev/shm` and removes it; one searches `/etc` for this user's files,
-  sized as a file there that is not this user's, and expects none.
+  about 1 MiB in the real `/dev/shm` and removes it; one searches `/etc`, `/usr/bin` or `/bin` for this user's files, sized as a
+  file there that is not this user's, and expects none.
+- **A table stopped midway leaves nothing running:** on its way out it ends every process below
+  it, and what a run under test left in the stub's own process groups, out of the table's tree.
+  Stopped with SIGKILL, it can end nothing.
 - **Its harness clears `CHECKS_ADMITTED`**, so it gives the same result run directly or through
   `checks`.
 - **It exits 2 rather than report rows it cannot mean:** as root, under bash below 5.1, with a
-  required tool missing, or when started with SIGINT or SIGQUIT ignored, where its disposition
+  required tool missing, with `/dev/shm` not mounted below `/dev` or no file of another user's in
+  `/etc`, `/usr/bin` or `/bin`, or when started with SIGINT or SIGQUIT ignored, where its disposition
   rows would compare two ignored masks. Run it in the foreground.
 - **Its sections:** arguments, settings and labels; the queue; windows and holds; admission and
   running in place (the floor, the slot, both witnesses, giving up, signals, timers and
@@ -898,10 +902,12 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-checks-format.sh`** (94 rows, hermetic) is the table for
+**`scripts/test-checks-format.sh`** (114 rows, hermetic) is the table for
 [what other programs read](#reading-the-gates-state): every documented key in files the gate and the
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear
-nowhere.
+nowhere. Each rule of a label has a row of its own, as has each word a waiting call's ticket gives for
+what it waits on. One row makes a label in a locale whose `[a-z]` takes in `ö`, such as
+`en_US.UTF-8`: with none installed, the table exits 2.
 
 **`scripts/test-checks-link.sh`** (49 rows, hermetic) is the table for
 [the link to another machine](#other-machines). A stand-in for `ssh` plays each connection, with the

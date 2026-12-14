@@ -152,7 +152,7 @@ wall clock alone, every waiter would give up on waking from a long suspend. As t
 sleeps alone, the loop's own work on a thrashing machine would go uncounted.
 
 **A waiter's timer holds none of the caller's descriptors.** Otherwise a caller reading through a
-pipe would wait for an orphaned timer, and a killed `checks` would keep the slot until its timer
+pipe would wait for an orphaned timer, and a killed `checks` would keep its slot until its timer
 ended. Polling is cheap: measured on one workstation, about 38 ms of CPU per poll for one waiter,
 and 0.06 of a core for twenty.
 
@@ -227,12 +227,12 @@ failing suite's cost, and could turn a flaky failure into a pass or repeat a sid
   its stdin is passed explicitly.
 - **What a run leaves behind is stopped.** A daemon a suite started would keep `checks.slice`
   populated and block every later run until the run limit. The outer stage counts what is left,
-  stops the scope, and only then releases the slot.
+  stops the scope, and only then releases its slot.
 - **OOM kills are read from outside the scope**, since `OOMPolicy=kill` takes the inner stage too:
   a 137 with no exit written, while the slice's `oom_kill` count rose.
 - **The run limit is the outer stage's.** At two hours it stops the scope and exits 124. A hung
-  suite would otherwise hold the only slot. `RuntimeMaxSec=`, 300 s later, is the backstop
-  for a `checks` that was killed; nothing journals that end.
+  suite would otherwise hold its slot, and its share of the budget, for good. `RuntimeMaxSec=`,
+  300 s later, is the backstop for a `checks` that was killed; nothing journals that end.
 - **A starved run is stopped long before that,** with a status of its own: see "A starved run".
 - **Signals.** The outer stage waits on the command and a timer together (`wait -n`), since bash
   runs no trap while a foreground child runs.
@@ -336,7 +336,7 @@ read it.
 **Not covered:**
 - an exclusive run, which has neither limit, and a run in place, which has no cgroup of its own;
 - a machine with no swap, or whose swap is full before the slice has used its 2G. The second sign
-  never shows there, so a starved run holds the slot until the run limit.
+  never shows there, so a starved run holds its slot until the run limit.
 
 **Exclusive runs get a scope of their own in `app.slice`.** A scope gives a measurement a witness,
 a run limit that holds if `checks` is killed, and a way to stop what it leaves behind. Outside
@@ -449,7 +449,7 @@ inner call would wait on its own run until it gave up.
   2026-11-30, for the reasons in the sections above.
 - **A run limit of two hours.** Decided 2026-12-02, up from one: a full suite on the machine it
   was built for took 24 to 38 minutes on CI runners and runs slower at weight 20 on a busy machine. A per-call limit was
-  rejected: a caller may not widen its own gate. The cost: a hung run holds the slot for two
+  rejected: a caller may not widen its own gate. The cost: a hung run holds its slot for two
   hours, while its waiters give up after one.
 - **A run starved of memory for ten minutes is stopped, with 122.** Decided 2026-12-12, for the
   reasons and from the measurements in "A starved run". The slice's limits stay as they were. The
