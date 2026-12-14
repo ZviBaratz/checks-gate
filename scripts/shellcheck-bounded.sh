@@ -9,10 +9,11 @@
 # 3 GiB. With shellcheck's dataflow analysis on, scripts/test-checks.sh alone
 # (2,900 lines) failed at 2560 MiB of address space and passed at 3072; at
 # 3,600 lines the hook's call needed more than 3.5 GiB. So that table turns the
-# analysis off with a directive of its own, and the hook's one call over every
-# shell file then fits in 1 GiB (about 670 MiB resident). 3 GiB leaves room for
-# the other files, which keep the analysis, to grow. Measured on 2026-12-13
-# with shellcheck 0.11.0.
+# analysis off with a directive of its own. The hook's one call over every
+# shell file then needs about 1.5 GiB: with the table at 4,225 lines, among 30
+# files, it ran out at 1 GiB and passed at 1.5 GiB, about 735 MiB resident.
+# 3 GiB leaves room for the other files, which keep the analysis, to grow.
+# Measured with shellcheck 0.11.0 on 2026-12-13, and the 1.5 GiB on 2026-12-14.
 #
 # HOW. `prlimit --as=BYTES shellcheck "$@"` sets RLIMIT_AS on shellcheck. That
 # is the only handle there is: its GHC runtime refuses RTS options such as

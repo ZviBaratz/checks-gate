@@ -857,7 +857,8 @@ processes, with stubs for `systemd-run` and `systemctl`. The stub models both ca
   temporary directory. No row reaches the real gate.
 - **A few rows of "what a run leaves in memory" call its functions directly,** since through a run
   a seam replaces the search of `/tmp`, `/dev/shm` and the runtime directory. One writes a file of
-  about 1 MiB in the real `/dev/shm` and removes it; one searches `/etc` for a file of root's.
+  about 1 MiB in the real `/dev/shm` and removes it; one searches `/etc` for this user's files,
+  sized as a file there that is not this user's, and expects none.
 - **Its harness clears `CHECKS_ADMITTED`**, so it gives the same result run directly or through
   `checks`.
 - **It exits 2 rather than report rows it cannot mean:** as root, under bash below 5.1, with a

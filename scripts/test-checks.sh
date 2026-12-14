@@ -109,6 +109,9 @@ unset_seams() {
 # that wants it, and no inherited admission makes a call look nested.
 unset_seams
 unset CHECKS_ADMITTED
+# MEMORY_DIR is the folder newroot removes: one the caller exported is not the
+# table's, and must neither be removed nor reach a row.
+unset MEMORY_DIR
 # 022, so a runtime directory made without an explicit mode would read 755 and
 # the 0700 row could tell the difference.
 umask 022
@@ -186,7 +189,9 @@ newroot() {
     unset_seams
     # A row that leaves files in memory writes them for real, up to 270 MiB:
     # they go now, so that the rows' files do not add up while the table runs.
+    # Only a folder of the table's own, under $T, is removed.
     if [[ -n ${MEMORY_DIR-} ]]; then
+        [[ $MEMORY_DIR == "$T"/* ]] || cannot_run "MEMORY_DIR is not under the table's folder: $MEMORY_DIR"
         rm -rf -- "$MEMORY_DIR" || cannot_run "removing $MEMORY_DIR"
         MEMORY_DIR=''
     fi
@@ -2775,16 +2780,19 @@ allocated_bytes() {
 # reason as the slice values.
 readonly FIND_PRINTF_BLOCK_BYTES=512
 # The function-level rows' files, small, and left sizes around them.
-readonly SMALL_FILE_KIB=1024
 readonly SPARSE_FILE_KIB=4096
 readonly REAL_FILE_KIB=3072
 readonly EQUALLY_CLOSE_LARGER_KIB=1050
+# The bounds row's file: 1,056 KiB divides by 11, so what a folder of exactly
+# 110% leaves is a whole number of bytes.
+readonly BOUNDS_ROW_FILE_KIB=1056
 readonly EQUALLY_CLOSE_SMALLER_KIB=950
 # A size no other file in a real /dev/shm is likely to have to the block.
 readonly SHM_ROW_FILE_KIB=1036
-# A folder's size as tenths of a percent of what was left: just inside and
+# A folder's size as tenths of a percent of what was left: just inside, at and
 # just outside the bound of 110%, and at and just under the bound of 50%.
-readonly FOLDER_PERMILLES_AT_THE_BOUNDS=(1099 1101 500 499)
+readonly FOLDER_PERMILLES_AT_THE_BOUNDS=(1099 1100 1101 500 499)
+readonly FOLDER_PERMILLES_EXACTLY_AT_A_BOUND=(1100 500)
 readonly WHOLE_PERMILLE=1000
 # Every file of these rows counts: the directory holds nothing else.
 readonly SINCE_EVER=0
@@ -2796,16 +2804,20 @@ left_rows_dir() {
 
 # One folder, and what was left set around it.
 left_rows_dir
-{ mkdir "$LEFT_ROWS_DIR/fits" && fallocate -l "${SMALL_FILE_KIB}KiB" "$LEFT_ROWS_DIR/fits/file"; } ||
+{ mkdir "$LEFT_ROWS_DIR/fits" && fallocate -l "${BOUNDS_ROW_FILE_KIB}KiB" "$LEFT_ROWS_DIR/fits/file"; } ||
     cannot_run "writing the file of the bounds row"
 fits_bytes=$(allocated_bytes "$LEFT_ROWS_DIR/fits/file")
+for folder_permille in "${FOLDER_PERMILLES_EXACTLY_AT_A_BOUND[@]}"; do
+    (( fits_bytes * WHOLE_PERMILLE % folder_permille == 0 )) ||
+        cannot_run "the bounds row's file takes $fits_bytes bytes: no whole number left puts it at ${folder_permille}‰"
+done
 named_at_each_bound=''
 for folder_permille in "${FOLDER_PERMILLES_AT_THE_BOUNDS[@]}"; do
     left_bytes_for_row=$(( fits_bytes * WHOLE_PERMILLE / folder_permille ))
     named_at_each_bound+="$(left_folder_found "$SINCE_EVER" "$left_bytes_for_row" "$LEFT_ROWS_DIR");"
 done
-check "a folder of 109.9% of what was left is named, of 110.1% not; of 50% it is, of 49.9% not" \
-      "$named_at_each_bound" "$LEFT_ROWS_DIR/fits;;$LEFT_ROWS_DIR/fits;;"
+check "a folder of 109.9% or 110% of what was left is named, of 110.1% not; of 50% it is, of 49.9% not" \
+      "$named_at_each_bound" "$LEFT_ROWS_DIR/fits;$LEFT_ROWS_DIR/fits;;$LEFT_ROWS_DIR/fits;;"
 
 # A sparse file is as long as what was left, and takes nothing: the folder
 # that really takes 75% of it is named.
@@ -2817,12 +2829,52 @@ check "a file counts by what it takes, not by its length: a sparse one is not na
       "$(left_folder_found "$SINCE_EVER" "$(( SPARSE_FILE_KIB * KIB_PER_MIB ))" "$LEFT_ROWS_DIR")" \
       "$LEFT_ROWS_DIR/real"
 
+# hash_order_reverses_bytes FIRST SECOND — succeeds when bash lists the key
+# $LEFT_ROWS_DIR/SECOND before $LEFT_ROWS_DIR/FIRST in an associative array,
+# whichever of the two was set first, as find_left_folder's array of entries
+# would list them.
+hash_order_reverses_bytes() {
+    local first_key="$LEFT_ROWS_DIR/$1" second_key="$LEFT_ROWS_DIR/$2"
+    local -A first_set_first=() second_set_first=()
+    first_set_first[$first_key]=1 first_set_first[$second_key]=1
+    second_set_first[$second_key]=1 second_set_first[$first_key]=1
+    local -a first_set_first_order=("${!first_set_first[@]}") second_set_first_order=("${!second_set_first[@]}")
+    [[ ${first_set_first_order[0]} == "$second_key" && ${second_set_first_order[0]} == "$second_key" ]]
+}
+# names_hash_lists_in_reverse FIRST_ROLE SECOND_ROLE — prints "aN-FIRST_ROLE
+# bM-SECOND_ROLE", N and M digits, the first by name first, for a pair bash's
+# hash lists the other way round (hash_order_reverses_bytes). The keys hold
+# $T's random name, so which pairs do changes from table to table.
+names_hash_lists_in_reverse() {
+    local first_digit second_digit first_name second_name
+    for first_digit in {0..9}; do
+        for second_digit in {0..9}; do
+            first_name="a$first_digit-$1" second_name="b$second_digit-$2"
+            if hash_order_reverses_bytes "$first_name" "$second_name"; then
+                printf '%s %s' "$first_name" "$second_name"
+                return 0
+            fi
+        done
+    done
+    cannot_run "no pair of names that bash's hash lists against their byte order"
+}
+
 # Two folders equally close to what was left, one larger and one smaller: the
-# first by name is named, whichever of the two it is.
+# first by name is named, whichever of the two it is. Each pair's names are
+# ones bash's hash lists the other way round, so that a walk in the hash's
+# order, or one where a tie goes to the last, names the other folder.
 first_of_equally_close=''
-for larger_and_smaller_names in a-larger:b-smaller b-larger:a-smaller; do
+expected_first_of_equally_close=''
+for first_and_second_roles in larger:smaller smaller:larger; do
     left_rows_dir
-    larger_name=${larger_and_smaller_names%:*} smaller_name=${larger_and_smaller_names#*:}
+    first_role=${first_and_second_roles%:*} second_role=${first_and_second_roles#*:}
+    read -r first_name second_name < <(names_hash_lists_in_reverse "$first_role" "$second_role")
+    if [[ $first_role == larger ]]; then
+        larger_name=$first_name smaller_name=$second_name
+    else
+        larger_name=$second_name smaller_name=$first_name
+    fi
+    expected_first_of_equally_close+="$LEFT_ROWS_DIR/$first_name;"
     { mkdir "$LEFT_ROWS_DIR/$larger_name" "$LEFT_ROWS_DIR/$smaller_name" &&
       fallocate -l "${EQUALLY_CLOSE_LARGER_KIB}KiB" "$LEFT_ROWS_DIR/$larger_name/file" &&
       fallocate -l "${EQUALLY_CLOSE_SMALLER_KIB}KiB" "$LEFT_ROWS_DIR/$smaller_name/file"; } ||
@@ -2833,7 +2885,7 @@ for larger_and_smaller_names in a-larger:b-smaller b-larger:a-smaller; do
     first_of_equally_close+="$(left_folder_found "$SINCE_EVER" "$halfway_bytes" "$LEFT_ROWS_DIR");"
 done
 check "of two folders equally close to what was left, the first by name is named, larger or smaller" \
-      "$first_of_equally_close" "$LEFT_ROWS_DIR/a-larger;$LEFT_ROWS_DIR/a-smaller;"
+      "$first_of_equally_close" "$expected_first_of_equally_close"
 rm -rf -- "$LEFT_ROWS_DIR"
 
 # /dev/shm is a filesystem of its own below /dev: searched from /dev, its files
@@ -4047,7 +4099,10 @@ run_checks --status >/dev/null
 check "--status creates no file" "$(find "$ROOT" -newer "$T/stamp" | wc -l | tr -d ' ')" 0
 
 admission_root
-flock "$SLOT" sleep "$STATUS_HELD_SLOT_SLEEP_S" &
+# -F: flock runs sleep in its own process, so the kill below ends the sleep and
+# its hold on the slot. Forked, the sleep outlived the row by up to 30 s, and
+# the table when the table ended sooner.
+flock -F "$SLOT" sleep "$STATUS_HELD_SLOT_SLEEP_S" </dev/null >/dev/null 2>&1 &
 status_slot_holder=$!
 wait_for "$TRIGGER_TIMEOUT_S" slot_is_held || cannot_run "the slot was never held for the --status row"
 check "--status does not wait on a held slot" \
