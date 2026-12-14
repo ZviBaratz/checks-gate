@@ -32,6 +32,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A folder whose name starts with a tab is named with it,** as is a file at the top of `/tmp`
+  whose name ends with one: the line named a folder that did not exist, or another of the same name.
+  And the search for that folder sums what a run wrote in one `awk` pass, where it read each file in
+  a shell loop: for 100,000 files it takes about 0.15 s, where it took about 3.
 - **`umask` in a `bash -c` string is passed over as a command that only prepares,** as `cd` is:
   `bash -c 'cd web && umask 022 && pre-commit run'` is `pre-commit run`, where it was `umask`, and
   needs 1088 MiB as `pre-commit` does, where it needed the default 1536.

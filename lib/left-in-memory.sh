@@ -142,56 +142,84 @@ find_memory_dirs() {
     return 0
 }
 
-# narrow_common_folder FOLDER PATH_BELOW — sets COMMON_FOLDER to the deepest
-# folder, below a memory directory, that holds both FOLDER and PATH_BELOW, a
-# file's path there: FOLDER with components dropped from its end until it is
-# PATH_BELOW's folder or one of its parents. An empty FOLDER stands for no file
-# yet: COMMON_FOLDER is then PATH_BELOW's folder, or PATH_BELOW itself for a
-# file at the top of the memory directory, which is an entry of its own.
-narrow_common_folder() {
-    local file_folder=${2%/*}
-    COMMON_FOLDER=$1
-    if [[ -z $COMMON_FOLDER ]]; then
-        COMMON_FOLDER=$file_folder
-        return 0
-    fi
-    # Quoted, the folder is matched as written, whatever characters it holds.
-    # Files of one entry share its first component, so the loop stops there.
-    while [[ $file_folder != "$COMMON_FOLDER" && $file_folder != "$COMMON_FOLDER"/* &&
-             $COMMON_FOLDER == */* ]]; do
-        COMMON_FOLDER=${COMMON_FOLDER%/*}
-    done
+# weigh_entries — reads on stdin the files find prints with
+# -printf '%b\0%H\0%P\0', each as three fields that end in a NUL: the blocks it
+# takes, the memory directory it was found in, and its path below that. Prints,
+# for each entry of a memory directory that holds such a file, three fields that
+# end in a NUL: the bytes those files take, the entry's path, and the deepest
+# folder below the memory directory that holds every one of them, which starts
+# with the entry's name. For a file at the top of a memory directory, an entry of
+# its own, that folder is the file's name. One awk pass, so a run that wrote many
+# files does not cost a shell loop per file; a NUL ends each field, since a name
+# may hold a tab, at its edge too, or a line break. Byte for byte, whatever the
+# locale.
+weigh_entries() {
+    LC_ALL=C awk -v block_bytes="$FIND_BLOCK_BYTES" '
+        BEGIN { RS = "\0"; ORS = "\0" }
+        # A file is three records: its blocks, its memory directory, its path.
+        NR % 3 == 1 { block_count = $0; next }
+        NR % 3 == 2 { memory_dir = $0; next }
+        {
+            path_below = $0
+            entry_name_end = index(path_below, "/")
+            entry_name = entry_name_end ? substr(path_below, 1, entry_name_end - 1) : path_below
+            entry_path = memory_dir "/" entry_name
+            bytes_by_entry[entry_path] += block_count * block_bytes
+            file_folder = path_below
+            sub(/\/[^\/]*$/, "", file_folder)
+            if (!(entry_path in folder_by_entry)) {
+                folder_by_entry[entry_path] = file_folder
+                next
+            }
+            # Drops components from the end of the folder until it is the
+            # file folder or one of its parents. Compared with != and substr,
+            # never as a pattern; files of one entry share its name, so this
+            # stops there.
+            common_folder = folder_by_entry[entry_path]
+            while (file_folder != common_folder &&
+                   substr(file_folder, 1, length(common_folder) + 1) != common_folder "/" &&
+                   index(common_folder, "/"))
+                sub(/\/[^\/]*$/, "", common_folder)
+            folder_by_entry[entry_path] = common_folder
+        }
+        END {
+            for (entry_path in bytes_by_entry) {
+                print sprintf("%.0f", bytes_by_entry[entry_path])
+                print entry_path
+                print folder_by_entry[entry_path]
+            }
+        }'
 }
 
 # find_left_folder LEFT_BYTES — sets LEFT_FOLDER to where this user's files
 # written since RUN_STARTED_AT most likely account for LEFT_BYTES, and
 # LEFT_FOLDER_BYTES to what they take. Each entry of a memory directory
-# (find_memory_dirs) is weighed by what such files take in it: of the entries
-# that can account for LEFT_BYTES (LEFT_FOLDER_LEAST_PERCENT to
+# (find_memory_dirs) is weighed by what such files take in it (weigh_entries):
+# of the entries that can account for LEFT_BYTES (LEFT_FOLDER_LEAST_PERCENT to
 # LEFT_FOLDER_MOST_PERCENT of it), the one closest to it wins. LEFT_FOLDER is
-# the deepest folder in that entry that holds every one of those files
-# (narrow_common_folder): a folder many runs share is not named whole. It is
-# empty when no entry can account for LEFT_BYTES. A file's change time decides:
-# cp and npm set a modification time of old. The entries are weighed in the
-# order of their paths' bytes, so of two equally close the first by name wins,
-# and which is named never follows the order of bash's hash.
+# the deepest folder in that entry that holds every one of those files: a
+# folder many runs share is not named whole. It is empty when no entry can
+# account for LEFT_BYTES. A file's change time decides: cp and npm set a
+# modification time of old. The entries are weighed in the order of their
+# paths' bytes, so of two equally close the first by name wins, and which is
+# named never follows the order of bash's hash or awk's.
 find_left_folder() {
-    local left_bytes=$1 block_count memory_dir path_below entry_name entry_path entry_bytes
-    local entry_distance best_distance=''
+    local left_bytes=$1 entry_bytes entry_path folder_below entry_distance best_distance=''
     local -a sorted_entry_paths=()
     local -A bytes_by_entry=() folder_below_by_entry=()
     LEFT_FOLDER='' LEFT_FOLDER_BYTES=0
     find_memory_dirs
     (( ${#MEMORY_DIRS[@]} > 0 )) || return 0
-    # Other users' directories cannot be read, and hold nothing of the run's.
-    while IFS=$'\t' read -r -d '' block_count memory_dir path_below; do
-        entry_name=${path_below%%/*}
-        entry_path="$memory_dir/$entry_name"
-        bytes_by_entry[$entry_path]=$(( ${bytes_by_entry[$entry_path]:-0} + block_count * FIND_BLOCK_BYTES ))
-        narrow_common_folder "${folder_below_by_entry[$entry_path]-}" "$path_below"
-        folder_below_by_entry[$entry_path]=$COMMON_FOLDER
+    # One pass per entry, not per file. With IFS empty, read keeps a tab or a
+    # space at a name's edge. Other users' directories cannot be read, and
+    # hold nothing of the run's.
+    while IFS= read -r -d '' entry_bytes && IFS= read -r -d '' entry_path &&
+          IFS= read -r -d '' folder_below; do
+        [[ $entry_bytes =~ ^[0-9]+$ ]] || continue
+        bytes_by_entry[$entry_path]=$entry_bytes
+        folder_below_by_entry[$entry_path]=$folder_below
     done < <(find "${MEMORY_DIRS[@]}" -xdev -type f -user "$UID" -newerct "@$RUN_STARTED_AT" \
-                  -printf '%b\t%H\t%P\0' 2>/dev/null)
+                  -printf '%b\0%H\0%P\0' 2>/dev/null | weigh_entries)
     (( ${#bytes_by_entry[@]} > 0 )) || return 0
     # A path may hold any byte but NUL, a line break too.
     mapfile -t -d '' sorted_entry_paths < <(printf '%s\0' "${!bytes_by_entry[@]}" | LC_ALL=C sort -z)
