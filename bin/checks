@@ -17,6 +17,7 @@
 #   lib/timer.sh      the timer every wait uses, and poll arithmetic
 #   lib/run.sh        running in place (the fallback), stopping, signals
 #   lib/starvation.sh telling a run starved of memory from one only large
+#   lib/left-in-memory.sh what a heavy run leaves in memory when it ends
 #   lib/contained.sh  the outer stage: a run in a transient scope
 #   lib/in-scope.sh   the inner stage, in the scope: its placement proof
 #   lib/nesting.sh    nested calls, and this process's own cgroup

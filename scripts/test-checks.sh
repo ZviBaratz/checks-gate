@@ -32,8 +32,8 @@
 #     Run it in the foreground for that reason, from a mutation harness too.
 # "Could not run" is exit 2, never a pass. The suite asserts its own row total.
 #
-# Requires: bash >= 5.1, awk, cut, env, fallocate, flock, mktemp, paste, pgrep, stat, tail. No sudo, no
-# root, no network.
+# Requires: bash >= 5.1, awk, cut, env, fallocate, find, flock, mktemp, paste, pgrep, sort, stat, tail,
+# truncate, and /dev/shm mounted below /dev, as Linux mounts it. No sudo, no root, no network.
 #
 # Usage: systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks.sh
 
@@ -82,7 +82,7 @@ if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
       (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
     cannot_run "bash $BASH_VERSION is older than $MINIMUM_BASH_MAJOR.$MINIMUM_BASH_MINOR"
 fi
-for tool in awk cut env fallocate flock mktemp paste pgrep stat tail; do
+for tool in awk cut env fallocate find flock mktemp paste pgrep sort stat tail truncate; do
     command -v "$tool" >/dev/null || cannot_run "$tool is required"
 done
 # Read by a CHILD, from its own status: bash ignores SIGQUIT in every shell and
@@ -180,9 +180,16 @@ readonly EXPECTED_JOURNAL_COLUMNS=(time event kind label checkout pid need_mib w
 # forgotten one cannot steer this root's rows; then it exports the path seams,
 # pointing at these files, and the systemd-run and systemctl seams, pointing at
 # the stubs (which log to stub.log under the root). It also removes the table's
-# per-row markers $T/ran and $T/out.
+# per-row markers $T/ran and $T/out, and the files the last row that left
+# files in memory wrote (MEMORY_DIR, left_root).
 newroot() {
     unset_seams
+    # A row that leaves files in memory writes them for real, up to 270 MiB:
+    # they go now, so that the rows' files do not add up while the table runs.
+    if [[ -n ${MEMORY_DIR-} ]]; then
+        rm -rf -- "$MEMORY_DIR" || cannot_run "removing $MEMORY_DIR"
+        MEMORY_DIR=''
+    fi
     ROOT="$(mktemp -d "$T/root.XXXXXX")" || cannot_run "mktemp for a test root"
     local slice_dir="$ROOT/cgroup/checks.slice"
     local app_slice_dir="$ROOT/cgroup/app.slice"
@@ -548,7 +555,8 @@ STUB
 # does when it cannot make the scope. Unless given --expand-environment=no, it
 # expands `$` in the command's words as the real one does by default
 # (stub_expand_words). Otherwise: STUB_RECORD_FORMAT=N rewrites
-# the run record's format, and STUB_BREAK_INNER=1 makes <record>.inner a
+# the run record's format, once the outer stage has named the child in it
+# (stub_wait_for_record_child), and STUB_BREAK_INNER=1 makes <record>.inner a
 # directory, before anything starts. It makes the scope's directory in its
 # slice (cgroup.events `populated 1`, memory.peak 536870912, memory.pressure
 # with STUB_FULL_AVG60, default 0.00, as its `full avg60` and 99.00 as every
@@ -576,6 +584,10 @@ readonly MISPLACED_SLICE_NAME=background.slice
 # A watcher outliving this has lost its run: it gives up.
 readonly WATCH_LIMIT_S=120
 readonly WATCH_MODE=--stub-watch
+# How long the stub waits for the outer stage to name its child in the record,
+# and how often it looks.
+readonly RECORD_CHILD_WAIT_S=10
+readonly RECORD_CHILD_POLL_S=0.01
 
 # stub_inner_has_started RECORD — succeeds when RECORD.inner holds `started`.
 stub_inner_has_started() {
@@ -697,7 +709,20 @@ if [[ -z $slice_name || -z $unit_name || -z $record_path ]]; then
     exit 1
 fi
 
+# stub_wait_for_record_child RECORD — waits, up to RECORD_CHILD_WAIT_S, until
+# RECORD names the child: the outer stage writes that as this stub starts, by
+# rewriting the whole record from what it read, so a change made to the record
+# before then could be undone by it.
+stub_wait_for_record_child() {
+    local deadline_s=$(( SECONDS + RECORD_CHILD_WAIT_S ))
+    until grep -q '^child_pid=' "$1" 2>/dev/null; do
+        (( SECONDS < deadline_s )) || return 1
+        sleep "$RECORD_CHILD_POLL_S"
+    done
+}
+
 if [[ -n ${STUB_RECORD_FORMAT-} ]]; then
+    stub_wait_for_record_child "$record_path" || exit 2
     if ! awk -v format="$STUB_RECORD_FORMAT" '/^format=/ { print "format=" format; next } { print }' \
             "$record_path" >"$record_path.stub" || ! mv -f -- "$record_path.stub" "$record_path"; then
         exit 2
@@ -2556,6 +2581,11 @@ readonly ESCAPE_CHARACTER_SHOWN='left [2Jescape'
 readonly LEFT_ROW_LABEL=left-row
 # The folder the 12-07 run left, and how the journal told of it.
 readonly RECORDED_LEFT_MIB=764
+# Three more recorded folders, each smaller than the last: with the 12-07 one,
+# four, one more than the advice names.
+readonly SECOND_RECORDED_MIB=500
+readonly THIRD_RECORDED_MIB=300
+readonly FOURTH_RECORDED_MIB=200
 # How the journal writes its time, written down here as the slice values are,
 # and the time of a record from before the machine was last restarted.
 readonly RECORD_TIME_FORMAT='%Y-%m-%dT%H:%M:%S%z'
@@ -2600,11 +2630,6 @@ run_leaving() {
 said_left() {
     grep -c -F 'in memory when it ended' "$T/out"
 }
-# remove_memory_dir — removes the files a row of this section left in
-# MEMORY_DIR, so that they do not add up while the table runs.
-remove_memory_dir() {
-    rm -rf -- "${MEMORY_DIR:?}" || cannot_run "removing $MEMORY_DIR"
-}
 
 left_root
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/left here/suite/file" "$LEFT_MIB")
@@ -2642,7 +2667,6 @@ rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/other/f
 check "a larger folder another program wrote meanwhile is not blamed on the run" \
       "$rc:$(journal_field detail):$(out_has "$MEMORY_DIR/other"):$(out_has 'in files checks could not place')" \
       "0:left_mib=$LEFT_MIB:0:1"
-remove_memory_dir
 
 left_root
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/small/file" 34)
@@ -2661,7 +2685,6 @@ rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" \
 check "in a folder many runs share, only what the run wrote counts, and the deepest folder that holds it all is named" \
       "$rc:$(out_has "$MEMORY_DIR/shared/run-7 ($LEFT_MIB MiB)"):$(journal_field detail)" \
       "0:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/shared/run-7"
-remove_memory_dir
 
 # narrowed_folder PATH_BELOW... — prints the folder narrow_common_folder makes
 # of files at PATH_BELOW..., below a memory directory, taken in that order. Call
@@ -2688,7 +2711,150 @@ rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/larger/
     "$MEMORY_DIR/own/file" "$LEFT_MIB" "$MEMORY_DIR/smaller/file" "$FARTHER_SMALLER_MIB")
 check "of folders that could each account for what was left, the closest in size is named" \
       "$rc:$(journal_field detail)" "0:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/own"
-remove_memory_dir
+
+# --- which folders are searched, and what counts, at the level of the function ---
+# Through a run the seam CHECKS_TEST_MEMORY_FILE_DIRS replaces the whole search
+# (find_memory_dirs), so the rows below call the functions in a $(…), as
+# narrowed_folder does. Their files are small, since a memory directory here
+# may be a real one, and each row removes its own.
+
+# memory_dirs_found TMPFS_DIR... — prints the directories find_memory_dirs
+# finds, a space between two, with no seam set and a stat that calls only
+# TMPFS_DIR... a tmpfs. Call it in a $(…) only, with XDG_RUNTIME_DIR set.
+memory_dirs_found() {
+    local tmpfs_dir
+    local -A is_tmpfs_dir=()
+    # shellcheck source=SCRIPTDIR/../lib/left-in-memory.sh
+    source "$CHECKS_LIB_DIR/left-in-memory.sh" || cannot_run "loading left-in-memory.sh"
+    for tmpfs_dir in "$@"; do
+        is_tmpfs_dir[$tmpfs_dir]=1
+    done
+    # The one call find_memory_dirs makes: stat -f -c %T -- DIR.
+    stat() {
+        [[ $# == 5 && $1 == -f && $2 == -c && $3 == %T && $4 == -- ]] || return 2
+        if [[ -n ${is_tmpfs_dir[$5]-} ]]; then printf 'tmpfs\n'; else printf 'ext2/ext3\n'; fi
+    }
+    TEST_MEMORY_FILE_DIRS=''
+    find_memory_dirs
+    printf '%s' "${MEMORY_DIRS[*]}"
+}
+SEARCH_ROW_RUNTIME_DIR="$T/search-row-runtime"
+mkdir "$SEARCH_ROW_RUNTIME_DIR" || cannot_run "making $SEARCH_ROW_RUNTIME_DIR"
+memory_dirs_of_each=''
+for tmpfs_dirs in "/tmp /dev/shm $SEARCH_ROW_RUNTIME_DIR" /tmp /dev/shm "$SEARCH_ROW_RUNTIME_DIR" ''; do
+    # shellcheck disable=SC2086  # each word is one directory that is a tmpfs, by design
+    memory_dirs_of_each+="$(XDG_RUNTIME_DIR=$SEARCH_ROW_RUNTIME_DIR memory_dirs_found $tmpfs_dirs);"
+done
+check "/tmp, /dev/shm and the runtime directory are searched, each only while it is a tmpfs" \
+      "$memory_dirs_of_each" "/tmp /dev/shm $SEARCH_ROW_RUNTIME_DIR;/tmp;/dev/shm;$SEARCH_ROW_RUNTIME_DIR;;"
+rmdir "$SEARCH_ROW_RUNTIME_DIR" || cannot_run "removing $SEARCH_ROW_RUNTIME_DIR"
+
+# left_folder_found SINCE LEFT_BYTES MEMORY_DIR... — prints the folder
+# find_left_folder names for LEFT_BYTES, of the files changed since SINCE (an
+# epoch time) in MEMORY_DIR..., or nothing. Call it in a $(…) only.
+left_folder_found() {
+    local since=$1 left_bytes=$2
+    shift 2
+    # shellcheck source=SCRIPTDIR/../lib/left-in-memory.sh
+    source "$CHECKS_LIB_DIR/left-in-memory.sh" || cannot_run "loading left-in-memory.sh"
+    printf -v TEST_MEMORY_FILE_DIRS '%s:' "$@"
+    TEST_MEMORY_FILE_DIRS=${TEST_MEMORY_FILE_DIRS%:}
+    RUN_STARTED_AT=$since
+    find_left_folder "$left_bytes"
+    printf '%s' "$LEFT_FOLDER"
+}
+# allocated_bytes FILE — prints what FILE takes on its filesystem, as find
+# counts it.
+allocated_bytes() {
+    local block_count
+    block_count=$(find "$1" -maxdepth 0 -printf '%b')
+    [[ $block_count =~ ^[0-9]+$ ]] || cannot_run "reading what $1 takes"
+    printf '%s' "$(( block_count * FIND_PRINTF_BLOCK_BYTES ))"
+}
+# find's %b counts blocks of this many bytes, written down here for the same
+# reason as the slice values.
+readonly FIND_PRINTF_BLOCK_BYTES=512
+# The function-level rows' files, small, and left sizes around them.
+readonly SMALL_FILE_KIB=1024
+readonly SPARSE_FILE_KIB=4096
+readonly REAL_FILE_KIB=3072
+readonly EQUALLY_CLOSE_LARGER_KIB=1050
+readonly EQUALLY_CLOSE_SMALLER_KIB=950
+# A size no other file in a real /dev/shm is likely to have to the block.
+readonly SHM_ROW_FILE_KIB=1036
+# A folder's size as tenths of a percent of what was left: just inside and
+# just outside the bound of 110%, and at and just under the bound of 50%.
+readonly FOLDER_PERMILLES_AT_THE_BOUNDS=(1099 1101 500 499)
+readonly WHOLE_PERMILLE=1000
+# Every file of these rows counts: the directory holds nothing else.
+readonly SINCE_EVER=0
+# left_rows_dir — makes LEFT_ROWS_DIR fresh and empty, for one row's files.
+readonly LEFT_ROWS_DIR="$T/left-rows"
+left_rows_dir() {
+    { rm -rf -- "$LEFT_ROWS_DIR" && mkdir "$LEFT_ROWS_DIR"; } || cannot_run "making $LEFT_ROWS_DIR"
+}
+
+# One folder, and what was left set around it.
+left_rows_dir
+{ mkdir "$LEFT_ROWS_DIR/fits" && fallocate -l "${SMALL_FILE_KIB}KiB" "$LEFT_ROWS_DIR/fits/file"; } ||
+    cannot_run "writing the file of the bounds row"
+fits_bytes=$(allocated_bytes "$LEFT_ROWS_DIR/fits/file")
+named_at_each_bound=''
+for folder_permille in "${FOLDER_PERMILLES_AT_THE_BOUNDS[@]}"; do
+    left_bytes_for_row=$(( fits_bytes * WHOLE_PERMILLE / folder_permille ))
+    named_at_each_bound+="$(left_folder_found "$SINCE_EVER" "$left_bytes_for_row" "$LEFT_ROWS_DIR");"
+done
+check "a folder of 109.9% of what was left is named, of 110.1% not; of 50% it is, of 49.9% not" \
+      "$named_at_each_bound" "$LEFT_ROWS_DIR/fits;;$LEFT_ROWS_DIR/fits;;"
+
+# A sparse file is as long as what was left, and takes nothing: the folder
+# that really takes 75% of it is named.
+left_rows_dir
+{ mkdir "$LEFT_ROWS_DIR/sparse" "$LEFT_ROWS_DIR/real" &&
+  truncate -s "${SPARSE_FILE_KIB}K" "$LEFT_ROWS_DIR/sparse/file" &&
+  fallocate -l "${REAL_FILE_KIB}KiB" "$LEFT_ROWS_DIR/real/file"; } || cannot_run "writing the files of the sparse row"
+check "a file counts by what it takes, not by its length: a sparse one is not named" \
+      "$(left_folder_found "$SINCE_EVER" "$(( SPARSE_FILE_KIB * KIB_PER_MIB ))" "$LEFT_ROWS_DIR")" \
+      "$LEFT_ROWS_DIR/real"
+
+# Two folders equally close to what was left, one larger and one smaller: the
+# first by name is named, whichever of the two it is.
+first_of_equally_close=''
+for larger_and_smaller_names in a-larger:b-smaller b-larger:a-smaller; do
+    left_rows_dir
+    larger_name=${larger_and_smaller_names%:*} smaller_name=${larger_and_smaller_names#*:}
+    { mkdir "$LEFT_ROWS_DIR/$larger_name" "$LEFT_ROWS_DIR/$smaller_name" &&
+      fallocate -l "${EQUALLY_CLOSE_LARGER_KIB}KiB" "$LEFT_ROWS_DIR/$larger_name/file" &&
+      fallocate -l "${EQUALLY_CLOSE_SMALLER_KIB}KiB" "$LEFT_ROWS_DIR/$smaller_name/file"; } ||
+        cannot_run "writing the files of the equally close row"
+    larger_bytes=$(allocated_bytes "$LEFT_ROWS_DIR/$larger_name/file")
+    smaller_bytes=$(allocated_bytes "$LEFT_ROWS_DIR/$smaller_name/file")
+    halfway_bytes=$(( (larger_bytes + smaller_bytes) / 2 ))
+    first_of_equally_close+="$(left_folder_found "$SINCE_EVER" "$halfway_bytes" "$LEFT_ROWS_DIR");"
+done
+check "of two folders equally close to what was left, the first by name is named, larger or smaller" \
+      "$first_of_equally_close" "$LEFT_ROWS_DIR/a-larger;$LEFT_ROWS_DIR/a-smaller;"
+rm -rf -- "$LEFT_ROWS_DIR"
+
+# /dev/shm is a filesystem of its own below /dev: searched from /dev, its files
+# are not counted. Searched itself, the row's own folder there is named.
+[[ $(command stat -c %d /dev) != "$(command stat -c %d /dev/shm)" ]] ||
+    cannot_run "/dev/shm is not a filesystem of its own below /dev"
+SHM_ROW_DIR=$(mktemp -d /dev/shm/checks-table.XXXXXX) || cannot_run "making a folder in /dev/shm"
+{ mkdir "$SHM_ROW_DIR/own" && fallocate -l "${SHM_ROW_FILE_KIB}KiB" "$SHM_ROW_DIR/own/file"; } ||
+    cannot_run "writing the file of the /dev/shm row"
+shm_row_bytes=$(allocated_bytes "$SHM_ROW_DIR/own/file")
+check "a filesystem mounted below a memory directory is not searched" \
+      "$(left_folder_found "$SINCE_EVER" "$shm_row_bytes" /dev);$(left_folder_found "$SINCE_EVER" "$shm_row_bytes" "$SHM_ROW_DIR")" \
+      ";$SHM_ROW_DIR/own"
+rm -rf -- "$SHM_ROW_DIR"
+
+# The table cannot run as root, so a file of root's is another user's: one
+# that would account for what was left exactly is not counted.
+other_users_file=$(find /etc -maxdepth 1 -type f ! -user "$UID" -size +0 -print -quit 2>/dev/null)
+[[ -n $other_users_file ]] || cannot_run "finding a file in /etc that is not this user's"
+check "another user's files are not counted" \
+      "$(left_folder_found "$SINCE_EVER" "$(allocated_bytes "$other_users_file")" /etc)" ""
 
 # A folder whose name holds a line break and an escape sequence: the line on
 # stderr stays one line, with a space for each. The journal keeps the path as it
@@ -2698,7 +2864,6 @@ rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/$CONTRO
 check "a control character in the folder's name is a space on stderr, so the line is not split" \
       "$rc:$(out_has "$MEMORY_DIR/$CONTROL_CHARACTERS_SHOWN ($LEFT_MIB MiB)"):$(grep -c -e '^checks: fake' -e $'\e' "$T/out"):$(journal_field detail)" \
       "0:1:0:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/$CONTROL_CHARACTERS_JOURNALED"
-remove_memory_dir
 
 # How the run of 2026-12-07 ended: stopped, so nothing cleaned up after it.
 left_root
@@ -2811,6 +2976,23 @@ rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
 check "a control character in a recorded folder's name is a space in the advice" \
       "$rc:$(out_has "clear that first: $ROOT/$ESCAPE_CHARACTER_SHOWN ($RECORDED_LEFT_MIB MiB"):$(grep -c $'\e' "$T/out")" \
       "122:1:0"
+
+# Four recorded folders, one of them left twice: the three largest are named,
+# each as its last record has it. By its first record the folder left twice
+# would be the smallest, and by its last it is the second.
+starved_run_root
+export STUB_RUN_SWAP_BYTES=0
+make_left_folder "$ROOT/left-first" "$ROOT/left-twice" "$ROOT/left-third" "$ROOT/left-fourth"
+journal_left twice-suite-before "$LEFT_MIB" "$ROOT/left-twice"
+journal_left first-suite "$RECORDED_LEFT_MIB" "$ROOT/left-first"
+journal_left third-suite "$THIRD_RECORDED_MIB" "$ROOT/left-third"
+journal_left fourth-suite "$FOURTH_RECORDED_MIB" "$ROOT/left-fourth"
+journal_left twice-suite-after "$SECOND_RECORDED_MIB" "$ROOT/left-twice"
+printf -v today '%(%Y-%m-%d)T' -1
+rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
+check "the advice names three folders at most, the largest, each as the last record of its path has it" \
+      "$rc:$(out_has "clear that first: $ROOT/left-first ($RECORDED_LEFT_MIB MiB, left by first-suite on $today), $ROOT/left-twice ($SECOND_RECORDED_MIB MiB, left by twice-suite-after on $today), $ROOT/left-third ($THIRD_RECORDED_MIB MiB, left by third-suite on $today)"):$(out_has left-fourth):$(out_has twice-suite-before)" \
+      "122:1:0:0"
 
 # The run's own swap is most of it: what others left is not what to change.
 starved_run_root
@@ -3332,6 +3514,28 @@ rc=$(run_checks -- "${MARK_RAN[@]}")
 # end would have run too.
 check "a scope that is there and not populated blocks nothing" "$rc:$(ran_marker):$(holder_alive first)" "0:yes:yes"
 stop_holders
+
+# slice_witness_after_records POPULATED_AFTER — prints the status of the second
+# witness (slice_unexplained_run) for a slice that reads `populated 1` with no
+# cgroup inside it, when no live record explains it and, once the records have
+# been read, the slice reads `populated POPULATED_AFTER`: a run that ended in
+# that moment, its record gone, left it 0. Call it in a $(…) only.
+slice_witness_after_records() {
+    local populated_after=$1
+    SLICE_CGROUP_DIR="$ROOT/witness-slice"
+    { mkdir -p "$SLICE_CGROUP_DIR" && printf 'populated 1\n' >"$SLICE_CGROUP_DIR/$CGROUP_EVENTS_FILE"; } ||
+        cannot_run "writing the slice of the witness row"
+    # The records are read: none is live, and the slice now reads as given.
+    heavy_scope_run_is_live() {
+        printf 'populated %s\n' "$populated_after" >"$SLICE_CGROUP_DIR/$CGROUP_EVENTS_FILE"
+        return 1
+    }
+    slice_unexplained_run >/dev/null
+    printf '%s' "$?"
+}
+admission_root
+check "a run that ends while a waiting call reads the records is not called a run no record explains; one that stays is" \
+      "$(slice_witness_after_records 0);$(slice_witness_after_records 1)" "1;0"
 
 # A run that starts between the reading of the records and of the scopes: its
 # scope is populated and on no list yet. Here the records name no scope at the
@@ -3970,7 +4174,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=282
+EXPECTED_ROWS=290
 
 # ==============================================================================
 section "the count this table is documented as running"

@@ -51,7 +51,7 @@ if [[ $(declare -p SLOTS 2>/dev/null) != 'declare -r'* ]]; then
     readonly STARVED_MIN_FULL_PRESSURE_PERCENT=3
     # A heavy run that leaves this much in memory is told so
     # (left-in-memory.sh): 3% of what the slice may hold in swap. On 2026-12-13
-    # one run's files in /tmp passed it, at 764 MiB; the next largest took 9.
+    # one run's files in /tmp passed it, at 764 MiB; the next largest took 17.5.
     readonly LEAST_LEFT_MIB=64
     readonly POLL_S=10
     readonly NOTICE_S=600

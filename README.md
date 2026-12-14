@@ -64,7 +64,8 @@ A call that waits more than an hour gives up with 75 and runs nothing.
   (`Delegate=` on `user@.service`; recent distributions do this by default).
 - Kernel 5.19 or later for the peak memory the journal records; on an older one that column
   is empty.
-- bash 5.1 or later; `flock` and `setsid` (util-linux), `pgrep` (procps), and coreutils.
+- bash 5.1 or later; `flock` and `setsid` (util-linux), `pgrep` (procps), GNU `find` (findutils),
+  `awk`, and coreutils, whose `sort` and `date -d` it uses.
 
 ## Install
 

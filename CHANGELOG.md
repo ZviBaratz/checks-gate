@@ -80,6 +80,11 @@ All notable changes to this project are documented here. The format follows
   needs 1088 MiB as `pre-commit` does, where it needed the default 1536.
 - **A call interrupted as its run was about to start is journaled before its run record goes,** as
   every other run is.
+- **A run that ends in the moment a waiting call reads the slice is no longer called a run no record
+  explains.** The call read the slice as populated, then found no live record, as the run's had just
+  gone; it now reads the slice once more before it says so.
+- **Of two folders equally close to what a run left, the one named no longer depends on bash's hash:**
+  the first by name is.
 - **A `starved` line's `detail` holds `memory.high=` and `memory.swap.max=` once,** as read when the
   run was stopped. On a slice with the wrong limits they were there twice.
 - **The docs give the lowest pressure read once a starved run had stalled as it was:** 6.02, so the
