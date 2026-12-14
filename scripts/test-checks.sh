@@ -207,7 +207,7 @@ readonly FAST_CALL_LIMIT_S=10
 # The journal's columns, in order (docs/design.md, "Observability"), written down here for
 # the same reason as the slice values.
 readonly EXPECTED_JOURNAL_COLUMNS=(time event kind label checkout pid need_mib waited_s reason exit
-                                   contained run_s peak_mib leftovers detail)
+                                   contained run_s peak_mib leftovers detail repository)
 
 # newroot — a fresh CHECKS_TEST_ROOT, exported as ROOT and CHECKS_TEST_ROOT.
 # It holds runtime/ (the XDG_RUNTIME_DIR the command makes checks/ in, 0700 as
@@ -950,13 +950,14 @@ check "env's -u takes its argument with it" "$(command_label env -u HOME make ch
 check "env's -C takes its argument with it" "$(command_label env -C /tmp make test)" "make test"
 check "after env's -S the label is env" "$(command_label env -S 'make test')" env
 
-# One field carries both a tab and a newline: an unreplaced tab adds a sixteenth
-# field, and an unreplaced newline leaves "c" and the rest on a last line of
-# their own, so either fault fails the row.
+# One field carries both a tab and a newline: an unreplaced tab adds a field
+# past the last column, and an unreplaced newline leaves "c" and the rest on a
+# last line of their own, so either fault fails the row.
 newroot
 ( checks_load_settings && journal_append started label=$'a\tb\nc' )
 check "a tab or newline in a journal field becomes a space" \
-      "$(tail -n 1 "$ROOT/state/journal.tsv" | awk -F'\t' '{ print NF }'):$(journal_field label)" "15:a b c"
+      "$(tail -n 1 "$ROOT/state/journal.tsv" | awk -F'\t' '{ print NF }'):$(journal_field label)" \
+      "${#EXPECTED_JOURNAL_COLUMNS[@]}:a b c"
 
 # ==============================================================================
 section "the queue"
@@ -2581,7 +2582,11 @@ check "a poll that finds a run past both limits at once ends it at the run limit
 # How 2026-12-08's two runs ended: someone stopped them.
 starved_run_root
 export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
-start_checks_background -- sleep "$LONG_SLEEP_S"
+# The stop is sent once the command runs, then as long again as a stretch the
+# row reads: sent a fixed time after the call began, it could come before the
+# call had set its traps, on a loaded machine, and nothing was journaled.
+start_checks_background --label starving -- "${READY_THEN_SLEEP[@]}"
+wait_for "$TRIGGER_TIMEOUT_S" test -e "$T/ready" || cannot_run "the starving run never started"
 sleep "$OUTLASTS_STARVED_LIMIT_S"
 kill -TERM "$background_checks_pid"
 wait "$background_checks_pid"

@@ -9,11 +9,83 @@
 if [[ $(declare -p JOURNAL_COLUMNS 2>/dev/null) != 'declare -ar'* ]]; then
     # The columns, in order. `time` and `event` are filled by journal_append;
     # every other column is a KEY its caller passes, empty when it passes none.
+    # `repository` came last, after `detail`, so a reader that counts columns
+    # still finds the others where they were.
     readonly -a JOURNAL_COLUMNS=(time event kind label checkout pid need_mib waited_s reason
-                                 exit contained run_s peak_mib leftovers detail)
+                                 exit contained run_s peak_mib leftovers detail repository)
     readonly JOURNAL_TIME_FORMAT='%Y-%m-%dT%H:%M:%S%z'
     readonly CURRENT_TIME=-1   # printf's %(…)T reads -1 as "now"
+    # Each of an origin's owner and name, as the `repository` column keeps them.
+    readonly REPOSITORY_PART_PATTERN='^[A-Za-z0-9_.-]+$'
+    # The longest one git call that reads where a call runs may take.
+    readonly REPOSITORY_GIT_TIMEOUT_S=2
+    # The common directory of a checkout or worktree whose repository is not bare.
+    readonly GIT_DIR_SUFFIX=/.git
 fi
+
+# origin_owner_and_name VARIABLE URL — sets VARIABLE to `owner/name`, the last
+# two segments of the path of URL, the origin of a repository a host holds:
+# `scheme://[user[:token]@]host[:port]/…/owner/name[.git]`, any scheme but
+# `file`, or scp's `[user@]host:…/owner/name[.git]` (a colon before any slash,
+# as git reads it; an ssh alias such as `github-work:` too). One trailing slash
+# or more and `.git` are dropped. The host and all before it are dropped, so a
+# token in URL is never kept. Returns 1 and leaves VARIABLE alone for a local
+# path, a `file://` URL, a path of fewer than two segments, or a segment that
+# is `.`, `..` or holds anything but ASCII letters, digits, `_`, `.` and `-`.
+origin_owner_and_name() {
+    local variable_name=$1 origin_url=$2 origin_path
+    if [[ $origin_url == *://* ]]; then
+        [[ ${origin_url%%://*} != file ]] || return 1
+        origin_path=${origin_url#*://}
+        [[ $origin_path == */* ]] || return 1
+        origin_path=${origin_path#*/}
+    elif [[ $origin_url == ?*:* && ${origin_url%%:*} != */* ]]; then
+        origin_path=${origin_url#*:}
+    else
+        return 1
+    fi
+    while [[ $origin_path == */ ]]; do
+        origin_path=${origin_path%/}
+    done
+    origin_path=${origin_path%.git}
+    [[ $origin_path == */* ]] || return 1
+
+    local repository_name=${origin_path##*/} owner_path=${origin_path%/*}
+    local owner_name=${owner_path##*/}
+    # So that A-Z and a-z in the pattern are those 26 letters, in every locale.
+    local LC_ALL=C
+    local path_segment
+    for path_segment in "$owner_name" "$repository_name"; do
+        [[ $path_segment =~ $REPOSITORY_PART_PATTERN && $path_segment != . && $path_segment != .. ]] ||
+            return 1
+    done
+    printf -v "$variable_name" '%s/%s' "$owner_name" "$repository_name"
+}
+
+# checkout_repository VARIABLE — sets VARIABLE to the repository a call runs in,
+# for the journal's `repository` column. In a git checkout or a linked worktree
+# of one: the `owner/name` of its origin (origin_owner_and_name), or, when it
+# has no origin a host holds, the full path of the main checkout (of a bare
+# repository, its own). Anywhere else: the full path of the working directory.
+# The origin's URL itself is never kept: it can hold a token. Each git call is
+# bounded by REPOSITORY_GIT_TIMEOUT_S, and what git prints is not shown, so a
+# slow or broken checkout neither holds the call nor writes on its output.
+# Needs git 2.31 or later for an absolute common directory; with an older git,
+# the working directory's path.
+checkout_repository() {
+    local variable_name=$1 common_dir origin_url
+    common_dir=$(timeout "$REPOSITORY_GIT_TIMEOUT_S" \
+                 git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+    if [[ $? != 0 || $common_dir != /* ]]; then
+        printf -v "$variable_name" '%s' "$PWD"
+        return 0
+    fi
+    origin_url=$(timeout "$REPOSITORY_GIT_TIMEOUT_S" git config --get remote.origin.url 2>/dev/null)
+    if [[ -n $origin_url ]] && origin_owner_and_name "$variable_name" "$origin_url"; then
+        return 0
+    fi
+    printf -v "$variable_name" '%s' "${common_dir%"$GIT_DIR_SUFFIX"}"
+}
 
 # journal_append EVENT KEY=VALUE... — appends one line to the journal: the
 # time, EVENT, then each column of JOURNAL_COLUMNS after those two from the
@@ -23,7 +95,8 @@ fi
 # opened with >>, so concurrent calls never interleave within a line. Prints
 # the reason and returns 1 for a KEY that is not a column, or when the journal
 # cannot be written; else returns 0. STATE_DIR is made 0700, as the runtime
-# directory is: its lines carry labels, checkout names and a hold's first line.
+# directory is: its lines carry labels, checkout names, repositories' paths and a
+# hold's first line.
 journal_append() {
     local event_name=$1
     shift
