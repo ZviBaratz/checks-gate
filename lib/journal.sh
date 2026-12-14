@@ -65,11 +65,15 @@ origin_owner_and_name() {
 # checkout_repository VARIABLE — sets VARIABLE to the repository a call runs in,
 # for the journal's `repository` column. In a git checkout or a linked worktree
 # of one: the `owner/name` of its origin (origin_owner_and_name), or, when it
-# has no origin a host holds, the full path of the main checkout (of a bare
-# repository, its own). Anywhere else: the full path of the working directory.
+# has no origin a host holds, the full path of the main checkout: the common
+# git directory less its `/.git`. So of a bare repository, a submodule or a
+# repository made with `git init --separate-git-dir`, the git directory's own
+# path. Anywhere else: the full path of the working directory.
 # The origin's URL itself is never kept: it can hold a token. Each git call is
 # bounded by REPOSITORY_GIT_TIMEOUT_S, and what git prints is not shown, so a
-# slow or broken checkout neither holds the call nor writes on its output.
+# slow or broken checkout neither holds the call nor writes on its output: the
+# first failing gives the working directory's path, the second the main
+# checkout's.
 # Needs git 2.31 or later for an absolute common directory; with an older git,
 # the working directory's path.
 checkout_repository() {

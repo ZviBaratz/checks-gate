@@ -839,23 +839,28 @@ readonly NO_ORIGIN_WORKTREE_DIR="$REPOSITORIES_DIR/no-origin-linked"
 readonly PLAIN_FOLDER_DIR="$REPOSITORIES_DIR/plain/folder"
 readonly BROKEN_CHECKOUT_DIR="$REPOSITORIES_DIR/broken"
 readonly HANGING_GIT_BIN="$T/hanging-git-bin"
+readonly HANGING_CONFIG_GIT_BIN="$T/hanging-config-git-bin"
 readonly CLONE_ORIGIN_URL=git@github.com:clone-owner/clone-name.git
 readonly CLONE_REPOSITORY=clone-owner/clone-name
 # Longer than the bound on a git call, and than a hanging git may hold a call.
 readonly HANGING_GIT_SLEEP_S=30
+# Each call's output while the clone's origin was one of the forms below.
+readonly ORIGIN_CALLS_OUTPUT="$T/origin-calls-output"
+# What a line holds only if it holds an origin's URL, or a part of one.
+readonly -a URL_PARTS=("$MADE_UP_TOKEN" github.com ://)
 readonly HANGING_GIT_CALL_LIMIT_S=10
 # Each form of an origin the laptop uses, then the repository journaled for it.
 readonly -a HOST_ORIGIN_URLS=(github-work:alias-owner/alias-name.git git@github.com:scp-owner/scp-name.git
                               https://github.com/https-owner/https-name.git
                               "https://me:$MADE_UP_TOKEN@github.com/token-owner/token-name"
-                              ssh://git@github.com:22/ssh-owner/ssh-name.git/
-                              https://gitlab.com/group/subgroup-owner/subgroup-name)
+                              ssh://git@github.com:22/ssh-owner/ssh-name.git//
+                              https://gitlab.com/group/subgroup/subgroup-owner/subgroup-name)
 readonly HOST_ORIGIN_REPOSITORIES='alias-owner/alias-name scp-owner/scp-name https-owner/https-name token-owner/token-name ssh-owner/ssh-name subgroup-owner/subgroup-name '
 # Origins that name no owner and name a host holds: each is journaled as the
 # path of the main checkout.
 readonly -a NO_HOST_ORIGIN_URLS=(/srv/git/local-owner/local-name.git file:///srv/file-owner/file-name.git
                                  /srv/git:mirror/colon-owner/colon-name.git https://github.com/only-name
-                                 host:owner/..)
+                                 host:owner/.. host:./name)
 
 # table_git ARGS... — runs git ARGS... as the rows call it, its output dropped;
 # a git that fails could not set up a row.
@@ -891,16 +896,20 @@ journaled_in() {
 }
 # journaled_for_origins URL... — sets the clone's origin to each URL in turn and
 # prints the repository journaled for a call in it, each followed by a space.
+# What each call printed is added to ORIGIN_CALLS_OUTPUT.
 journaled_for_origins() {
     local origin_url
     for origin_url in "$@"; do
         table_git -C "$CLONE_DIR" remote set-url origin "$origin_url"
         printf '%s ' "$(journaled_in "$CLONE_DIR" | cut -d'|' -f2)"
+        cat "$ROOT/call_out" >>"$ORIGIN_CALLS_OUTPUT"
     done
 }
 
 newroot
-mkdir -p "$PLAIN_FOLDER_DIR" "$BROKEN_CHECKOUT_DIR" "$HANGING_GIT_BIN" || cannot_run "making $REPOSITORIES_DIR"
+mkdir -p "$PLAIN_FOLDER_DIR" "$BROKEN_CHECKOUT_DIR" "$HANGING_GIT_BIN" "$HANGING_CONFIG_GIT_BIN" ||
+    cannot_run "making $REPOSITORIES_DIR"
+: >"$ORIGIN_CALLS_OUTPUT" || cannot_run "emptying $ORIGIN_CALLS_OUTPUT"
 for repository_dir in "$CLONE_DIR" "$NO_ORIGIN_DIR"; do
     table_git init -q "$repository_dir"
     table_git -C "$repository_dir" -c user.name=table -c user.email=table@example.invalid \
@@ -915,6 +924,12 @@ printf 'gitdir: %s\n' "$T/no-such-git-dir" >"$BROKEN_CHECKOUT_DIR/.git" || canno
 printf '%s\n' '#!/usr/bin/env bash' "exec sleep $HANGING_GIT_SLEEP_S" >"$HANGING_GIT_BIN/git" ||
     cannot_run "writing the hanging git"
 chmod +x "$HANGING_GIT_BIN/git" || cannot_run "making the hanging git executable"
+# A git that answers where the repository is, and hangs when asked for its origin.
+REAL_GIT_PATH=$(command -v git) || cannot_run "git is required"
+printf '%s\n' '#!/usr/bin/env bash' "[[ \$1 != rev-parse ]] || exec '$REAL_GIT_PATH' \"\$@\"" \
+    "exec sleep $HANGING_GIT_SLEEP_S" >"$HANGING_CONFIG_GIT_BIN/git" ||
+    cannot_run "writing the git that hangs on config"
+chmod +x "$HANGING_CONFIG_GIT_BIN/git" || cannot_run "making the git that hangs on config executable"
 
 check "a clone, from a folder in it: its origin's owner/name, and its folder's name as checkout" \
       "$(journaled_in "$CLONE_DIR/sub")" "clone-folder|$CLONE_REPOSITORY"
@@ -927,8 +942,14 @@ check "a repository with no origin, and a linked worktree of it: the main checko
       "no-origin|$NO_ORIGIN_DIR no-origin-linked|$NO_ORIGIN_DIR"
 check "an origin in each form the laptop uses: its owner/name" \
       "$(journaled_for_origins "${HOST_ORIGIN_URLS[@]}")" "$HOST_ORIGIN_REPOSITORIES"
-token_lines=$(grep -c -F -- "$MADE_UP_TOKEN" "$JOURNAL_PATH")
-check "an origin with a token in it: no journal line has the token" "$token_lines" 0
+url_part_patterns=()
+for url_part in "${URL_PARTS[@]}"; do
+    url_part_patterns+=(-e "$url_part")
+done
+url_lines=$(grep -c -F "${url_part_patterns[@]}" "$JOURNAL_PATH")
+url_lines+=":$(grep -c -F "${url_part_patterns[@]}" "$ORIGIN_CALLS_OUTPUT")"
+check "an origin with a token in it: no journal line and no line of the calls' output has the token, host or URL" \
+      "$url_lines" 0:0
 no_host_repositories=''
 for origin_url in "${NO_HOST_ORIGIN_URLS[@]}"; do
     no_host_repositories+="$CLONE_DIR "
@@ -948,16 +969,23 @@ call_output=$(cd "$BROKEN_CHECKOUT_DIR" &&
 check "a checkout git refuses: its folder's full path, and nothing of git's on the call's output" \
       "$call_output|$(tail -n 1 "$JOURNAL_PATH" | cut -f "$REPOSITORY_COLUMN_NUMBER")" \
       "output|$BROKEN_CHECKOUT_DIR"
+# From a folder below the clone, so that the working directory's path and the
+# main checkout's tell apart which call was bounded.
 hanging_started_s=$EPOCHSECONDS
-hanging_repository=$(journaled_in "$CLONE_DIR" "PATH=$HANGING_GIT_BIN:$PATH" | cut -d'|' -f2)
+hanging_repository=$(journaled_in "$CLONE_DIR/sub" "PATH=$HANGING_GIT_BIN:$PATH" | cut -d'|' -f2)
 hanging_taken_s=$(( EPOCHSECONDS - hanging_started_s ))
 check "a git that hangs: the call goes on within ${HANGING_GIT_CALL_LIMIT_S} s, with the folder's full path" \
+      "$(( hanging_taken_s < HANGING_GIT_CALL_LIMIT_S )):$hanging_repository" "1:$CLONE_DIR/sub"
+hanging_started_s=$EPOCHSECONDS
+hanging_repository=$(journaled_in "$CLONE_DIR/sub" "PATH=$HANGING_CONFIG_GIT_BIN:$PATH" | cut -d'|' -f2)
+hanging_taken_s=$(( EPOCHSECONDS - hanging_started_s ))
+check "a git that hangs on the origin alone: the call goes on within ${HANGING_GIT_CALL_LIMIT_S} s, with the main checkout's full path" \
       "$(( hanging_taken_s < HANGING_GIT_CALL_LIMIT_S )):$hanging_repository" "1:$CLONE_DIR"
 
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in
 # silence and the suite would print a green total.
-EXPECTED_ROWS=124
+EXPECTED_ROWS=125
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-format.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1

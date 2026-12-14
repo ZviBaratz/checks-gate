@@ -21,7 +21,8 @@ All notable changes to this project are documented here. The format follows
   machine takes such a label of three words from `checks-report`, and no other.
 - **The journal names the repository a call ran in:** a new last column, `repository`, holds the
   origin's `owner/name` in a git checkout or a linked worktree, the main checkout's full path when
-  there is no origin a host holds, and the working directory's full path outside a repository. Two
+  there is no origin a host holds (of a submodule, or of a repository whose git directory is kept
+  apart, the git directory's), and the working directory's full path outside a repository. Two
   worktrees of one repository were two names in `checkout`, which stays as it was. The origin's URL is
   never written, as it can hold a token.
 

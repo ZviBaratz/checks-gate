@@ -79,7 +79,7 @@ readonly EXCLUSIVE_SCOPE_CGROUP_NEEDLE="/app.slice/checks-"
 # memory.high, memory.max, memory.swap.max (6G, 8G, 2G in bytes) and cpu.weight.
 readonly EXPECTED_SLICE_LIMITS="6442450944 8589934592 2147483648 20"
 readonly EXPECTED_JOURNAL_COLUMNS=(time event kind label checkout pid need_mib waited_s reason exit
-                                   contained run_s peak_mib leftovers detail)
+                                   contained run_s peak_mib leftovers detail repository)
 # 128 + SIGTERM and 128 + SIGKILL.
 readonly SIGTERM_EXIT_STATUS=143
 readonly SIGKILL_EXIT_STATUS=137
