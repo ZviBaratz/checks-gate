@@ -172,10 +172,13 @@ narrow_common_folder() {
 # the deepest folder in that entry that holds every one of those files
 # (narrow_common_folder): a folder many runs share is not named whole. It is
 # empty when no entry can account for LEFT_BYTES. A file's change time decides:
-# cp and npm set a modification time of old.
+# cp and npm set a modification time of old. The entries are weighed in the
+# order of their paths' bytes, so of two equally close the first by name wins,
+# and which is named never follows the order of bash's hash.
 find_left_folder() {
     local left_bytes=$1 block_count memory_dir path_below entry_name entry_path entry_bytes
     local entry_distance best_distance=''
+    local -a sorted_entry_paths=()
     local -A bytes_by_entry=() folder_below_by_entry=()
     LEFT_FOLDER='' LEFT_FOLDER_BYTES=0
     find_memory_dirs
@@ -189,7 +192,10 @@ find_left_folder() {
         folder_below_by_entry[$entry_path]=$COMMON_FOLDER
     done < <(find "${MEMORY_DIRS[@]}" -xdev -type f -user "$UID" -newerct "@$RUN_STARTED_AT" \
                   -printf '%b\t%H\t%P\0' 2>/dev/null)
-    for entry_path in "${!bytes_by_entry[@]}"; do
+    (( ${#bytes_by_entry[@]} > 0 )) || return 0
+    # A path may hold any byte but NUL, a line break too.
+    mapfile -t -d '' sorted_entry_paths < <(printf '%s\0' "${!bytes_by_entry[@]}" | LC_ALL=C sort -z)
+    for entry_path in "${sorted_entry_paths[@]}"; do
         entry_bytes=${bytes_by_entry[$entry_path]}
         (( entry_bytes * WHOLE_PERCENT <= left_bytes * LEFT_FOLDER_MOST_PERCENT &&
            entry_bytes * WHOLE_PERCENT >= left_bytes * LEFT_FOLDER_LEAST_PERCENT )) || continue

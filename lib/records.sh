@@ -435,8 +435,9 @@ slice_unexplained_child() {
 # it is populated that no live heavy record explains (a run whose checks was
 # killed, record and all), or none inside it is and no live heavy record
 # explains the slice; 1, printing nothing, when the slice has no directory or
-# is not populated, or live records explain all of it; 2, printing why, when
-# the file cannot be read.
+# is not populated, at the first look or at a second one once no live record
+# explains it, or live records explain all of it; 2, printing why, when the
+# file cannot be read.
 slice_unexplained_run() {
     local events_path="$SLICE_CGROUP_DIR/$CGROUP_EVENTS_FILE" populated_state unexplained_child
     [[ -e $SLICE_CGROUP_DIR ]] || return 1
@@ -459,6 +460,10 @@ slice_unexplained_run() {
         1) return 1 ;;
     esac
     heavy_scope_run_is_live && return 1
+    # A run that ended while the records were read has emptied the slice since
+    # its first look, and its record is gone: read the slice once more.
+    cgroup_populated_state "$events_path"
+    (( $? == 1 )) && return 1
     printf '%s holds a run that no run record explains (its %s reads populated 1)' \
         "$SLICE_NAME" "$CGROUP_EVENTS_FILE"
     return 0

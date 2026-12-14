@@ -366,7 +366,7 @@ held 764 MiB of the 852 MiB that ended runs had in the slice.
   named whole when the run wrote below it: `pytest-of-user` held 271 MiB, of which the run's own
   `pytest-7` was 70, so the line names `pytest-7`, the deepest folder that holds all the run wrote there.
 - **64 MiB,** 3% of the slice's swap: of what was in `/tmp` that day the one folder passed it, and the
-  next largest that could be a run's took 9.
+  next largest that could be a run's took 17.5.
 
 **Not chosen:**
 - **Deleting the files.** They may be the result of the run, and the folder is a guess.

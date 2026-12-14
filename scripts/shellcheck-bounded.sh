@@ -6,9 +6,14 @@
 # run to about 8.9 GB resident. Under the bound, a file that outgrows it fails one hook
 # ("shellcheck: out of memory", exit 251) instead of squeezing the machine.
 #
-# 3 GiB, NOT 2. The bound was measured on a state table larger than any here:
-# it failed at 2000 MiB of address space and passed at 2048 MiB (about 1.3 GiB
-# resident). 3 GiB leaves room above that, and for these tables to grow.
+# 3 GiB. With shellcheck's dataflow analysis on, scripts/test-checks.sh alone
+# (2,900 lines) failed at 2560 MiB of address space and passed at 3072; at
+# 3,600 lines the hook's call needed more than 3.5 GiB. So that table turns the
+# analysis off with a directive of its own. The hook's one call over every
+# shell file then needs about 1.5 GiB: with the table at 4,225 lines, among 30
+# files, it ran out at 1 GiB and passed at 1.5 GiB, about 735 MiB resident.
+# 3 GiB leaves room for the other files, which keep the analysis, to grow.
+# Measured with shellcheck 0.11.0 on 2026-12-13, and the 1.5 GiB on 2026-12-14.
 #
 # HOW. `prlimit --as=BYTES shellcheck "$@"` sets RLIMIT_AS on shellcheck. That
 # is the only handle there is: its GHC runtime refuses RTS options such as
