@@ -193,6 +193,7 @@ parse_arguments() {
 
 # checkout_name — prints the name of the checkout the call runs in, for the
 # journal: the nearest directory from $PWD up that holds .git, else $PWD's own.
+# The repository it belongs to is journal.sh's checkout_repository.
 checkout_name() {
     local directory=$PWD checkout_dir_name
     while [[ -n $directory ]]; do
@@ -234,8 +235,10 @@ call_gave_up() {
 run_call() {
     RUN_LABEL=${REQUESTED_LABEL:-$(command_label "${COMMAND_ARGV[@]}")}
     RUN_NEED_MIB=${REQUESTED_NEED_MIB:-$(need_for_command "${COMMAND_ARGV[@]}")}
+    local call_repository
+    checkout_repository call_repository
     CALL_JOURNAL_FIELDS=("kind=$RUN_KIND" "label=$RUN_LABEL" "checkout=$(checkout_name)"
-                         "pid=$$" "need_mib=$RUN_NEED_MIB")
+                         "pid=$$" "need_mib=$RUN_NEED_MIB" "repository=$call_repository")
     # The CHECKS_ADMITTED this call inherited: run.sh sets one only in the
     # command's own subshell.
     # shellcheck disable=SC2031

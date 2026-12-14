@@ -391,6 +391,7 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
 | `peak_mib` | the scope's `memory.peak`, page cache included; empty when unknown |
 | `leftovers` | how many processes were stopped after the command returned |
 | `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did; `beside=N`, how many other runs were live when it started or when it ended, whichever is more, when any were; `passed_head=1` when it started ahead of the head of the queue; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB. The path is last, as it may hold spaces |
+| `repository` | the repository the call ran in, so that worktrees of one repository count as one. In a git checkout, or a linked worktree of one: its origin's `owner/name`, the last two segments of the origin's path, with the host and any user or token left out. When the origin names none, or there is no origin: the main checkout's full path; for a submodule, or a repository made with `git init --separate-git-dir`, the path of its git directory. Anywhere else: the working directory's full path. A path starts with `/` and an `owner/name` never does. Lines written before this column was added end at `detail` |
 
 - **Events:** `started`, `ended`, `gave-up`, `interrupted`, `nested`, `stale-admission`,
   `run-limit`, `starved`, `oom-kill`.
@@ -412,6 +413,11 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
   - `no`: run once in place, uncontained; `detail` holds the reason.
 - **`peak_mib` reads high for a suite that writes build output**, because `memory.peak` counts
   page cache.
+- **`repository` is read with two git calls** before the call waits, about 15 ms in all. Each is
+  stopped after 2 s, and what git prints is not shown. When the first, which finds the repository,
+  hangs or is refused, the column holds the working directory's path; when only the second, which
+  reads the origin, hangs, the main checkout's. It needs git 2.31 or later; with an older one, the
+  working directory's path.
 - **A tab or a newline inside a field becomes a space.** Each line is one write to a file opened
   for appending, so concurrent calls never mix within a line.
 
@@ -903,7 +909,7 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-checks-format.sh`** (114 rows, hermetic) is the table for
+**`scripts/test-checks-format.sh`** (125 rows, hermetic) is the table for
 [what other programs read](#reading-the-gates-state): every documented key in files the gate and the
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear
 nowhere. Each rule of a label has a row of its own, as has each word a waiting call's ticket gives for

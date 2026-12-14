@@ -16,7 +16,8 @@
 # "Could not run" is exit 2, never a pass. The suite asserts its own row total.
 #
 # Requires: bash >= 5.1, awk, cat, cut, env, flock, grep, mktemp, mv, paste, python3, sed, sort, stat,
-# tail, tr, and a locale whose [a-z] takes in ö, such as en_US.UTF-8. No sudo, no network.
+# tail, tr, timeout, git 2.31 or later, and a locale whose [a-z] takes in ö, such as en_US.UTF-8. No sudo,
+# no network.
 #
 # Usage: systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-format.sh
 
@@ -44,7 +45,7 @@ if (( BASH_VERSINFO[0] < MINIMUM_BASH_MAJOR ||
       (BASH_VERSINFO[0] == MINIMUM_BASH_MAJOR && BASH_VERSINFO[1] < MINIMUM_BASH_MINOR) )); then
     cannot_run "bash $BASH_VERSION is older than $MINIMUM_BASH_MAJOR.$MINIMUM_BASH_MINOR"
 fi
-for tool in awk cat cut env flock grep mktemp mv paste python3 sed sort stat tail tr; do
+for tool in awk cat cut env flock git grep mktemp mv paste python3 sed sort stat tail timeout tr; do
     command -v "$tool" >/dev/null || cannot_run "$tool is required"
 done
 [[ -r $GUIDE_PATH ]] || cannot_run "$GUIDE_PATH cannot be read"
@@ -94,7 +95,7 @@ readonly -a DOCUMENTED_WAITS_ON=(window turn run memory unknown)
 readonly -a DOCUMENTED_RECORD_KEYS=(format kind label need_mib outer_pid started_at child_pid child_start
                                     scope_dir in_place)
 readonly -a DOCUMENTED_JOURNAL_COLUMNS=(time event kind label checkout pid need_mib waited_s reason exit
-                                        contained run_s peak_mib leftovers detail)
+                                        contained run_s peak_mib leftovers detail repository)
 readonly -a DOCUMENTED_EVENTS=(started ended gave-up interrupted nested stale-admission run-limit
                                starved oom-kill)
 readonly -a DOCUMENTED_MACHINE_KEYS=(format machine checked_at reachable state_at accepting refuses_because
@@ -821,10 +822,170 @@ check "the ticket, the record, the journal and the scope's description have the 
       "$label_waiting|$label_running|$(tail -n 1 "$JOURNAL_PATH" | cut -f4)|$(sort -u "$ROOT/descriptions")" \
       "date|date|date|--description=checks: date"
 
+# ==============================================================================
+section "the repository a call is journaled with"
+
+# Git as these rows call it: no configuration but each repository's own, no
+# repository found above the table's folder, and none named by the variables a
+# git hook that runs the table may set.
+readonly -a TABLE_GIT_ENVIRONMENT=(-u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE
+                                   GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+                                   "GIT_CEILING_DIRECTORIES=$T")
+readonly REPOSITORIES_DIR="$T/repositories"
+readonly CLONE_DIR="$REPOSITORIES_DIR/clone-folder"
+readonly LINKED_WORKTREE_DIR="$REPOSITORIES_DIR/linked-folder"
+readonly NO_ORIGIN_DIR="$REPOSITORIES_DIR/no-origin"
+readonly NO_ORIGIN_WORKTREE_DIR="$REPOSITORIES_DIR/no-origin-linked"
+readonly PLAIN_FOLDER_DIR="$REPOSITORIES_DIR/plain/folder"
+readonly BROKEN_CHECKOUT_DIR="$REPOSITORIES_DIR/broken"
+readonly HANGING_GIT_BIN="$T/hanging-git-bin"
+readonly HANGING_CONFIG_GIT_BIN="$T/hanging-config-git-bin"
+readonly CLONE_ORIGIN_URL=git@github.com:clone-owner/clone-name.git
+readonly CLONE_REPOSITORY=clone-owner/clone-name
+# Longer than the bound on a git call, and than a hanging git may hold a call.
+readonly HANGING_GIT_SLEEP_S=30
+# Each call's output while the clone's origin was one of the forms below.
+readonly ORIGIN_CALLS_OUTPUT="$T/origin-calls-output"
+# What a line holds only if it holds an origin's URL, or a part of one.
+readonly -a URL_PARTS=("$MADE_UP_TOKEN" github.com ://)
+readonly HANGING_GIT_CALL_LIMIT_S=10
+# Each form of an origin the laptop uses, then the repository journaled for it.
+readonly -a HOST_ORIGIN_URLS=(github-work:alias-owner/alias-name.git git@github.com:scp-owner/scp-name.git
+                              https://github.com/https-owner/https-name.git
+                              "https://me:$MADE_UP_TOKEN@github.com/token-owner/token-name"
+                              ssh://git@github.com:22/ssh-owner/ssh-name.git//
+                              https://gitlab.com/group/subgroup/subgroup-owner/subgroup-name)
+readonly HOST_ORIGIN_REPOSITORIES='alias-owner/alias-name scp-owner/scp-name https-owner/https-name token-owner/token-name ssh-owner/ssh-name subgroup-owner/subgroup-name '
+# Origins that name no owner and name a host holds: each is journaled as the
+# path of the main checkout.
+readonly -a NO_HOST_ORIGIN_URLS=(/srv/git/local-owner/local-name.git file:///srv/file-owner/file-name.git
+                                 /srv/git:mirror/colon-owner/colon-name.git https://github.com/only-name
+                                 host:owner/.. host:./name)
+
+# table_git ARGS... — runs git ARGS... as the rows call it, its output dropped;
+# a git that fails could not set up a row.
+table_git() {
+    env "${TABLE_GIT_ENVIRONMENT[@]}" git "$@" >/dev/null 2>&1 || cannot_run "git $*"
+}
+# documented_column_number NAME — prints the 1-based number of the journal
+# column NAME in DOCUMENTED_JOURNAL_COLUMNS, or 0 when there is none.
+documented_column_number() {
+    local i
+    for i in "${!DOCUMENTED_JOURNAL_COLUMNS[@]}"; do
+        [[ ${DOCUMENTED_JOURNAL_COLUMNS[i]} == "$1" ]] && { printf '%d' "$(( i + 1 ))"; return; }
+    done
+    printf 0
+}
+CHECKOUT_COLUMN_NUMBER=$(documented_column_number checkout)
+REPOSITORY_COLUMN_NUMBER=$(documented_column_number repository)
+readonly CHECKOUT_COLUMN_NUMBER REPOSITORY_COLUMN_NUMBER
+(( REPOSITORY_COLUMN_NUMBER > 0 )) || cannot_run "no journal column named repository is documented"
+# journaled_in DIR [ENV_ASSIGNMENT...] — runs `checks -- true` in DIR, with git
+# as the rows call it and each ENV_ASSIGNMENT, and prints the checkout and the
+# repository of the journal's last line as `checkout|repository`, or what the
+# call said when it failed.
+journaled_in() {
+    local call_dir=$1
+    shift
+    if ! (cd "$call_dir" && env "${TABLE_GIT_ENVIRONMENT[@]}" "$@" "$CHECKS_COMMAND" --label where -- true) \
+            >"$ROOT/call_out" 2>&1; then
+        printf 'call failed: %s' "$(cat "$ROOT/call_out")"
+        return
+    fi
+    tail -n 1 "$JOURNAL_PATH" | cut -f "$CHECKOUT_COLUMN_NUMBER,$REPOSITORY_COLUMN_NUMBER" | tr '\t' '|'
+}
+# journaled_for_origins URL... — sets the clone's origin to each URL in turn and
+# prints the repository journaled for a call in it, each followed by a space.
+# What each call printed is added to ORIGIN_CALLS_OUTPUT.
+journaled_for_origins() {
+    local origin_url
+    for origin_url in "$@"; do
+        table_git -C "$CLONE_DIR" remote set-url origin "$origin_url"
+        printf '%s ' "$(journaled_in "$CLONE_DIR" | cut -d'|' -f2)"
+        cat "$ROOT/call_out" >>"$ORIGIN_CALLS_OUTPUT"
+    done
+}
+
+newroot
+mkdir -p "$PLAIN_FOLDER_DIR" "$BROKEN_CHECKOUT_DIR" "$HANGING_GIT_BIN" "$HANGING_CONFIG_GIT_BIN" ||
+    cannot_run "making $REPOSITORIES_DIR"
+: >"$ORIGIN_CALLS_OUTPUT" || cannot_run "emptying $ORIGIN_CALLS_OUTPUT"
+for repository_dir in "$CLONE_DIR" "$NO_ORIGIN_DIR"; do
+    table_git init -q "$repository_dir"
+    table_git -C "$repository_dir" -c user.name=table -c user.email=table@example.invalid \
+        commit -q --allow-empty -m first
+done
+table_git -C "$CLONE_DIR" remote add origin "$CLONE_ORIGIN_URL"
+table_git -C "$CLONE_DIR" worktree add -q "$LINKED_WORKTREE_DIR"
+table_git -C "$NO_ORIGIN_DIR" worktree add -q "$NO_ORIGIN_WORKTREE_DIR"
+mkdir -p "$CLONE_DIR/sub" || cannot_run "making $CLONE_DIR/sub"
+# A .git file that names a git directory that is not there: git refuses it.
+printf 'gitdir: %s\n' "$T/no-such-git-dir" >"$BROKEN_CHECKOUT_DIR/.git" || cannot_run "writing the broken .git"
+printf '%s\n' '#!/usr/bin/env bash' "exec sleep $HANGING_GIT_SLEEP_S" >"$HANGING_GIT_BIN/git" ||
+    cannot_run "writing the hanging git"
+chmod +x "$HANGING_GIT_BIN/git" || cannot_run "making the hanging git executable"
+# A git that answers where the repository is, and hangs when asked for its origin.
+REAL_GIT_PATH=$(command -v git) || cannot_run "git is required"
+printf '%s\n' '#!/usr/bin/env bash' "[[ \$1 != rev-parse ]] || exec '$REAL_GIT_PATH' \"\$@\"" \
+    "exec sleep $HANGING_GIT_SLEEP_S" >"$HANGING_CONFIG_GIT_BIN/git" ||
+    cannot_run "writing the git that hangs on config"
+chmod +x "$HANGING_CONFIG_GIT_BIN/git" || cannot_run "making the git that hangs on config executable"
+
+check "a clone, from a folder in it: its origin's owner/name, and its folder's name as checkout" \
+      "$(journaled_in "$CLONE_DIR/sub")" "clone-folder|$CLONE_REPOSITORY"
+check "a linked worktree: its repository's origin, and the worktree's folder's name as checkout" \
+      "$(journaled_in "$LINKED_WORKTREE_DIR")" "linked-folder|$CLONE_REPOSITORY"
+check "a folder in no repository: its full path" \
+      "$(journaled_in "$PLAIN_FOLDER_DIR")" "folder|$PLAIN_FOLDER_DIR"
+check "a repository with no origin, and a linked worktree of it: the main checkout's full path" \
+      "$(journaled_in "$NO_ORIGIN_DIR") $(journaled_in "$NO_ORIGIN_WORKTREE_DIR")" \
+      "no-origin|$NO_ORIGIN_DIR no-origin-linked|$NO_ORIGIN_DIR"
+check "an origin in each form the laptop uses: its owner/name" \
+      "$(journaled_for_origins "${HOST_ORIGIN_URLS[@]}")" "$HOST_ORIGIN_REPOSITORIES"
+url_part_patterns=()
+for url_part in "${URL_PARTS[@]}"; do
+    url_part_patterns+=(-e "$url_part")
+done
+url_lines=$(grep -c -F "${url_part_patterns[@]}" "$JOURNAL_PATH")
+url_lines+=":$(grep -c -F "${url_part_patterns[@]}" "$ORIGIN_CALLS_OUTPUT")"
+check "an origin with a token in it: no journal line and no line of the calls' output has the token, host or URL" \
+      "$url_lines" 0:0
+no_host_repositories=''
+for origin_url in "${NO_HOST_ORIGIN_URLS[@]}"; do
+    no_host_repositories+="$CLONE_DIR "
+done
+check "an origin that names no owner and name a host holds: the main checkout's full path" \
+      "$(journaled_for_origins "${NO_HOST_ORIGIN_URLS[@]}")" "$no_host_repositories"
+table_git -C "$CLONE_DIR" remote set-url origin "host:owner/caf$NON_ASCII_LETTER"
+check "in the locale $locale_with_wide_ranges, an origin's name with $NON_ASCII_LETTER is no name" \
+      "$(journaled_in "$CLONE_DIR" "LC_ALL=$locale_with_wide_ranges" | cut -d'|' -f2)" "$CLONE_DIR"
+table_git -C "$CLONE_DIR" remote set-url origin "$CLONE_ORIGIN_URL"
+# The stand-in for systemd-run runs no scope, which the call says on stderr:
+# that line is the gate's own, and every other line is the command's.
+readonly NOT_CONTAINED_LINE_START='checks: where — not contained as asked'
+call_output=$(cd "$BROKEN_CHECKOUT_DIR" &&
+              env "${TABLE_GIT_ENVIRONMENT[@]}" "$CHECKS_COMMAND" --label where -- echo output 2>&1 |
+              grep -v -F -- "$NOT_CONTAINED_LINE_START")
+check "a checkout git refuses: its folder's full path, and nothing of git's on the call's output" \
+      "$call_output|$(tail -n 1 "$JOURNAL_PATH" | cut -f "$REPOSITORY_COLUMN_NUMBER")" \
+      "output|$BROKEN_CHECKOUT_DIR"
+# From a folder below the clone, so that the working directory's path and the
+# main checkout's tell apart which call was bounded.
+hanging_started_s=$EPOCHSECONDS
+hanging_repository=$(journaled_in "$CLONE_DIR/sub" "PATH=$HANGING_GIT_BIN:$PATH" | cut -d'|' -f2)
+hanging_taken_s=$(( EPOCHSECONDS - hanging_started_s ))
+check "a git that hangs: the call goes on within ${HANGING_GIT_CALL_LIMIT_S} s, with the folder's full path" \
+      "$(( hanging_taken_s < HANGING_GIT_CALL_LIMIT_S )):$hanging_repository" "1:$CLONE_DIR/sub"
+hanging_started_s=$EPOCHSECONDS
+hanging_repository=$(journaled_in "$CLONE_DIR/sub" "PATH=$HANGING_CONFIG_GIT_BIN:$PATH" | cut -d'|' -f2)
+hanging_taken_s=$(( EPOCHSECONDS - hanging_started_s ))
+check "a git that hangs on the origin alone: the call goes on within ${HANGING_GIT_CALL_LIMIT_S} s, with the main checkout's full path" \
+      "$(( hanging_taken_s < HANGING_GIT_CALL_LIMIT_S )):$hanging_repository" "1:$CLONE_DIR"
+
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in
 # silence and the suite would print a green total.
-EXPECTED_ROWS=114
+EXPECTED_ROWS=125
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-format.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1
