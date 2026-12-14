@@ -860,11 +860,13 @@ processes, with stubs for `systemd-run` and `systemctl`. The stub models both ca
   about 1 MiB in the real `/dev/shm` and removes it; one searches `/etc`, `/usr/bin` or `/bin` for this user's files, sized as a
   file there that is not this user's, and expects none.
 - **A table stopped midway leaves nothing running:** on its way out it ends every process below
-  it.
+  it, and what a run under test left in the stub's own process groups, out of the table's tree.
+  Stopped with SIGKILL, it can end nothing.
 - **Its harness clears `CHECKS_ADMITTED`**, so it gives the same result run directly or through
   `checks`.
 - **It exits 2 rather than report rows it cannot mean:** as root, under bash below 5.1, with a
-  required tool missing, with `/dev/shm` not mounted below `/dev` or no such file, or when started with SIGINT or SIGQUIT ignored, where its disposition
+  required tool missing, with `/dev/shm` not mounted below `/dev` or no file of another user's in
+  `/etc`, `/usr/bin` or `/bin`, or when started with SIGINT or SIGQUIT ignored, where its disposition
   rows would compare two ignored masks. Run it in the foreground.
 - **Its sections:** arguments, settings and labels; the queue; windows and holds; admission and
   running in place (the floor, the slot, both witnesses, giving up, signals, timers and
@@ -900,7 +902,7 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-checks-format.sh`** (110 rows, hermetic) is the table for
+**`scripts/test-checks-format.sh`** (114 rows, hermetic) is the table for
 [what other programs read](#reading-the-gates-state): every documented key in files the gate and the
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear
 nowhere. Each rule of a label has a row of its own, as has each word a waiting call's ticket gives for

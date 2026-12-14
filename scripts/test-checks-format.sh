@@ -124,9 +124,9 @@ readonly SUBCOMMAND_TOO_LONG=abcdefghijklmnopqrstu
 # A letter outside ASCII, and a script named with one.
 readonly NON_ASCII_LETTER=ö
 readonly NON_ASCII_SCRIPT_NAME=café.sh
-# A command whose second word is cut where a bash -c string stops being read:
-# what is read of it would pass for a subcommand, the whole word would not.
-readonly CUT_WORD_COMMAND='lo abcdefg' CUT_WORD_REST=hijklmnopqrstuvwxyz
+# A command whose second word, SUBCOMMAND_TOO_LONG, is read up to where a
+# bash -c string stops being read.
+readonly CUT_WORD_COMMAND="lo $SUBCOMMAND_TOO_LONG"
 
 NO_SCOPE_STUB="$T/systemd-run"
 # The options end at `--`; what follows is the in-scope stage, run as it is.
@@ -640,14 +640,21 @@ check "each of the ${#setup_command_names[@]} commands that only prepare is pass
 # a secret out of it: a first word that is not a program's name is not shown,
 # nor a word read only in part.
 check_label command "me:$MADE_UP_PASSWORD"
+check_label command ":$MADE_UP_PASSWORD"
 check_label command "$MADE_UP_PASSWORD@host"
+check_label command "@$MADE_UP_PASSWORD"
 check_label command "login $MADE_UP_PASSWORD"
 check_label login bash -c "login $MADE_UP_PASSWORD'9!'"
-# Cut where only the start of the last word is read, which would pass for a
-# subcommand.
-printf -v padding_before_cut '%*s' "$(( MAX_SHELL_STRING_CHARS - ${#CUT_WORD_COMMAND} ))" ''
-check "a word cut where the string stops being read is not a subcommand" \
-      "$(command_label bash -c "$padding_before_cut$CUT_WORD_COMMAND$CUT_WORD_REST")" lo
+# shellcheck disable=SC2016  # a $ that goes on the word, by design
+check_label login bash -c "login $MADE_UP_PASSWORD"'$SUFFIX'
+# On either side of where the string stops being read. One character longer,
+# the last letter is cut off, and the 20 read would pass for a subcommand. Just
+# as long, the word is read whole, and its 21 letters do not.
+printf -v padding_before_cut '%*s' "$(( MAX_SHELL_STRING_CHARS + 1 - ${#CUT_WORD_COMMAND} ))" ''
+check "a word cut one letter short where the string stops being read is not a subcommand" \
+      "$(command_label bash -c "$padding_before_cut$CUT_WORD_COMMAND")" lo
+check "a word that ends where the string stops being read is read whole" \
+      "$(command_label bash -c "${padding_before_cut# }$CUT_WORD_COMMAND")" lo
 check_label bash bash -c "mkdir $MADE_UP_PASSWORD"
 check_label python3 python3 -m "a/$MADE_UP_PASSWORD"
 check_label login login "$SUBCOMMAND_TOO_LONG"
@@ -666,7 +673,7 @@ check "in the locale $locale_with_wide_ranges, a word with $NON_ASCII_LETTER is 
 # The rules that name the right command.
 : >"$NON_ASCII_SCRIPT_NAME" || cannot_run "writing a script with a non-ASCII name"
 check_label "$NON_ASCII_SCRIPT_NAME" "./$NON_ASCII_SCRIPT_NAME"
-check_label bash bash -s deploy.sh
+check_label bash bash -es deploy.sh
 check_label timeout timeout soon make
 
 # A program whose subcommand only starts a script of the project's is named
@@ -817,7 +824,7 @@ check "the ticket, the record, the journal and the scope's description have the 
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in
 # silence and the suite would print a green total.
-EXPECTED_ROWS=110
+EXPECTED_ROWS=114
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-format.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1

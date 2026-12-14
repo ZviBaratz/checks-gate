@@ -133,16 +133,33 @@ stop_descendants() {
         stop_descendants "$child_pid"
     done
 }
-# Kills what a row started and left behind, then removes the temp dir. That is
-# every process below the table, so that a table stopped midway leaves no holder
-# or waiter running; and the group of the last run_checks call, whose members
-# may have left the table's tree.
+# kill_stub_groups — kills what is left in each group named in a stub_group file
+# under the table's folder. The stub starts a run's inner stage in a session of
+# its own, so what the run leaves there is reparented out of the table's tree. A
+# group's number can be reused: only a member whose environment names a root of
+# this table is killed.
+kill_stub_groups() {
+    local stub_group_path group_id member_pid
+    while IFS= read -r -d '' stub_group_path; do
+        read -r group_id <"$stub_group_path" 2>/dev/null || continue
+        [[ $group_id =~ ^[0-9]+$ ]] || continue
+        for member_pid in $(pgrep -g "$group_id"); do
+            grep -q -z -F "CHECKS_TEST_ROOT=$T/" "/proc/$member_pid/environ" 2>/dev/null &&
+                kill -KILL "$member_pid" 2>/dev/null
+        done
+    done < <(find "$T" -name stub_group -type f -print0 2>/dev/null)
+}
+# Kills what a row started and left behind, then removes the temp dir: every
+# process below the table, so that a table stopped midway leaves no holder or
+# waiter running; what runs under test left in the stub's groups; and the group
+# of the call start_checks_job started last, or of the stopped call's row.
 cleanup_table() {
     STOPPED_DESCENDANT_PIDS=()
     stop_descendants "$$"
     if (( ${#STOPPED_DESCENDANT_PIDS[@]} > 0 )); then
         kill -KILL "${STOPPED_DESCENDANT_PIDS[@]}" 2>/dev/null
     fi
+    kill_stub_groups
     if [[ -n ${checks_pid-} ]] && kill -0 -- "-$checks_pid" 2>/dev/null; then
         kill -KILL -- "-$checks_pid"
     fi
