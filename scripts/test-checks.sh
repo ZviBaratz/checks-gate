@@ -33,7 +33,8 @@
 # "Could not run" is exit 2, never a pass. The suite asserts its own row total.
 #
 # Requires: bash >= 5.1, awk, cut, env, fallocate, find, flock, mktemp, paste, pgrep, sort, stat, tail,
-# truncate, and /dev/shm mounted below /dev, as Linux mounts it. No sudo, no root, no network.
+# truncate, /dev/shm mounted below /dev as Linux mounts it, and a file of another user's in /etc,
+# /usr/bin or /bin. No sudo, no root, no network.
 #
 # Usage: systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks.sh
 
@@ -117,8 +118,31 @@ unset MEMORY_DIR
 umask 022
 
 T="$(mktemp -d)" || cannot_run "mktemp"
-# Kills a job a row started and left behind, then removes the temp dir.
+# stop_descendants PARENT_PID — stops every process below PARENT_PID with
+# SIGSTOP, from the top down, and adds each to STOPPED_DESCENDANT_PIDS. A stopped
+# process can start no other, and is not reparented out of reach while the ones
+# below it are looked up.
+stop_descendants() {
+    local child_pid
+    local -a child_pids
+    # Through exec, the process substitution is pgrep itself, which never lists itself.
+    mapfile -t child_pids < <(exec pgrep -P "$1")
+    for child_pid in "${child_pids[@]}"; do
+        kill -STOP "$child_pid" 2>/dev/null || continue
+        STOPPED_DESCENDANT_PIDS+=("$child_pid")
+        stop_descendants "$child_pid"
+    done
+}
+# Kills what a row started and left behind, then removes the temp dir. That is
+# every process below the table, so that a table stopped midway leaves no holder
+# or waiter running; and the group of the last run_checks call, whose members
+# may have left the table's tree.
 cleanup_table() {
+    STOPPED_DESCENDANT_PIDS=()
+    stop_descendants "$$"
+    if (( ${#STOPPED_DESCENDANT_PIDS[@]} > 0 )); then
+        kill -KILL "${STOPPED_DESCENDANT_PIDS[@]}" 2>/dev/null
+    fi
     if [[ -n ${checks_pid-} ]] && kill -0 -- "-$checks_pid" 2>/dev/null; then
         kill -KILL -- "-$checks_pid"
     fi
@@ -2789,6 +2813,8 @@ readonly BOUNDS_ROW_FILE_KIB=1056
 readonly EQUALLY_CLOSE_SMALLER_KIB=950
 # A size no other file in a real /dev/shm is likely to have to the block.
 readonly SHM_ROW_FILE_KIB=1036
+# Folders of the system, each likely to hold a file of root's.
+readonly -a SYSTEM_FILE_DIRS=(/etc /usr/bin /bin)
 # A folder's size as tenths of a percent of what was left: just inside, at and
 # just outside the bound of 110%, and at and just under the bound of 50%.
 readonly FOLDER_PERMILLES_AT_THE_BOUNDS=(1099 1100 1101 500 499)
@@ -2889,7 +2915,9 @@ check "of two folders equally close to what was left, the first by name is named
 rm -rf -- "$LEFT_ROWS_DIR"
 
 # /dev/shm is a filesystem of its own below /dev: searched from /dev, its files
-# are not counted. Searched itself, the row's own folder there is named.
+# are not counted. Searched itself, the row's own folder there is named. The
+# runtime directory, below its parent too, cannot stand in for it: from there,
+# the row's file is lost among the user's other files.
 [[ $(command stat -c %d /dev) != "$(command stat -c %d /dev/shm)" ]] ||
     cannot_run "/dev/shm is not a filesystem of its own below /dev"
 SHM_ROW_DIR=$(mktemp -d /dev/shm/checks-table.XXXXXX) || cannot_run "making a folder in /dev/shm"
@@ -2902,11 +2930,12 @@ check "a filesystem mounted below a memory directory is not searched" \
 rm -rf -- "$SHM_ROW_DIR"
 
 # The table cannot run as root, so a file of root's is another user's: one
-# that would account for what was left exactly is not counted.
-other_users_file=$(find /etc -maxdepth 1 -type f ! -user "$UID" -size +0 -print -quit 2>/dev/null)
-[[ -n $other_users_file ]] || cannot_run "finding a file in /etc that is not this user's"
+# that would account for what was left exactly is not counted. Looked for in
+# the first of these folders that has one.
+other_users_file=$(find "${SYSTEM_FILE_DIRS[@]}" -maxdepth 1 -type f ! -user "$UID" -size +0 -print -quit 2>/dev/null)
+[[ -n $other_users_file ]] || cannot_run "finding a file in ${SYSTEM_FILE_DIRS[*]} that is not this user's"
 check "another user's files are not counted" \
-      "$(left_folder_found "$SINCE_EVER" "$(allocated_bytes "$other_users_file")" /etc)" ""
+      "$(left_folder_found "$SINCE_EVER" "$(allocated_bytes "$other_users_file")" "${other_users_file%/*}")" ""
 
 # A folder whose name holds a line break and an escape sequence: the line on
 # stderr stays one line, with a space for each. The journal keeps the path as it

@@ -16,7 +16,7 @@
 # "Could not run" is exit 2, never a pass. The suite asserts its own row total.
 #
 # Requires: bash >= 5.1, awk, cat, cut, env, flock, grep, mktemp, mv, paste, python3, sed, sort, stat,
-# tail, tr. No sudo, no network.
+# tail, tr, and a locale whose [a-z] takes in ö, such as en_US.UTF-8. No sudo, no network.
 #
 # Usage: systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-format.sh
 
@@ -119,6 +119,14 @@ readonly LONG_STRING_LIMIT_MS=3000
 # can be.
 readonly MADE_UP_TOKEN=madeup5token7
 readonly MADE_UP_PASSWORD=swordfish
+# A subcommand has at most 20 letters; this has 21.
+readonly SUBCOMMAND_TOO_LONG=abcdefghijklmnopqrstu
+# A letter outside ASCII, and a script named with one.
+readonly NON_ASCII_LETTER=ö
+readonly NON_ASCII_SCRIPT_NAME=café.sh
+# A command whose second word is cut where a bash -c string stops being read:
+# what is read of it would pass for a subcommand, the whole word would not.
+readonly CUT_WORD_COMMAND='lo abcdefg' CUT_WORD_REST=hijklmnopqrstuvwxyz
 
 NO_SCOPE_STUB="$T/systemd-run"
 # The options end at `--`; what follows is the in-scope stage, run as it is.
@@ -339,6 +347,42 @@ check "a run that cannot be ruled out still counts as run" "$(ticket_field "$cal
 printf 'populated 0\n' >"$ROOT/cgroup/checks.slice/cgroup.events" || cannot_run "writing the slice"
 wait_for "end of the call" call_is_gone
 
+# A populated slice with no record at all: a run whose checks was killed.
+newroot
+printf 'populated 1\n' >"$ROOT/cgroup/checks.slice/cgroup.events" || cannot_run "populating the slice"
+start_call -- true
+wait_for "ticket behind a run no record explains" waits_with_reason "live run: checks.slice holds a run"
+check "a run that no record explains: it waits on run" "$(ticket_field "$call_file" waits_on)" run
+printf 'populated 0\n' >"$ROOT/cgroup/checks.slice/cgroup.events" || cannot_run "writing the slice"
+wait_for "end of the call" call_is_gone
+
+# plant_countable_run NEED_MIB — a record of a heavy run whose child is this
+# table and whose scope has no directory yet, so that it counts at NEED_MIB.
+plant_countable_run() {
+    printf 'format=1\nkind=heavy\nlabel=planted\nneed_mib=%s\nchild_pid=%s\nchild_start=%s\nscope_dir=%s\n' \
+        "$1" "$$" "$(pid_start_time "$$")" "$ROOT/no-scope-yet" >"$RUNS_DIR/$$-1" ||
+        cannot_run "planting a run record"
+}
+
+newroot
+plant_countable_run "$RUNS_BUDGET_MIB"
+start_call --needs-mib 100 -- true
+wait_for "ticket behind a run that leaves no room" waits_with_reason "live run: "
+budget_reason=$(ticket_field "$call_file" reason)
+check "no room in the budget beside a live run: it waits on run" \
+      "$(ticket_field "$call_file" waits_on):${budget_reason#*; no room beside it for}" \
+      "run: this run's need of 100 MiB in the budget of $RUNS_BUDGET_MIB MiB"
+end_call
+
+# The run beside it fits the budget, but an exclusive run starts alone.
+newroot
+plant_countable_run 1
+start_call --exclusive -- true
+wait_for "exclusive ticket behind a live run" waits_with_reason "live run: "
+check "an exclusive call behind a live run: it waits on run" \
+      "$(field_values "$call_file" kind waits_on)" "exclusive|run|"
+end_call
+
 # hold_locks LOCK_PATH... — takes each lock in this shell; HELD_LOCK_FDS are
 # their descriptors.
 hold_locks() {
@@ -384,6 +428,13 @@ start_call --exclusive -- true
 wait_for "ticket that cannot use the slot lock" waits_with_reason "a slot's lock cannot be used"
 check "a slot lock that cannot be used: an exclusive call's ticket says so, and waits on unknown" \
       "$(field_values "$call_file" kind waits_on)" "exclusive|unknown|"
+end_call
+
+newroot
+mkdir "$ADMISSION_LOCK_PATH" || cannot_run "putting a directory in the admission lock's place"
+start_call -- true
+wait_for "ticket that cannot use the admission lock" waits_with_reason "the admission lock cannot be used"
+check "an admission lock that cannot be used: it waits on unknown" "$(ticket_field "$call_file" waits_on)" unknown
 end_call
 
 newroot
@@ -585,6 +636,39 @@ done
 check "each of the ${#setup_command_names[@]} commands that only prepare is passed over in a bash -c string" \
       "${setup_commands_not_passed_over}found_some=$(( ${#setup_command_names[@]} > 0 ))" "found_some=1"
 
+# One row for each rule of the label that no other row holds. These first keep
+# a secret out of it: a first word that is not a program's name is not shown,
+# nor a word read only in part.
+check_label command "me:$MADE_UP_PASSWORD"
+check_label command "$MADE_UP_PASSWORD@host"
+check_label command "login $MADE_UP_PASSWORD"
+check_label login bash -c "login $MADE_UP_PASSWORD'9!'"
+# Cut where only the start of the last word is read, which would pass for a
+# subcommand.
+printf -v padding_before_cut '%*s' "$(( MAX_SHELL_STRING_CHARS - ${#CUT_WORD_COMMAND} ))" ''
+check "a word cut where the string stops being read is not a subcommand" \
+      "$(command_label bash -c "$padding_before_cut$CUT_WORD_COMMAND$CUT_WORD_REST")" lo
+check_label bash bash -c "mkdir $MADE_UP_PASSWORD"
+check_label python3 python3 -m "a/$MADE_UP_PASSWORD"
+check_label login login "$SUBCOMMAND_TOO_LONG"
+# A label is made in the C locale: in another, [a-z] may take in a letter such
+# as ö, and a word with it would pass for a subcommand.
+locale_with_wide_ranges=''
+for candidate_locale in en_US.UTF-8 $(locale -a 2>/dev/null); do
+    if LC_ALL=$candidate_locale bash -c '[[ $1 =~ ^[a-z]+$ ]]' _ "$NON_ASCII_LETTER" 2>/dev/null; then
+        locale_with_wide_ranges=$candidate_locale
+        break
+    fi
+done
+[[ -n $locale_with_wide_ranges ]] || cannot_run "no locale here whose [a-z] takes in $NON_ASCII_LETTER, such as en_US.UTF-8"
+check "in the locale $locale_with_wide_ranges, a word with $NON_ASCII_LETTER is still no subcommand" \
+      "$(export LC_ALL=$locale_with_wide_ranges; command_label login "sw${NON_ASCII_LETTER}rdfish")" login
+# The rules that name the right command.
+: >"$NON_ASCII_SCRIPT_NAME" || cannot_run "writing a script with a non-ASCII name"
+check_label "$NON_ASCII_SCRIPT_NAME" "./$NON_ASCII_SCRIPT_NAME"
+check_label bash bash -s deploy.sh
+check_label timeout timeout soon make
+
 # A program whose subcommand only starts a script of the project's is named
 # with that script, which passes the rule a subcommand passes. In doubt, as
 # with an option before it, a digit or a colon, the label stays the subcommand.
@@ -733,7 +817,7 @@ check "the ticket, the record, the journal and the scope's description have the 
 # --- the row total ------------------------------------------------------------
 # The total catches a row that VANISHED: every row that still ran would pass in
 # silence and the suite would print a green total.
-EXPECTED_ROWS=94
+EXPECTED_ROWS=110
 
 check "docs/guide.md says $EXPECTED_ROWS rows" \
       "$(grep -c -F "**\`scripts/test-checks-format.sh\`** ($EXPECTED_ROWS rows" "$GUIDE_PATH")" 1

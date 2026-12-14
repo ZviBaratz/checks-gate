@@ -8,10 +8,6 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- **The gate's files are a documented format, version 1,** for a program that shows what runs and what
-  waits: the guide's "Reading the gate's state". A ticket has two new keys: `format=1`, and
-  `waits_on`, which is `turn`, `run`, `memory`, `window` or `unknown`. Everything that read a ticket
-  before still can.
 - **The link to another machine:** `checks-link@<name>`, a user service, holds one ssh connection to a
   machine such as a build server and keeps `$XDG_RUNTIME_DIR/checks/machines/<name>` saying what that
   machine runs and whether it answers. On the machine, `checks-report` runs while the connection is open
@@ -19,20 +15,47 @@ All notable changes to this project are documented here. The format follows
   and suite-slot's limits from the key's line. Each line is checked before it is written; the link retries a machine that is away,
   more slowly each time, up to once in 10 minutes. The guide's "Other machines" says how to add one.
   Nothing is turned on until you do.
-- **A label looks past `timeout`, `systemd-run`, `bash` and `python -m`** to the command they start,
-  as it did past `env`: `timeout 600 npm test` is `npm test`. When `checks` cannot tell for certain,
-  the label is the wrapper's own name.
 - **A label names the script that `npm run` starts:** `npm run lint`, where it was `npm run`. So for
   `npm run-script`, `pnpm run`, `pnpm run-script`, `yarn run`, `bun run` and `deno task` too. The name
   passes the rule a subcommand passes; a command's need is not looked up by it. The link to another
   machine takes such a label of three words from `checks-report`, and no other.
+
+### Changed
+
+- **A command's need is looked up past the same wrappers as its label,** where it stopped at `env`:
+  `timeout 600 pre-commit run` now needs 1088 MiB, as `pre-commit run` does, not the default 1536,
+  and `bash -x scripts/test-x.sh` matches `test-x.sh`. A `bash -c` string that runs more than the
+  command its label names needs the default, as does a wrapper option the label does not know.
+- **What a run left in memory is named more closely:** the deepest folder that holds what the run
+  wrote there, so a folder many runs share is not named whole, and of two that could each account
+  for it, the closer in size. A control character in a folder's name is shown as a space.
+
+### Fixed
+
+- **`umask` in a `bash -c` string is passed over as a command that only prepares,** as `cd` is:
+  `bash -c 'cd web && umask 022 && pre-commit run'` is `pre-commit run`, where it was `umask`, and
+  needs 1088 MiB as `pre-commit` does, where it needed the default 1536.
+- **A run that ends in the moment a waiting call reads the slice is no longer called a run no record
+  explains.** The call read the slice as populated, then found no live record, as the run's had just
+  gone; it now reads the slice once more before it says so.
+- **Of two folders equally close to what a run left, the one named no longer depends on bash's hash:**
+  the first by name is.
+
+## 0.3.0 - 2026-12-13
+
+### Added
+
+- **The gate's files are a documented format, version 1,** for a program that shows what runs and what
+  waits: the guide's "Reading the gate's state". A ticket has two new keys: `format=1`, and
+  `waits_on`, which is `turn`, `run`, `memory`, `window` or `unknown`. Everything that read a ticket
+  before still can.
+- **A label looks past `timeout`, `systemd-run`, `bash` and `python -m`** to the command they start,
+  as it did past `env`: `timeout 600 npm test` is `npm test`. When `checks` cannot tell for certain,
+  the label is the wrapper's own name. A command's need is looked up as before.
 - **A heavy run that leaves 64 MiB or more in memory is told so when it ends:** how much, and most
-  likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory: the deepest
-  that holds what the run wrote there, so a folder many runs share is not named whole, and of two
-  that could each account for it, the closer in size. The journal's `detail` has both, as
-  `left_mib=N left_path=PATH`. A control character in a folder's name is shown as a space. Such
-  files stay charged to `checks.slice`, so every later run has that much less, until they are
-  deleted. `checks` deletes nothing.
+  likely in which folder of a `/tmp`, `/dev/shm` or `$XDG_RUNTIME_DIR` held in memory. The journal's
+  `detail` has both, as `left_mib=N left_path=PATH`. Such files stay charged to `checks.slice`, so
+  every later run has that much less, until they are deleted. `checks` deletes nothing.
 - **A run stopped as starved by what ended runs left is told which folders:** the largest three that
   the journal records and that still hold a file from then.
 - **`--status` says what the budget counts and how many slots are held.** For a head of the queue
@@ -67,24 +90,12 @@ All notable changes to this project are documented here. The format follows
 - **A label leaves out a second word that has a digit or a `:` in it,** as a token or a
   `user:password` has: `make e2e` is now `make`. It also leaves out the second word of `echo` and `printf`, and a first
   word that is an assignment or a whole command line.
-- **A command's need is looked up past the same wrappers as its label,** where it stopped at `env`:
-  `timeout 600 pre-commit run` now needs 1088 MiB, as `pre-commit run` does, not the default 1536,
-  and `bash -x scripts/test-x.sh` matches `test-x.sh`. A `bash -c` string that runs more than the
-  command its label names needs the default, as does a wrapper option the label does not know.
 
 ### Fixed
 
 - **The argument of an `env` option that `checks` does not know no longer reaches the label.**
-- **`umask` in a `bash -c` string is passed over as a command that only prepares,** as `cd` is:
-  `bash -c 'cd web && umask 022 && pre-commit run'` is `pre-commit run`, where it was `umask`, and
-  needs 1088 MiB as `pre-commit` does, where it needed the default 1536.
 - **A call interrupted as its run was about to start is journaled before its run record goes,** as
   every other run is.
-- **A run that ends in the moment a waiting call reads the slice is no longer called a run no record
-  explains.** The call read the slice as populated, then found no live record, as the run's had just
-  gone; it now reads the slice once more before it says so.
-- **Of two folders equally close to what a run left, the one named no longer depends on bash's hash:**
-  the first by name is.
 - **A `starved` line's `detail` holds `memory.high=` and `memory.swap.max=` once,** as read when the
   run was stopped. On a slice with the wrong limits they were there twice.
 - **The docs give the lowest pressure read once a starved run had stalled as it was:** 6.02, so the
