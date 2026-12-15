@@ -910,6 +910,12 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
+**`scripts/test-skill.sh`** (44 rows, hermetic) is the table for the skill an agent reads,
+[skills/checks/SKILL.md](../skills/checks/SKILL.md). Every option and exit status the skill names is one the code has,
+every one the code has for a caller is in the skill's tables, and each limit it states is its constant's value. Each of the
+first two rules is also run on copies of the skill and of the code with one thing changed, where it must fail. It compares names
+and numbers, never the advice beside them.
+
 **`scripts/test-checks-format.sh`** (125 rows, hermetic) is the table for
 [what other programs read](#reading-the-gates-state): every documented key in files the gate and the
 link really write, the same keys in this guide, and the labels, with a made-up token that must appear

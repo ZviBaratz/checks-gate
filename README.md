@@ -80,6 +80,10 @@ cd checks-gate
 `install.sh` makes links into the checkout, never copies, and never enables or starts anything:
 the slice starts with the first run's scope. `./install.sh --remove` takes the links away.
 
+**For coding agents,** [skills/checks/SKILL.md](skills/checks/SKILL.md) says when and how to call `checks`, and what to do on each
+status. Link it into the agent's skills, so that it stays this checkout's: for Claude Code,
+`ln -s "$PWD/skills/checks" ~/.claude/skills/checks`. `install.sh` does not.
+
 ## What it is not
 
 - **Not enforcement.** It gates only what is run through it. A command started without
@@ -114,6 +118,7 @@ bash scripts/test-checks.sh      # hermetic: stubs systemd-run and systemctl
 bash scripts/test-checks-format.sh   # hermetic: the files other programs read, and the labels
 bash scripts/test-checks-link.sh     # hermetic: the link to another machine, with a stand-in for ssh
 bash scripts/test-install.sh     # hermetic
+bash scripts/test-skill.sh       # hermetic: the skill names the options, statuses and limits the code has
 # Against the real user manager. Run it directly, never through checks:
 systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-systemd.sh
 ```
