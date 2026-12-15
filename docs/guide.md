@@ -855,7 +855,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (292 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (294 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 
@@ -867,8 +867,9 @@ processes, with stubs for `systemd-run` and `systemctl`. The stub models both ca
   about 1 MiB in the real `/dev/shm` and removes it; one searches `/etc`, `/usr/bin` or `/bin` for this user's files, sized as a
   file there that is not this user's, and expects none.
 - **A table stopped midway leaves nothing running:** on its way out it ends every process below
-  it, and what a run under test left in the stub's own process groups, out of the table's tree.
-  Stopped with SIGKILL, it can end nothing.
+  it, and what a run under test left in the stub's own process groups, out of the table's tree,
+  and in the group of each run in place whose record it finds under its folder: in each group, only
+  what names a root of the table. Stopped with SIGKILL, it can end nothing.
 - **Its harness clears `CHECKS_ADMITTED`**, so it gives the same result run directly or through
   `checks`.
 - **It exits 2 rather than report rows it cannot mean:** as root, under bash below 5.1, with a
