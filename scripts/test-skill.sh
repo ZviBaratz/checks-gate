@@ -9,7 +9,11 @@
 #
 # - Every option and exit status the skill names is one the code has, and every one the code has for
 #   a caller is in the skill's tables.
-# - Every limit the skill states is the value of its constant.
+# - Every limit the skill states has a row of its own, is stated in that row's words once, and is the
+#   value of its constant; a duration or an amount of memory with no row fails.
+# - Every message of the gate the skill quotes is in the code, and every journal column it names is in
+#   its place in JOURNAL_COLUMNS.
+# - Its front matter stays plain: no `: ` or ` #` in the description.
 # - Each of those rules is shown to fail: it is run on copies of the skill, and of the code, with one
 #   thing changed.
 #
@@ -17,8 +21,10 @@
 # thing it runs is `bin/checks --help`.
 #
 # WHAT IT CANNOT SEE. It compares names and numbers, never advice: a row that tells the caller the
-# wrong thing to do on a right status passes. It knows a status of the code by its constant, so a row
-# holds the code to writing each as one.
+# wrong thing to do on a right status passes. It knows a status of the code by its constant, and only
+# by one whose name has STATUS, EXIT or EX as a word; a row holds the code to writing each status of two
+# digits or more as one, but a bare one-digit `exit 3` is not seen. It knows a message the skill quotes
+# by its words, between the skill's placeholders, so a short quote is found easily.
 #
 # Requires: bash >= 5.1.
 #
@@ -45,6 +51,37 @@ LOWEST_STATUS_IN_PROSE=64
 HIGHEST_STATUS=255
 # What the skill's front matter may hold: the limit of the skill format.
 MAX_DESCRIPTION_BYTES=1024
+# What would end or cut the description's plain YAML scalar.
+FRONT_MATTER_BREAK_PATTERN=': | #'
+# The case label that catches every unknown option.
+CATCH_ALL_OPTION_LABEL='-*'
+# Words that begin a command in the skill's prose: a quoted span that starts with one is a command,
+# not a message of the gate.
+COMMAND_WORDS=(checks bash set pre-commit timeout tail make awk)
+# In a quoted message, what stands for a value: a word in capitals (N, PATH, LABEL) or an ellipsis.
+MESSAGE_PLACEHOLDER_PATTERN='\b[A-Z]+\b|…'
+# The words that open the skill's list of journal columns.
+JOURNAL_LEGEND_MARKER='Its columns:'
+# A limit in words: an amount of memory, a duration, or a number of four digits or more.
+LIMIT_PHRASE_PATTERN='[0-9]+ ?(MiB|GiB)\b|\b(half an|an|one|two|three|four|five|six|ten|twenty|thirty|[0-9]+) (hours?|minutes?|seconds?)\b|\bthe hour\b|\b[0-9]{4,}\b'
+# Each statement of a limit in the skill: its constant, the constant's value, and the words, which
+# occur once in the skill.
+LIMITS=(
+    'MAX_NEED_MIB|8192|At most 8192'
+    'UNKNOWN_NEED_MIB|1536|any other 1536 MiB'
+    'RUNS_BUDGET_MIB|6144|a budget of 6144 MiB'
+    'MIN_AVAILABLE_MIB|2048|2048 MiB plus its need'
+    'SLOTS|2|Two runs are live at once'
+    'MAX_PASSED_S|600|may pass it for ten minutes'
+    'MAX_WAIT_S|3600|The wait alone can be an hour'
+    'MAX_WAIT_S|3600|it waited an hour'
+    'MAX_WAIT_S|3600|No option waits longer than the hour'
+    'MAX_RUN_S|7200|the run limit of two hours'
+    'MAX_STARVED_S|600|starved of memory for ten minutes'
+    'SLICE_MEMORY_HIGH_GIB|6|slows down above 6 GiB'
+    'SLICE_MEMORY_MAX_GIB|8|killed at 8 GiB'
+    'SLICE_MEMORY_MAX_GIB|8|at the 8 GiB ceiling'
+)
 
 PASS=0; FAIL=0
 ok()    { printf '  \033[0;32m✓\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
@@ -70,12 +107,16 @@ is_listed() {
     return 1
 }
 
-# code_options TREE — prints each option a caller may give, one a line: the labels of the case in
-# TREE/bin/checks's parse_arguments, without the internal ones.
+# code_options TREE — prints each option a caller may give, one a line: every label that begins with
+# `-` of the case in TREE/bin/checks's parse_arguments, each alternative of a `|` on its own and
+# without an `=…` pattern, but for the catch-all and the internal ones.
 code_options() {
-    local option
+    local label option
     sed -n '/^parse_arguments() {/,/^}/p' "$1/bin/checks" |
-        grep -oE '^ +(-[a-z]\|)?--[a-z-]*\)' | tr -d ' )' | tr '|' '\n' |
+        grep -oE '^ +-[^ )]*\)' | tr -d ' )' |
+        while IFS= read -r label; do
+            [[ $label == "$CATCH_ALL_OPTION_LABEL" ]] || tr '|' '\n' <<< "$label"
+        done | sed -E 's/=.*//' |
         while IFS= read -r option; do
             is_listed "$option" "${INTERNAL_OPTIONS[@]}" || printf '%s\n' "$option"
         done
@@ -109,7 +150,7 @@ first_cells() {
 
 # table_options FILE — prints each option in a first cell of FILE's tables, `--` among them.
 table_options() {
-    first_cells "$1" | grep -oE '`-[^`]*`' | grep -oE -- '-[a-z-]+'
+    first_cells "$1" | grep -oE '`-[^`]*`' | grep -oE -- '-[a-z0-9-]+'
 }
 
 # skill_options FILE — prints every option FILE names: each in a first cell, and each long one
@@ -118,7 +159,7 @@ skill_options() {
     local option
     {
         table_options "$1"
-        grep -oE -- '(^|[^A-Za-z0-9-])--[a-z][a-z-]*' "$1" | grep -oE -- '--[a-z][a-z-]*'
+        grep -oE -- '(^|[^A-Za-z0-9-])--[a-z][a-z0-9-]*' "$1" | grep -oE -- '--[a-z][a-z0-9-]*'
     } | sort -u | while IFS= read -r option; do
         is_listed "$option" "${OTHER_PROGRAMS_OPTIONS[@]}" || printf '%s\n' "$option"
     done
@@ -176,6 +217,107 @@ constant_value() {
     sed -nE "s/^ *readonly $2=([0-9]+)$/\1/p" "$1/lib/config.sh"
 }
 
+# limit_row_problems SKILL TREE LIMIT — LIMIT is a line of LIMITS: its constant is not its value in
+# TREE, or its words are not in SKILL exactly once.
+limit_row_problems() {
+    local constant_name expected_value words actual_value occurrences
+    IFS='|' read -r constant_name expected_value words <<< "$3"
+    actual_value=$(constant_value "$2" "$constant_name")
+    [[ $actual_value == "$expected_value" ]] ||
+        printf '%s is %s, not %s: %s\n' "$constant_name" "${actual_value:-unset}" "$expected_value" "$words"
+    occurrences=$(grep -oF -- "$words" "$1" | wc -l)
+    (( occurrences == 1 )) || printf 'stated %s times: %s\n' "$occurrences" "$words"
+}
+
+# unlisted_limits SKILL — prints each limit in words (LIMIT_PHRASE_PATTERN) that SKILL states outside
+# the words of every line of LIMITS.
+unlisted_limits() {
+    local remaining_text limit words
+    remaining_text=$(< "$1")
+    for limit in "${LIMITS[@]}"; do
+        words=${limit##*|}
+        remaining_text=${remaining_text//"$words"/}
+    done
+    grep -oE -- "$LIMIT_PHRASE_PATTERN" <<< "$remaining_text" | sed 's/^/no row: /'
+}
+
+# limit_problems SKILL TREE — every row of LIMITS, then the limits with none.
+limit_problems() {
+    local limit
+    for limit in "${LIMITS[@]}"; do
+        limit_row_problems "$1" "$2" "$limit"
+    done
+    unlisted_limits "$1"
+}
+
+# prose_spans FILE — prints each `quoted` span of FILE outside its fenced code.
+prose_spans() {
+    awk '/^ *```/ { fenced = !fenced; next } !fenced' "$1" | grep -oE '`[^`]+`' | tr -d '`'
+}
+
+# message_problems SKILL TREE — prints each message of the gate SKILL quotes that TREE's code, its
+# comments left out, does not hold: a quoted span that is not an option, a path or a command, is
+# cut at its placeholders, and each piece must be in the code.
+message_problems() {
+    local code_text span first_word fragment
+    code_text=$(grep -hv '^[[:space:]]*#' "$2/bin/checks" "$2"/lib/*.sh)
+    prose_spans "$1" | sort -u | while IFS= read -r span; do
+        [[ $span == -* || $span == /* ]] && continue
+        first_word=${span%% *}
+        is_listed "$first_word" "${COMMAND_WORDS[@]}" && continue
+        while IFS= read -r fragment; do
+            fragment=$(sed -E 's/^ +//; s/ +$//' <<< "$fragment")
+            if [[ -n $fragment ]] && ! grep -qF -- "$fragment" <<< "$code_text"; then
+                printf 'not in the code: %s\n' "$span"
+                break
+            fi
+        done < <(sed -E "s/$MESSAGE_PLACEHOLDER_PATTERN/\n/g" <<< "$span")
+    done
+}
+
+# journal_columns TREE — prints the names of TREE's JOURNAL_COLUMNS, one a line, in order.
+journal_columns() {
+    sed -n '/readonly -a JOURNAL_COLUMNS=(/,/)/p' "$1/lib/journal.sh" |
+        sed -E 's/.*\(//; s/\).*//' | tr -s ' \t' '\n' | grep -v '^$'
+}
+
+# legend_columns FILE — prints `NUMBER NAME` for each journal column in FILE's list after
+# JOURNAL_LEGEND_MARKER.
+legend_columns() {
+    grep -F -- "$JOURNAL_LEGEND_MARKER" "$1" | grep -oE '\b[0-9]+ [a-z_]+'
+}
+
+# awk_columns FILE — prints `NUMBER NAME` for each column FILE's awk reads: each `"name", $N` it
+# prints, the one it tests for an event and the one it tests for a label.
+awk_columns() {
+    grep -oE '"[a-z_]+", \$[0-9]+' "$1" | sed -E 's/"([a-z_]+)", \$([0-9]+)/\2 \1/'
+    grep -oE '\$[0-9]+ ~ /\^\(ended' "$1" | sed -E 's/^\$([0-9]+).*/\1 event/'
+    grep -oE '\$[0-9]+ == "' "$1" | sed -E 's/^\$([0-9]+).*/\1 label/'
+}
+
+# column_problems SKILL TREE — prints each column SKILL names at a place TREE's journal does not
+# give it, and says so when SKILL's awk reads a column in a way awk_columns does not know.
+column_problems() {
+    local number name columns_read columns_known
+    local -a columns
+    mapfile -t columns < <(journal_columns "$2")
+    while read -r number name; do
+        [[ ${columns[number - 1]-} == "$name" ]] || printf 'column %s is not %s\n' "$number" "$name"
+    done < <(legend_columns "$1"; awk_columns "$1")
+    columns_read=$(grep -oE '\$[0-9]+' "$1" | wc -l)
+    columns_known=$(awk_columns "$1" | wc -l)
+    (( columns_read == columns_known )) || printf 'the awk reads %s columns, %s by a known name\n' "$columns_read" "$columns_known"
+}
+
+# front_matter_problems FILE — says so when FILE's description holds what ends or cuts a plain YAML
+# scalar.
+front_matter_problems() {
+    local description
+    description=$(sed -nE '2,/^---$/s/^description: (.+)$/\1/p' "$1")
+    grep -qE -- "$FRONT_MATTER_BREAK_PATTERN" <<< "$description" &&
+        printf 'the description is not plain YAML: %s\n' "$(grep -oE -- "$FRONT_MATTER_BREAK_PATTERN" <<< "$description" | head -n 1)"
+}
+
 # --- copies with one thing changed -----------------------------------------------------
 
 # changed_skill SED_EXPRESSION — prints the path of a copy of the skill changed by SED_EXPRESSION.
@@ -210,15 +352,19 @@ check "its name is its directory's" "$(sed -nE '2,/^---$/s/^name: (.+)$/\1/p' "$
 check "its description says when to use it" "${DESCRIPTION:0:8}" "Use when"
 check "its description is within the format's limit" \
       "$(( ${#DESCRIPTION} <= MAX_DESCRIPTION_BYTES ))" "1"
+check "its description is plain YAML" "$(front_matter_problems "$SKILL_FILE")" ""
+SKILL=$(changed_skill 's/^(description: Use when about to run a test suite)/\1 #1/') || fatal "a copy could not be changed: see any failed row above"
+check "a description with a comment mark fails" "$(front_matter_problems "$SKILL")" "the description is not plain YAML:  #"
 
 echo
 echo "=== options ==="
 check "the code's options are found" "$(code_options "$REPOSITORY_DIR" | sort | tr '\n' ' ')" \
       "-- --exclusive --help --label --needs-mib --status -h "
 check "the skill and the code name the same options" "$(option_problems "$SKILL_FILE" "$REPOSITORY_DIR")" ""
+USAGE_TEXT=$(bash "$REPOSITORY_DIR/bin/checks" --help)
 for internal_option in "${INTERNAL_OPTIONS[@]}"; do
-    check "$internal_option, left out as internal, is not in the usage" \
-          "$(bash "$REPOSITORY_DIR/bin/checks" --help | grep -c -- "$internal_option")" "0"
+    check "the usage names --needs-mib, and not $internal_option, left out as internal" \
+          "$(grep -c -- --needs-mib <<< "$USAGE_TEXT" | grep -c '^[1-9]'):$(grep -c -- "$internal_option" <<< "$USAGE_TEXT")" "1:0"
 done
 SKILL=$(changed_skill 's/^(- \*\*A wait is normal\.\*\*)/\1 Give it --max-wait 7200./') || fatal "a copy could not be changed: see any failed row above"
 check "an option the code does not have, in prose, fails" \
@@ -233,6 +379,15 @@ while IFS= read -r option; do
 done < <(code_options "$REPOSITORY_DIR")
 TREE=$(changed_tree bin/checks 's/^( +)--exclusive\) /\1--nice) RUN_KIND=heavy ;;\n&/') || fatal "a copy could not be changed: see any failed row above"
 check "a new option of the code fails" "$(option_problems "$SKILL_FILE" "$TREE")" "not in the skill: --nice"
+TREE=$(changed_tree bin/checks 's/^( +)--exclusive\) /\1--nice=*) RUN_KIND=heavy ;;\n&/') || fatal "a copy could not be changed: see any failed row above"
+check "a new option that takes =VALUE fails" "$(option_problems "$SKILL_FILE" "$TREE")" "not in the skill: --nice"
+TREE=$(changed_tree bin/checks 's/^( +)--exclusive\) /\1-x) RUN_KIND=heavy ;;\n&/') || fatal "a copy could not be changed: see any failed row above"
+check "a new short option alone fails" "$(option_problems "$SKILL_FILE" "$TREE")" "not in the skill: -x"
+TREE=$(changed_tree bin/checks 's/^( +)--exclusive\) /\1--wait|--max-wait) RUN_KIND=heavy ;;\n&/') || fatal "a copy could not be changed: see any failed row above"
+check "two new long options of one label fail" "$(option_problems "$SKILL_FILE" "$TREE" | tr '\n' ';')" \
+      "not in the skill: --wait;not in the skill: --max-wait;"
+TREE=$(changed_tree bin/checks 's/^( +)--exclusive\) /\1--nice2) RUN_KIND=heavy ;;\n&/') || fatal "a copy could not be changed: see any failed row above"
+check "a new option with a digit fails" "$(option_problems "$SKILL_FILE" "$TREE")" "not in the skill: --nice2"
 
 echo
 echo "=== exit statuses ==="
@@ -269,31 +424,48 @@ check "a signal the code starts to trap fails" "$(status_problems "$SKILL_FILE" 
 
 echo
 echo "=== limits ==="
-# A limit's constant, its value, and the words the skill states it in.
-LIMITS=(
-    'MAX_NEED_MIB|8192|At most 8192'
-    'UNKNOWN_NEED_MIB|1536|any other 1536 MiB'
-    'RUNS_BUDGET_MIB|6144|a budget of 6144 MiB'
-    'MIN_AVAILABLE_MIB|2048|2048 MiB plus its need'
-    'SLOTS|2|Two runs are live at once'
-    'MAX_PASSED_S|600|for ten minutes'
-    'MAX_WAIT_S|3600|it waited an hour'
-    'MAX_RUN_S|7200|the run limit of two hours'
-    'MAX_STARVED_S|600|starved of memory for ten minutes'
-    'SLICE_MEMORY_HIGH_GIB|6|slows down above 6 GiB'
-    'SLICE_MEMORY_MAX_GIB|8|killed at 8 GiB'
-)
 for limit in "${LIMITS[@]}"; do
-    IFS='|' read -r constant_name expected_value words <<< "$limit"
-    words_found=$(grep -cF -- "$words" "$SKILL_FILE")
-    check "$constant_name is what the skill says: $words" \
-          "$(constant_value "$REPOSITORY_DIR" "$constant_name"):$(( words_found > 0 ))" "$expected_value:1"
+    check "${limit%%|*} is what the skill says, once: ${limit##*|}" \
+          "$(limit_row_problems "$SKILL_FILE" "$REPOSITORY_DIR" "$limit")" ""
 done
+check "every limit the skill states has a row" "$(unlisted_limits "$SKILL_FILE")" ""
+SKILL=$(changed_skill 's/The wait alone can be an hour/The wait alone can be half an hour/') || fatal "a copy could not be changed: see any failed row above"
+check "a limit changed in one of its statements fails" "$(limit_problems "$SKILL" "$REPOSITORY_DIR" | tr '\n' ';')" \
+      "stated 0 times: The wait alone can be an hour;no row: half an hour;"
+SKILL=$(changed_skill 's/^(- \*\*A wait is normal\.\*\*)/\1 It can take 90 minutes./') || fatal "a copy could not be changed: see any failed row above"
+check "a limit with no row fails" "$(limit_problems "$SKILL" "$REPOSITORY_DIR")" "no row: 90 minutes"
+SKILL=$(changed_skill 's/^(- \*\*A wait is normal\.\*\*)/\1 So it waited an hour./') || fatal "a copy could not be changed: see any failed row above"
+check "a row's words stated twice fail" "$(limit_problems "$SKILL" "$REPOSITORY_DIR")" "stated 2 times: it waited an hour"
+TREE=$(changed_tree lib/config.sh 's/^( +readonly MAX_WAIT_S=)3600$/\17200/') || fatal "a copy could not be changed: see any failed row above"
+check "a limit the code changes fails in each of its statements" "$(limit_problems "$SKILL_FILE" "$TREE" | tr '\n' ';')" \
+      "MAX_WAIT_S is 7200, not 3600: The wait alone can be an hour;MAX_WAIT_S is 7200, not 3600: it waited an hour;MAX_WAIT_S is 7200, not 3600: No option waits longer than the hour;"
+
+echo
+echo "=== messages and journal columns ==="
+check "every message the skill quotes is in the code" "$(message_problems "$SKILL_FILE" "$REPOSITORY_DIR")" ""
+SKILL=$(changed_skill 's/`running it once, in place, uncontained`/`running it once, uncontained`/') || fatal "a copy could not be changed: see any failed row above"
+check "a quote the code does not hold fails" "$(message_problems "$SKILL" "$REPOSITORY_DIR")" \
+      "not in the code: running it once, uncontained"
+TREE=$(changed_tree lib/contained.sh 's/running it once, in place, uncontained/running it once, in place, unlimited/') || fatal "a copy could not be changed: see any failed row above"
+check "a message the code rewords fails" "$(message_problems "$SKILL_FILE" "$TREE")" \
+      "not in the code: running it once, in place, uncontained"
+check "the code's journal columns are found" "$(journal_columns "$REPOSITORY_DIR" | wc -l)" "16"
+check "every journal column the skill names is in its place" "$(column_problems "$SKILL_FILE" "$REPOSITORY_DIR")" ""
+SKILL=$(changed_skill 's/13 peak_mib/12 peak_mib/') || fatal "a copy could not be changed: see any failed row above"
+check "a column misnumbered in the list fails" "$(column_problems "$SKILL" "$REPOSITORY_DIR")" "column 12 is not peak_mib"
+SKILL=$(changed_skill 's/"peak_mib", \$13/"peak_mib", $12/') || fatal "a copy could not be changed: see any failed row above"
+check "a column misnumbered in the awk fails" "$(column_problems "$SKILL" "$REPOSITORY_DIR")" "column 12 is not peak_mib"
+SKILL=$(changed_skill 's/"peak_mib", \$13/$13/') || fatal "a copy could not be changed: see any failed row above"
+check "a column the awk reads with no name fails" "$(column_problems "$SKILL" "$REPOSITORY_DIR")" \
+      "the awk reads 9 columns, 8 by a known name"
+TREE=$(changed_tree lib/journal.sh 's/ run_s peak_mib / peak_mib run_s /') || fatal "a copy could not be changed: see any failed row above"
+check "columns the code reorders fail" "$(column_problems "$SKILL_FILE" "$TREE" | sort -u | tr '\n' ';')" \
+      "column 12 is not run_s;column 13 is not peak_mib;"
 
 # --- the row total -------------------------------------------------------------
 # The total catches a row that VANISHED (an early exit, an emptied list): every
 # row that still ran would pass in silence.
-EXPECTED_ROWS=44
+EXPECTED_ROWS=67
 echo
 if (( PASS + FAIL != EXPECTED_ROWS )); then
     printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \

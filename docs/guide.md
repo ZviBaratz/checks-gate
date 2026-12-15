@@ -225,11 +225,11 @@ checks: cargo test — waiting: live run: heavy 'pre-commit run', pid 41210, for
 | Status | Meaning | What the caller does |
 |---|---|---|
 | the command's own | it ran: contained, or once in place | read it as the command's |
-| **75** | **not run.** `checks` gave up without running the command | **report it, and do not run the command without `checks` instead** |
+| **75** | **not run.** `checks` gave up without running the command | **report it, and do not run the command without `checks` instead.** If it waited the hour, queue it again through `checks`, once |
 | 124 | the run outlived the run limit (two hours) and was stopped; a `checks:` line says so | report a stop by the gate, not a test failure |
 | 122 | the run was starved of memory for ten minutes and was stopped; a `checks:` line says so | not a test failure. Do what the line says before running it again: usually, give it less to do at once, such as fewer parallel jobs (`cargo test -j1`) |
 | 64 | a usage error | fix the call |
-| 137 with a `checks:` line | the run was killed by SIGKILL; the line says whether the slice counted an OOM kill | report a kill, not a test failure |
+| 137 with a `checks:` line that says `killed` | the run was killed by SIGKILL; the line says whether the slice counted an OOM kill | report a kill, not a test failure. If the line says another run was live beside it, run it again once through `checks` |
 | 128 + N | interrupted by SIGTERM, SIGINT or SIGHUP (N = 15, 2 or 1) | as for any interrupted command |
 
 **75 is given for any of these**, and every give-up line ends `not run; report it, and do not
@@ -910,11 +910,12 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-skill.sh`** (44 rows, hermetic) is the table for the skill an agent reads,
-[skills/checks/SKILL.md](../skills/checks/SKILL.md). Every option and exit status the skill names is one the code has,
-every one the code has for a caller is in the skill's tables, and each limit it states is its constant's value. Each of the
-first two rules is also run on copies of the skill and of the code with one thing changed, where it must fail. It compares names
-and numbers, never the advice beside them.
+**`scripts/test-skill.sh`** (67 rows, hermetic) is the table for the skill an agent reads,
+[skills/checks/SKILL.md](../skills/checks/SKILL.md). Every option and exit status the skill names is one the code has, and
+every one the code has for a caller is in the skill's tables. Each statement of a limit has a row of its own, in words the
+skill uses once, and holds its constant's value; a duration or an amount of memory with no row fails. Each message of the gate
+the skill quotes is in the code, and each journal column it names is in its place. Each rule is also run on copies of the
+skill and of the code with one thing changed, where it must fail. It compares names and numbers, never the advice beside them.
 
 **`scripts/test-checks-format.sh`** (125 rows, hermetic) is the table for
 [what other programs read](#reading-the-gates-state): every documented key in files the gate and the

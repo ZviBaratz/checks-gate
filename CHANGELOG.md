@@ -10,8 +10,9 @@ All notable changes to this project are documented here. The format follows
 
 - **A skill for coding agents, `skills/checks/SKILL.md`:** when to call `checks`, how to keep a turn in the queue and the
   command's status, what to do on each exit status, how to size `--needs-mib` from the journal, and how to measure.
-  `scripts/test-skill.sh` fails when it names an option or an exit status the code does not have, leaves one out, or
-  states a limit that is not the code's. Nothing links it until you do: the README has the line.
+  `scripts/test-skill.sh` fails when it names an option or an exit status the code does not have, leaves one out,
+  states a limit that is not the code's or has no row, quotes a message the code does not print, or misplaces a journal
+  column. Nothing links it until you do: the README has the line.
 - **The link to another machine:** `checks-link@<name>`, a user service, holds one ssh connection to a
   machine such as a build server and keeps `$XDG_RUNTIME_DIR/checks/machines/<name>` saying what that
   machine runs and whether it answers. On the machine, `checks-report` runs while the connection is open
