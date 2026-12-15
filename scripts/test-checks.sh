@@ -2007,6 +2007,13 @@ check "a table stopped midway leaves running a member of that group that names n
       "$foreign_members_alive" 1
 stop_pid_file_processes "$T/left"
 rm -f "$T/foreign"
+# The way out keeps its own copy of the record's name and in-place line, so that
+# it does not hang on a module the table loads later; this row keeps that copy
+# what lib/records.sh writes, or a changed format would leave every row green
+# while a stopped table stops finding the groups.
+check "the table's way out reads run records as lib/records.sh writes them" \
+      "$TABLE_RUN_RECORD_NAME_PATTERN:$TABLE_RUN_RECORD_IN_PLACE_LINE" \
+      "$RECORD_NAME_PATTERN:in_place=$RECORD_IN_PLACE_MARK"
 
 # --- Review Focus 3: two calls arriving together -------------------------------
 # Each needs more than half the budget, so the two never fit it together.
@@ -4410,7 +4417,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=294
+EXPECTED_ROWS=295
 
 # ==============================================================================
 section "the count this table is documented as running"
