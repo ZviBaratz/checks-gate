@@ -133,26 +133,63 @@ stop_descendants() {
         stop_descendants "$child_pid"
     done
 }
+# kill_table_group_members GROUP_ID — kills each member of process group
+# GROUP_ID whose environment names a root of this table. A group's number can be
+# reused once its own members are gone: a member that names no root of this
+# table is another program's, and is never signalled. A GROUP_ID that is not a
+# group number (0 would be the table's own group) signals nothing.
+kill_table_group_members() {
+    local group_id=$1 member_pid
+    [[ $group_id =~ ^[1-9][0-9]*$ ]] || return 0
+    for member_pid in $(pgrep -g "$group_id"); do
+        grep -q -z -F "CHECKS_TEST_ROOT=$T/" "/proc/$member_pid/environ" 2>/dev/null &&
+            kill -KILL "$member_pid" 2>/dev/null
+    done
+    return 0
+}
 # kill_stub_groups — kills what is left in each group named in a stub_group file
 # under the table's folder. The stub starts a run's inner stage in a session of
-# its own, so what the run leaves there is reparented out of the table's tree. A
-# group's number can be reused: only a member whose environment names a root of
-# this table is killed.
+# its own, so what the run leaves there is reparented out of the table's tree.
 kill_stub_groups() {
-    local stub_group_path group_id member_pid
+    local stub_group_path group_id
     while IFS= read -r -d '' stub_group_path; do
         read -r group_id <"$stub_group_path" 2>/dev/null || continue
-        [[ $group_id =~ ^[0-9]+$ ]] || continue
-        for member_pid in $(pgrep -g "$group_id"); do
-            grep -q -z -F "CHECKS_TEST_ROOT=$T/" "/proc/$member_pid/environ" 2>/dev/null &&
-                kill -KILL "$member_pid" 2>/dev/null
-        done
+        kill_table_group_members "$group_id"
     done < <(find "$T" -name stub_group -type f -print0 2>/dev/null)
+}
+# A run record's name, and the lines of one that say its run is in place and
+# name its child, as lib/records.sh writes them. Written down here, not read from
+# the module, so that the table's way out does not hang on a module it loads later.
+readonly TABLE_RUN_RECORD_NAME_PATTERN='^[0-9]+-[0-9]+$'
+readonly TABLE_RUN_RECORD_IN_PLACE_LINE='in_place=1'
+readonly TABLE_RUN_RECORD_CHILD_KEY='child_pid='
+# kill_in_place_groups FOLDER — kills what is left in the process group of each
+# run in place whose run record is under FOLDER. A run in place leads a process
+# group of its own, its id the child's pid (lib/run.sh), and its record names
+# that pid. A checks stopped while it ran leaves its record, and what its command
+# left in the group is reparented out of the table's tree, where stop_descendants
+# cannot reach it. A record that cannot be read, or names no child, is passed by.
+kill_in_place_groups() {
+    local record_path record_line is_in_place child_pid
+    while IFS= read -r -d '' record_path; do
+        [[ ${record_path##*/} =~ $TABLE_RUN_RECORD_NAME_PATTERN ]] || continue
+        is_in_place=0 child_pid=''
+        while IFS= read -r record_line; do
+            case $record_line in
+                "$TABLE_RUN_RECORD_IN_PLACE_LINE") is_in_place=1 ;;
+                "$TABLE_RUN_RECORD_CHILD_KEY"*) child_pid=${record_line#"$TABLE_RUN_RECORD_CHILD_KEY"} ;;
+            esac
+        # stderr first, so that a record removed since find listed it says nothing.
+        done 2>/dev/null <"$record_path"
+        (( is_in_place )) && kill_table_group_members "$child_pid"
+    done < <(find "$1" -path '*/runs/*' -type f -print0 2>/dev/null)
+    return 0
 }
 # Kills what a row started and left behind, then removes the temp dir: every
 # process below the table, so that a table stopped midway leaves no holder or
-# waiter running; what runs under test left in the stub's groups; and the group
-# of the call start_checks_job started last, or of the stopped call's row.
+# waiter running; what runs under test left in the stub's groups, and in the
+# groups of runs in place whose checks was stopped; and the group of the call
+# start_checks_job started last, or of the stopped call's row.
 cleanup_table() {
     STOPPED_DESCENDANT_PIDS=()
     stop_descendants "$$"
@@ -160,6 +197,7 @@ cleanup_table() {
         kill -KILL "${STOPPED_DESCENDANT_PIDS[@]}" 2>/dev/null
     fi
     kill_stub_groups
+    kill_in_place_groups "$T"
     if [[ -n ${checks_pid-} ]] && kill -0 -- "-$checks_pid" 2>/dev/null; then
         kill -KILL -- "-$checks_pid"
     fi
@@ -339,6 +377,21 @@ count_alive() {
         [[ ${state_line%% *} == Z ]] || alive_count=$(( alive_count + 1 ))
     done <"$pid_file"
     printf '%s' "$alive_count"
+}
+# pid_file_names_none_alive FILE — succeeds when FILE names at least one pid and
+# none of them is alive, for wait_for.
+pid_file_names_none_alive() {
+    [[ -s $1 && $(count_alive "$1") == 0 ]]
+}
+# stop_pid_file_processes FILE — kills each pid listed in FILE, a row's own
+# leftovers once its check has read them. A FILE that cannot be read stops nothing.
+stop_pid_file_processes() {
+    local pid
+    [[ -r $1 ]] || return 0
+    while IFS= read -r pid; do
+        [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -KILL "$pid" 2>/dev/null
+    done <"$1"
+    return 0
 }
 
 # start_checks_job ARGS... — starts `checks ARGS...` itself (not run_checks) as a
@@ -1345,6 +1398,10 @@ readonly TRIGGER_TIMEOUT_S=10
 readonly GONE_TIMEOUT_S=5
 # A process that outlives any row unless something stops it.
 readonly LONG_SLEEP_S=300
+# The member of another program in a run's group, which the table's way out must
+# never signal: the row that starts it stops it, and if the table is stopped in
+# between, it ends by itself this soon.
+readonly FOREIGN_GROUP_MEMBER_SLEEP_S=30
 readonly HOLD_TEXT='operator measuring the idle baseline'
 # The status `flock -n -E` is told to give on a conflict alone, so a probe that
 # fails for any other reason never reads as a held slot.
@@ -1920,6 +1977,43 @@ export STUB_SCOPE_FAIL=1
 run_checks --label "$LEFTOVER_ROW_LABEL" -- bash -c 'sleep 300 & echo "$!" >"$1"' _ "$T/left" >/dev/null
 check "what a run in place leaves in its group is said on stderr, with the label and the count" \
       "$(out_has "checks: $LEFTOVER_ROW_LABEL — stopped 1 process the command left running when it returned")" 1
+
+# A table stopped midway ends what a run in place left in its group, though a
+# checks stopped there never stops it, and it is out of the table's tree. Here
+# the group is left as a checks killed between its command's return and its stop
+# leaves it: the command (the group's leader) gone, a sleep of the table's own
+# reparented away, and the run's record naming the group. Beside that sleep is
+# one whose environment names no root of this table, as a process that took up
+# a reused group number would: the table's way out never signals it.
+admission_root
+# Not a group leader, so setsid does not fork: the leader's pid is $!, the
+# group's id, as start_command_in_place has it. The group's members are the
+# inner shell's, by design.
+# shellcheck disable=SC2016
+( exec setsid bash -c 'sleep "$1" & echo "$!" >"$2"; env -u CHECKS_TEST_ROOT sleep "$3" & echo "$!" >"$4"' \
+      _ "$LONG_SLEEP_S" "$T/left" "$FOREIGN_GROUP_MEMBER_SLEEP_S" "$T/foreign" ) </dev/null >/dev/null 2>&1 &
+stopped_in_place_child_pid=$!
+wait "$stopped_in_place_child_pid"
+plant_record "$stopped_in_place_child_pid-1" format=1 kind=heavy label=stopped-in-place \
+    in_place=1 child_pid="$stopped_in_place_child_pid" child_start=1
+kill_in_place_groups "$ROOT"
+wait_for "$GONE_TIMEOUT_S" pid_file_names_none_alive "$T/left"
+left_members_alive=$(count_alive "$T/left")
+foreign_members_alive=$(count_alive "$T/foreign")
+stop_pid_file_processes "$T/foreign"
+check "a table stopped midway ends what a run in place left in its group, through the run's record" \
+      "$left_members_alive" 0
+check "a table stopped midway leaves running a member of that group that names no root of the table" \
+      "$foreign_members_alive" 1
+stop_pid_file_processes "$T/left"
+rm -f "$T/foreign"
+# The way out keeps its own copy of the record's name and in-place line, so that
+# it does not hang on a module the table loads later; this row keeps that copy
+# what lib/records.sh writes, or a changed format would leave every row green
+# while a stopped table stops finding the groups.
+check "the table's way out reads run records as lib/records.sh writes them" \
+      "$TABLE_RUN_RECORD_NAME_PATTERN:$TABLE_RUN_RECORD_IN_PLACE_LINE" \
+      "$RECORD_NAME_PATTERN:in_place=$RECORD_IN_PLACE_MARK"
 
 # --- Review Focus 3: two calls arriving together -------------------------------
 # Each needs more than half the budget, so the two never fit it together.
@@ -4323,7 +4417,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=292
+EXPECTED_ROWS=295
 
 # ==============================================================================
 section "the count this table is documented as running"
