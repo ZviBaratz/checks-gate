@@ -184,8 +184,8 @@ checks --status
   letter case, get a hyphen: `--label 'mutant killed-never'` is `mutant kill-ed-never`, and `not run` is
   `not-run`. A newline, a tab or another control character becomes a space. The journal, the queue and
   `--status` have the label in the same form.
-- **The scope is described as `checks: <label>`** for the same reason. Without
-  `--description=`, systemd would write the whole command line into the user journal.
+- **The scope is described as `checks: <label>`**, since the command line can carry secrets. Without
+  `--description=`, systemd would write all of it into the user journal.
 
 ### Exclusive runs
 
@@ -940,7 +940,7 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-skill.sh`** (87 rows, hermetic) is the table for the skill an agent reads,
+**`scripts/test-skill.sh`** (89 rows, hermetic) is the table for the skill an agent reads,
 [skills/checks/SKILL.md](../skills/checks/SKILL.md). Every option and exit status the skill names is one the code has, and
 every one the code has for a caller is in the skill's tables. Each statement of a limit has a row of its own, in words the
 skill uses once, and holds its constant's value; a duration or an amount of memory with no row fails. Each message of the gate
