@@ -30,7 +30,7 @@ checks -- pytest -q > test.log 2>&1; echo "status $?"
 Three habits keep a turn and its result:
 
 - **Start it in your shell tool's own background mode,** so that you are told when it ends. The wait alone can be an hour,
-  and a call that the tool kills at its time limit loses its turn.
+  and longer behind a measurement, and a call that the tool kills at its time limit loses its turn.
 - **If it needs a time limit, put it inside, never outside:** `checks -- timeout 600 make test`. With `timeout 600 checks -- make test`
   the wait uses up the limit, and the 124 that comes back is `timeout`'s: nothing may have run.
 - **Keep the status.** `checks -- make test | tail` returns `tail`'s. Write to a file as above, or `set -o pipefail`.
@@ -44,7 +44,7 @@ the command's own**, or a `timeout`'s around it. A `waiting:` line does not chan
 | Status | It means | Do |
 |---|---|---|
 | the command's own | it ran | read it as if `checks` were not there |
-| **75** | **not run:** it waited an hour, or the gate could not work | Say it did not run. Never run the command without `checks` instead. If the line says it waited, queue it again through `checks`, once, with the claim corrected if it was too large, and say that you did. If it gives another reason, report that |
+| **75** | **not run:** it waited an hour, time behind a measurement not counted, or the gate could not work | Say it did not run. Never run the command without `checks` instead. If the line says it waited, queue it again through `checks`, once, with the claim corrected if it was too large, and say that you did. If it gives another reason, report that |
 | **122** | stopped: starved of memory for ten minutes | Not a test failure. Do what the line says first, usually half as many parallel jobs; files it names are a guess, as below. A larger `--needs-mib` does not help |
 | **124** | stopped at the run limit of two hours | Not a test failure, but the command may have hung: look at its last output. Report it; if it was working, split it into several calls |
 | **137** | killed; the line says whether at the 8 GiB ceiling | Not a test failure. If the line says another run was live beside it, the cause may be that run: run it again once, as it is. Alone, or killed twice: half as many parallel jobs |
@@ -68,6 +68,8 @@ Lines that are not failures:
   behind it. A first call that is exclusive is never passed: nothing starts from when it queues until it has ended.
 - **A wait is normal.** The `waiting:` lines and `checks --status` say on what. Meanwhile do what does not need the result.
   No option waits longer than the hour. Only `--exclusive` goes ahead, and it is for measurements.
+- **Behind a measurement a call keeps its place.** While an `--exclusive` run is live nothing starts, and the line says
+  `a measurement has the machine to itself`. What a call waits then is not counted toward giving up.
 - **One call for each piece of work.** A sweep of many runs is one `checks` call a run, never one around the whole sweep.
 - **A hold or a window** blocks every call: a person or a workflow has the machine. Wait, or report it. If your own workflow
   set it, your calls wait on it too, until it is removed.
@@ -108,6 +110,9 @@ checks --exclusive --label 'bench, new' -- ./bench.sh
   shell are three kinds. To compare with an old figure taken directly, measure the old version again with `--exclusive`
   and compare the two new figures.
 - Inside a heavy run it is refused with 64.
+- **Keep it short, and call `checks` from inside it only directly.** Every other call waits for as long as it runs, and none
+  gives up meanwhile. A `checks` call from its own command runs at once when it inherits the run's environment and cgroup;
+  one that does not waits for the run that waits for it.
 
 ## The journal
 

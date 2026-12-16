@@ -3661,6 +3661,45 @@ check "what a call waits once the measurement is over still adds up to the limit
       "past:75:not-run:gave-up:yes:1"
 stop_holders
 
+# A call made from inside the measurement waits on the run that waits for it:
+# its wait is counted as before, so it gives up and the run goes on.
+readonly MEASUREMENT_OWN_CALL_TEXT='a measurement has the machine to itself, and this call was made from inside it: the run waits for this call, which waits for the run'
+# Longer than the wait limit a row sets, and far under the table's own patience:
+# what ends an inner call that never gives up, in place of a hung table.
+readonly INNER_CALL_TIMEOUT_S=15
+# holder_record_field NAME KEY — prints the field KEY of the holder's run
+# record; a holder with no record is a harness fault.
+holder_record_field() {
+    local record_path
+    for record_path in "$RUNS_DIR/${HOLDER_PIDS[$1]}"-*; do
+        [[ -f $record_path && $record_path != *.inner ]] || continue
+        ticket_field "$record_path" "$2"
+        return 0
+    done
+    cannot_run "the holder $1 has no run record"
+}
+scope_root
+start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+measurement_unit=$(holder_record_field measurement unit)
+short_wait
+rc=$(run_checks_admitted "$measurement_unit" -- "${MARK_RAN[@]}")
+check "a call that names the measurement it came from, from outside its scope, still gives up at the limit" \
+      "$rc:$(ran_marker):$(out_has "$MEASUREMENT_OWN_CALL_TEXT"):$(journal_has stale-admission):$(detail_fields behind_exclusive_s)" \
+      "75:not-run:1:1:"
+stop_holders
+
+# The measurement's own command calls checks with the variable lost: the call is
+# a descendant of the run's checks, and that is how it is known.
+scope_root
+# shellcheck disable=SC2016  # the words are the inner shell's, by design
+CALL_CHECKS_WITHOUT_ADMISSION=(bash -c 'CHECKS_TEST_MAX_WAIT_S=$3 timeout "$4" env -u CHECKS_ADMITTED "$1" -- true >"$2" 2>&1; printf "%s" "$?" >"$2.status"' \
+    _ "$CHECKS_COMMAND" "$T/inner-call.out" "$SHORT_MAX_WAIT_S" "$INNER_CALL_TIMEOUT_S")
+rm -f "$T/inner-call.out" "$T/inner-call.out.status"
+rc=$(run_checks --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB" -- "${CALL_CHECKS_WITHOUT_ADMISSION[@]}")
+check "a call made from inside a measurement, its CHECKS_ADMITTED lost, still gives up at the limit" \
+      "$rc:$(cat "$T/inner-call.out.status" 2>/dev/null):$(grep -c -F -- "$MEASUREMENT_OWN_CALL_TEXT" "$T/inner-call.out" 2>/dev/null)" \
+      "0:75:1"
+
 scope_root
 start_holder first --needs-mib "$SMALL_NEED_MIB"
 short_wait
@@ -4500,7 +4539,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=299
+EXPECTED_ROWS=301
 
 # ==============================================================================
 section "the count this table is documented as running"

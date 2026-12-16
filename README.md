@@ -43,7 +43,9 @@ belong to one user: another user's calls have their own.
 - **Windows and holds.** A workflow can register files that mean "I have the machine"; while one
   exists, nothing is admitted.
 
-A call that waits more than an hour gives up with 75 and runs nothing.
+A call that waits more than an hour gives up with 75 and runs nothing. What it waits while an
+`--exclusive` run has the machine is not counted: a measurement may be long, and a call behind one
+keeps its place.
 
 ## Exit statuses
 

@@ -104,6 +104,41 @@ admission_is_inherited() {
     return 1
 }
 
+# call_descends_from_pid PID START_TIME — succeeds when PID, with START_TIME as
+# its start time, is this process or one of its live ancestors. Says nothing;
+# a PID or START_TIME that is no number fails.
+call_descends_from_pid() {
+    [[ $1 =~ ^[0-9]{1,10}$ && $2 =~ ^[0-9]+$ ]] || return 1
+    local wanted_pid=$(( 10#$1 )) wanted_start=$2 candidate_pid=$$ steps_taken=0
+    while (( candidate_pid > 0 && steps_taken < MAX_ANCESTOR_STEPS )); do
+        if (( candidate_pid == wanted_pid )); then
+            pid_lives_with_start "$candidate_pid" "$wanted_start"
+            return
+        fi
+        candidate_pid=$(pid_parent_pid "$candidate_pid") || break
+        steps_taken=$(( steps_taken + 1 ))
+    done
+    return 1
+}
+
+# call_is_inside_run RECORD — succeeds when this call was made from inside
+# RECORD's run and did not inherit its admission, so that it queued as a fresh
+# call: its CHECKS_ADMITTED, found stale, names that run (the scope's unit, or
+# the command's pid and start time of a run in place), or the run's outer
+# checks is a live ancestor of this call, which lost the variable. Such a call
+# waits on the run that waits for it. A call from a child the service manager
+# started, with neither the variable nor the ancestry, cannot be told.
+call_is_inside_run() {
+    local record_path=$1 admitted=${CHECKS_ADMITTED-} in_place_admission
+    if [[ -n $admitted ]]; then
+        [[ $admitted == "$(record_field "$record_path" unit)" ]] && return 0
+        in_place_admission="pid:$(record_field "$record_path" child_pid):$(record_field "$record_path" child_start)"
+        [[ $admitted == "$in_place_admission" ]] && return 0
+    fi
+    call_descends_from_pid "$(record_field "$record_path" outer_pid)" \
+        "$(record_field "$record_path" outer_start)"
+}
+
 # run_nested_call — runs a call whose admission is inherited. An --exclusive
 # call inside a run in SLICE_NAME is refused: it would measure that slice's
 # throttle; returns 64. Otherwise journals `nested` and replaces this process

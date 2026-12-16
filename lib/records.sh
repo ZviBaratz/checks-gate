@@ -336,17 +336,21 @@ read_run_cost_mib() {
 #   CLAIMED_RUN_COUNT        how many there are;
 #   CLAIMED_COST_MIB         what they count for together (read_run_cost_mib);
 #   CLAIMS_ARE_COUNTABLE     0 when one of them cannot be counted, else 1;
+#   CLAIMED_EXCLUSIVE_COUNT  how many of them are exclusive runs: measurements;
 #   CLAIMED_RUN_LINES        one line a claim (claim_line), without its age,
 #                            and CLAIMED_RUN_LINES_SHOWN with it.
 read_claimed_runs() {
     local excluded_record=${1-} record_path run_cost_mib
     # shellcheck disable=SC2034  # CLAIMS_ARE_COUNTABLE is read by admission.sh and status.sh
     CLAIMED_RUN_COUNT=0 CLAIMED_COST_MIB=0 CLAIMS_ARE_COUNTABLE=1
+    # shellcheck disable=SC2034  # read by admission.sh and status.sh
+    CLAIMED_EXCLUSIVE_COUNT=0
     CLAIMED_RUN_LINES='' CLAIMED_RUN_LINES_SHOWN=''
     while IFS= read -r record_path; do
         [[ -n $record_path && $record_path != "$excluded_record" ]] || continue
         record_is_claim "$record_path" || continue
         CLAIMED_RUN_COUNT=$(( CLAIMED_RUN_COUNT + 1 ))
+        record_is_exclusive "$record_path" && CLAIMED_EXCLUSIVE_COUNT=$(( CLAIMED_EXCLUSIVE_COUNT + 1 ))
         if read_run_cost_mib run_cost_mib "$record_path"; then
             CLAIMED_COST_MIB=$(( CLAIMED_COST_MIB + run_cost_mib ))
         else
@@ -356,6 +360,31 @@ read_claimed_runs() {
         CLAIMED_RUN_LINES+="${CLAIMED_RUN_LINES:+; }$(claim_line "$record_path" 0)"
         CLAIMED_RUN_LINES_SHOWN+="${CLAIMED_RUN_LINES_SHOWN:+; }$(claim_line "$record_path" 1)"
     done < <(record_paths)
+}
+
+# record_is_exclusive RECORD — succeeds when RECORD can be read and is an
+# exclusive run's. One that cannot be read is not known to be: it still blocks
+# as a live run, under the words for a run that cannot be counted.
+record_is_exclusive() {
+    [[ -r $1 && $(record_field "$1" kind) == "$TICKET_KIND_EXCLUSIVE" ]]
+}
+
+# exclusive_run_claims_slot — succeeds when an exclusive run's record claims a
+# slot (record_is_claim), setting CLAIMING_EXCLUSIVE_RECORD to its path: a
+# measurement has the machine to itself. What a call waits meanwhile is not
+# counted toward giving up (admission_wait). Fails, with that empty, otherwise.
+exclusive_run_claims_slot() {
+    local record_path
+    CLAIMING_EXCLUSIVE_RECORD=''
+    while IFS= read -r record_path; do
+        [[ -n $record_path ]] || continue
+        if record_is_exclusive "$record_path" && record_is_claim "$record_path"; then
+            # shellcheck disable=SC2034  # read by admission.sh
+            CLAIMING_EXCLUSIVE_RECORD=$record_path
+            return 0
+        fi
+    done < <(record_paths)
+    return 1
 }
 
 # heavy_scope_run_is_live — succeeds when a live record of a heavy run that is

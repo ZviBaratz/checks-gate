@@ -24,7 +24,8 @@
 #
 # A waiter says why it waits, on stderr, when it first waits, whenever the
 # reason changes, and each time NOTICE_MS passes on an unchanged one; it gives
-# up at MAX_WAIT_MS with exit 75. Waiting is counted poll by poll
+# up at MAX_WAIT_MS with exit 75, not counting what it waited while an
+# exclusive run had the machine. Waiting is counted poll by poll
 # (measure_poll_ms). A reason is kept in two forms: a stable one, compared from
 # poll to poll and stored in the ticket (so its `since` means something), and
 # the one a line shows, which adds what changes every poll: ages, MiB. Beside
@@ -35,7 +36,9 @@
 # CALL_JOURNAL_FIELDS; sets SLOT_FD (the slot lock's descriptor, held on
 # return 0) and ADMISSION_FD (the admission lock's, held until the entry has
 # written the run record: admission_release_turn); WAITED_MS and
-# WAIT_REASON_SHOWN (the last reason shown), which run.sh journals; and
+# WAIT_REASON_SHOWN (the last reason shown), which run.sh journals;
+# WAITED_BEHIND_EXCLUSIVE_MS, the part of WAITED_MS spent while an exclusive run
+# had the machine, which is not counted toward giving up; and
 # ADMITTED_BESIDE_COUNT (how many runs were live when it was admitted) and
 # ADMITTED_PAST_HEAD (1 when it passed the head), for the end event's detail.
 
@@ -44,6 +47,13 @@
 readonly WINDOW_AGE_SUFFIX_PATTERN=' (open for *)'
 # flock(1)'s status when -n finds the lock taken.
 readonly FLOCK_CONFLICT_STATUS=1
+# What a call beside an exclusive run is told, in place of the budget's words:
+# such a run is a measurement, alone by design, and admission_wait does not
+# count the wait behind it.
+readonly MEASUREMENT_WAIT_TEXT='a measurement has the machine to itself: nothing starts beside it, and this wait is not counted toward giving up'
+# What a call made from inside that run is told (call_is_inside_run): its wait
+# is counted as any other, so that it gives up and the run can go on.
+readonly MEASUREMENT_OWN_CALL_TEXT='a measurement has the machine to itself, and this call was made from inside it: the run waits for this call, which waits for the run'
 # What admission_try_lock returns when it does not get the lock.
 readonly TRY_LOCK_HELD_BY_ANOTHER=1
 readonly TRY_LOCK_UNUSABLE=2
@@ -150,6 +160,13 @@ admission_live_run_reason() {
     (( CLAIMED_RUN_COUNT == 0 )) && return 1
     local stable_reason="live run: $CLAIMED_RUN_LINES" shown_reason="live run: $CLAIMED_RUN_LINES_SHOWN"
     local budget_text
+    if (( CLAIMED_EXCLUSIVE_COUNT > 0 )); then
+        local measurement_text=$MEASUREMENT_WAIT_TEXT
+        (( ${WAIT_IS_INSIDE_EXCLUSIVE:-0} )) && measurement_text=$MEASUREMENT_OWN_CALL_TEXT
+        admission_set_reason "$WAITS_ON_RUN" "$stable_reason; $measurement_text" \
+            "$shown_reason; $measurement_text"
+        return 0
+    fi
     if [[ $run_kind != "$TICKET_KIND_HEAVY" ]] || (( CLAIMED_RUN_COUNT >= SLOTS )); then
         admission_set_reason "$WAITS_ON_RUN" "$stable_reason" "$shown_reason"
         return 0
@@ -341,18 +358,32 @@ admission_print_notice() {
     admission_notice_line "still waiting: $WAIT_REASON_SHOWN (for $(milliseconds_as_age "$reason_age_ms"))"
 }
 
+# waited_behind_exclusive_detail — prints `behind_exclusive_s=N`, the seconds of
+# this call's wait spent while an exclusive run had the machine
+# (WAITED_BEHIND_EXCLUSIVE_MS), for the detail of the journal line that carries
+# its waited_s. Nothing for a call that waited behind none.
+waited_behind_exclusive_detail() {
+    local behind_exclusive_seconds
+    (( ${WAITED_BEHIND_EXCLUSIVE_MS:-0} > 0 )) || return 0
+    milliseconds_as_seconds behind_exclusive_seconds "$WAITED_BEHIND_EXCLUSIVE_MS"
+    printf 'behind_exclusive_s=%s' "$behind_exclusive_seconds"
+}
+
 # admission_give_up TICKET — removes TICKET, journals `gave-up` with how long
-# it waited and on what, and prints the give-up line: the reason, its age, and
-# what 75 asks of the caller.
+# it waited, how much of that behind an exclusive run, and on what, and prints
+# the give-up line: the reason, its age, and what 75 asks of the caller.
 admission_give_up() {
-    local waited_seconds waited_age reason_age
+    local waited_seconds waited_age reason_age behind_exclusive_text=''
     ticket_remove "$1"
     milliseconds_as_seconds waited_seconds "$WAITED_MS"
     journal_append gave-up "${CALL_JOURNAL_FIELDS[@]}" "waited_s=$waited_seconds" \
-        "reason=$WAIT_REASON_SHOWN" "exit=$EX_TEMPFAIL"
+        "reason=$WAIT_REASON_SHOWN" "exit=$EX_TEMPFAIL" "detail=$(waited_behind_exclusive_detail)"
     waited_age=$(milliseconds_as_age "$WAITED_MS")
     reason_age=$(milliseconds_as_age "$(( WAITED_MS - WAIT_REASON_SINCE_MS ))")
-    give_up_line "$RUN_LABEL — gave up after waiting $waited_age, on: $WAIT_REASON_SHOWN (that reason for $reason_age)"
+    if (( WAITED_BEHIND_EXCLUSIVE_MS > 0 )); then
+        behind_exclusive_text=" ($(milliseconds_as_age "$WAITED_BEHIND_EXCLUSIVE_MS") of it behind a measurement, which is not counted)"
+    fi
+    give_up_line "$RUN_LABEL — gave up after waiting $waited_age$behind_exclusive_text, on: $WAIT_REASON_SHOWN (that reason for $reason_age)"
 }
 
 # admission_note_head_waits TICKET — when TICKET is the head and waits on memory
@@ -374,17 +405,34 @@ admission_note_head_waits() {
 # arrival if it was removed), prints the registry's missing directories on the
 # first poll, finds the first condition that does not hold, and only when all
 # hold tries the slot. Returns 0 admitted, holding the slot on SLOT_FD and the
-# admission lock on ADMISSION_FD, with TICKET removed; 75 when it gave up at
-# MAX_WAIT_MS.
+# admission lock on ADMISSION_FD, with TICKET removed; 75 when it gave up: once
+# it has waited MAX_WAIT_MS, not counting the polls in which an exclusive run
+# claimed a slot (exclusive_run_claims_slot). A measurement is alone by design
+# and may be long; a call behind one keeps its place, whatever else it waits on
+# then. Those polls still count in WAITED_MS, which the journal records. A call
+# made from inside that run (call_is_inside_run) is not behind it, and every
+# poll of its wait counts: WAIT_IS_INSIDE_EXCLUSIVE is 1 in such a poll, for
+# the reason's words.
 admission_wait() {
-    local ticket_path=$1 need_mib=$2 poll_start_us poll_seconds is_first_poll=1
+    local ticket_path=$1 need_mib=$2 poll_start_us poll_seconds is_first_poll=1 is_behind_exclusive
     WAITED_MS=0 WAIT_REASON='' WAIT_REASON_SHOWN='' WAIT_REASON_SINCE_MS=0 WAIT_REASON_NOTICES=0
+    WAITED_BEHIND_EXCLUSIVE_MS=0
     HEAD_WAITS_SINCE='' ADMITTED_BESIDE_COUNT=0 ADMITTED_PAST_HEAD=0
     milliseconds_as_seconds poll_seconds "$POLL_MS"
     while true; do
         poll_start_us=${EPOCHREALTIME/[.,]/}
         queue_prune_stale
         records_prune_stale
+        # A call made from inside the measurement is not behind it: the run
+        # waits for the call, so its wait is counted and it gives up as before.
+        is_behind_exclusive=0 WAIT_IS_INSIDE_EXCLUSIVE=0
+        if exclusive_run_claims_slot; then
+            if call_is_inside_run "$CLAIMING_EXCLUSIVE_RECORD"; then
+                WAIT_IS_INSIDE_EXCLUSIVE=1
+            else
+                is_behind_exclusive=1
+            fi
+        fi
         # Best effort: a ticket pruned between its test and its touch is
         # written again on the next poll.
         ticket_touch "$ticket_path" "$RUN_KIND" "$RUN_LABEL" "$need_mib"
@@ -402,7 +450,7 @@ admission_wait() {
         ticket_set_reason "$ticket_path" "$ADMISSION_REASON" "$ADMISSION_WAITS_ON"
         admission_note_head_waits "$ticket_path"
         admission_track_reason
-        if (( WAITED_MS >= MAX_WAIT_MS )); then
+        if (( WAITED_MS - WAITED_BEHIND_EXCLUSIVE_MS >= MAX_WAIT_MS )); then
             admission_give_up "$ticket_path"
             return "$EX_TEMPFAIL"
         fi
@@ -413,5 +461,8 @@ admission_wait() {
         ACTIVE_TIMER_PID=''
         measure_poll_ms "$poll_start_us"
         WAITED_MS=$(( WAITED_MS + POLL_ELAPSED_MS ))
+        if (( is_behind_exclusive )); then
+            WAITED_BEHIND_EXCLUSIVE_MS=$(( WAITED_BEHIND_EXCLUSIVE_MS + POLL_ELAPSED_MS ))
+        fi
     done
 }
