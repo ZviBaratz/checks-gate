@@ -2665,6 +2665,19 @@ set_slice_limits "$EXPECTED_SLICE_MEMORY_HIGH_BYTES" "$EXPECTED_SLICE_MEMORY_MAX
 count_starved_poll "$MODELLED_SCOPE_DIR"
 check "several files that could not be read at once, a limit of max among them, are one unread break" \
       "$(starved_fields)" "starved_s=0.200 starved_total_s=0.200 starved_breaks=1 breaks_unread=1"
+reset_starved_time
+count_starving_polls 1
+rm "$ROOT/cgroup/$CONTAINED_SLICE_NAME/memory.current" || cannot_run "removing the model's memory.current"
+printf '0\n' >"$ROOT/cgroup/$CONTAINED_SLICE_NAME/memory.swap.current" || cannot_run "writing the model's swap"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+unread_beside_a_dip=$(starved_fields)
+count_starving_polls 1
+set_slice_limits "$EXPECTED_SLICE_MEMORY_HIGH_BYTES" "$EXPECTED_SLICE_MEMORY_MAX_BYTES" max "$EXPECTED_SLICE_CPU_WEIGHT"
+set_full_avg60 "$HEALTHY_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+check "a poll that could not read one sign and found another missing is one break, counted under both" \
+      "$unread_beside_a_dip | $(starved_fields)" \
+      "starved_s=0.200 starved_total_s=0.200 starved_breaks=1 breaks_swap=1 breaks_unread=1 | starved_s=0.200 starved_total_s=0.400 starved_breaks=2 breaks_swap=1 breaks_stall=1 breaks_unread=2"
 
 scope_root
 # shellcheck disable=SC2153  # MAX_STARVED_MS is set by config.sh
@@ -4359,6 +4372,21 @@ check "time that counted before a later run stalled is held while it does, and g
 check "time held while a later run stalls is in the total, and is no break" \
       "$(starved_fields)" "starved_s=30.000 starved_total_s=30.000 starved_breaks=0"
 
+# As the earlier of the two runs of 2026-12-14 may have: every starved poll of
+# it was held for the later one, so none counted towards its stop.
+reset_starved_time
+write_other_run 2000 "$STARVED_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+due_before_the_dip=$STARVED_DUE_MS
+set_full_avg60 "$HEALTHY_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
+rm -f "${RUNS_DIR:?}/${OTHER_RECORD_NAME:?}"
+set_full_avg60 "$STARVED_CASE_FULL_AVG60"
+check "the end of time that was all held for a later run is a break too, under its sign" \
+      "$due_before_the_dip:$(starved_fields)" \
+      "0:starved_s=20.000 starved_total_s=20.000 starved_breaks=1 breaks_stall=1"
+
 # A poll that is not starved ends the stretch: what counted towards the stop
 # starts from nothing, as the stretch does.
 reset_starved_time
@@ -4770,7 +4798,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=318
+EXPECTED_ROWS=320
 
 # ==============================================================================
 section "the count this table is documented as running"

@@ -337,9 +337,13 @@ does not say which sign it was. So a run that starved also journals, in `detail`
 
 - **They decide nothing.** The rule is as it was: one poll without a sign still starts the ten minutes
   again. Whether it should is decided once these fields have been read on real runs.
-- **The poll that breaks a stretch is the one read,** not the ones after it, and the run's own end is
-  no break. A run that starved once and then got on has one break: the total beside `starved_s` tells
-  it from a crawl.
+- **The poll that breaks a stretch is the one read,** not the ones after it. The run's own end is no
+  break, unless a poll lands while a starved run frees its memory, just before its command returns:
+  about half a second at 6 GiB, against a poll of 10 s.
+- **A total far above `starved_s` is a crawl whose signs kept coming back together.** A crawl in which
+  one sign stayed away after the first break is not told apart from a run that starved once and then
+  got on: both have one break, and a total equal to `starved_s`. The sign named, how long the run went
+  on, and the machine's own pressure then have to tell.
 - **All three signs are read at every poll,** where the first one missing used to end the reading: a
   break that missed two would otherwise name only the first.
 

@@ -34,7 +34,7 @@ All notable changes to this project are documented here. The format follows
   stretch, the `detail` of a run that starved holds `starved_total_s=N`, all the time it starved, and
   `starved_breaks=N`, how often that time was broken while it went on. After a break it names what was
   missing: `breaks_memory=N`, `breaks_swap=N` and `breaks_stall=N`, and `breaks_unread=N` when a file
-  could not be read. Two runs crawled for 25 minutes on 2026-12-14 without a stretch over 350 s, and
+  could not be read or a limit of the slice was `max`. Two runs crawled for 25 minutes on 2026-12-14 without a stretch over 350 s, and
   the journal could not say why. When a run is stopped does not change.
 
 ### Changed
