@@ -14,6 +14,8 @@
 # - Every message of the gate the skill quotes is in the code, and every journal column it names is in
 #   its place in JOURNAL_COLUMNS.
 # - Its front matter stays plain: no `: ` or ` #` in the description.
+# - The phrases the skill reads a stop of the gate from are said by the code's stops alone: each opens
+#   what follows the dash of a `checks:` line, and no other `checks:` line holds one.
 # - Each of those rules is shown to fail: it is run on copies of the skill, and of the code, with one
 #   thing changed.
 #
@@ -24,7 +26,10 @@
 # wrong thing to do on a right status passes. It knows a status of the code by its constant, and only
 # by one whose name has STATUS, EXIT or EX as a word; a row holds the code to writing each status of two
 # digits or more as one, but a bare one-digit `exit 3` is not seen. It knows a message the skill quotes
-# by its words, between the skill's placeholders, so a short quote is found easily.
+# by its words, between the skill's placeholders, so a short quote is found easily. It knows a stop of
+# the gate by its shape, a phrase right after the line's dash: a line that is not a stop and is written
+# that way passes, and so does a phrase in text the line takes from a variable, or on a later line
+# of a `printf` whose format goes on there.
 #
 # Requires: bash >= 5.1.
 #
@@ -60,6 +65,13 @@ CATCH_ALL_OPTION_LABEL='-*'
 COMMAND_WORDS=(checks bash set pre-commit timeout tail make awk)
 # In a quoted message, what stands for a value: a word in capitals (N, PATH, LABEL) or an ellipsis.
 MESSAGE_PLACEHOLDER_PATTERN='\b[A-Z]+\b|…'
+# The words that open the skill's sentence naming the phrases a stop of the gate says.
+STOP_SENTENCE_MARKER='The gate refused or stopped the call only when one says'
+# What stands right before a stop's phrase: the dash that follows the run's label.
+STOP_PHRASE_PREFIX='— '
+# Code that prints a `checks:` line: a printf whose format begins with it, in either quote, or a call
+# of a function that prints one around the text it is given.
+CHECKS_LINE_PATTERN="printf ['\"]checks: |(admission_notice_line|give_up_line) \""
 # The words that open the skill's list of journal columns.
 JOURNAL_LEGEND_MARKER='Its columns:'
 # A limit in words: an amount of memory, a duration, or a number of four digits or more.
@@ -309,6 +321,64 @@ column_problems() {
     (( columns_read == columns_known )) || printf 'the awk reads %s columns, %s by a known name\n' "$columns_read" "$columns_known"
 }
 
+# stop_phrases FILE — prints each phrase FILE's sentence after STOP_SENTENCE_MARKER quotes, one a
+# line: the phrases a stop of the gate says.
+stop_phrases() {
+    local skill_text sentence
+    skill_text=$(tr '\n' ' ' < "$1")
+    [[ $skill_text == *"$STOP_SENTENCE_MARKER"* ]] || return 0
+    sentence=${skill_text#*"$STOP_SENTENCE_MARKER"}
+    sentence=${sentence%%.*}
+    grep -oE '`[^`]+`' <<< "$sentence" | tr -d '`'
+}
+
+# checks_line_templates TREE — prints, for each place in TREE's code that prints a `checks:` line,
+# its place (PATH:LINE, PATH from TREE), a tab and the line as it is printed: a printf's format as
+# written, and a call's text after what the called function puts before it.
+checks_line_templates() {
+    local match location code_line
+    grep -nE -- "$CHECKS_LINE_PATTERN" "$1/bin/checks" "$1"/lib/*.sh |
+        while IFS= read -r match; do
+            location=${match#"$1/"}
+            location=${location%%:*}:$(cut -d: -f2 <<< "$match")
+            code_line=$(cut -d: -f3- <<< "$match")
+            [[ $code_line =~ ^[[:space:]]*# ]] && continue
+            code_line=${code_line/admission_notice_line \"/checks: %s $STOP_PHRASE_PREFIX}
+            code_line=${code_line/give_up_line \"/checks: }
+            printf '%s\t%s\n' "$location" "$code_line"
+        done
+}
+
+# stop_phrase_problems SKILL TREE — prints each phrase of SKILL's stops that no `checks:` line of
+# TREE says right after its dash, and each `checks:` line of TREE that holds such a phrase anywhere
+# else: a line that is not a stop and would be read as one.
+stop_phrase_problems() {
+    local -a phrases templates
+    local phrase template location stops_saying_it occurrences occurrences_as_stop
+    mapfile -t phrases < <(stop_phrases "$1")
+    (( ${#phrases[@]} > 0 )) || printf 'the skill names no stop phrase after: %s\n' "$STOP_SENTENCE_MARKER"
+    mapfile -t templates < <(checks_line_templates "$2")
+    for phrase in "${phrases[@]}"; do
+        stops_saying_it=0
+        for template in "${templates[@]}"; do
+            location=${template%%$'\t'*}
+            template=${template#*$'\t'}
+            occurrences=$(grep -oF -- "$phrase" <<< "$template" | wc -l)
+            occurrences_as_stop=$(grep -oF -- "$STOP_PHRASE_PREFIX$phrase" <<< "$template" | wc -l)
+            (( occurrences_as_stop > 0 )) && stops_saying_it=$((stops_saying_it + 1))
+            (( occurrences == occurrences_as_stop )) ||
+                printf 'not a stop, and says %s: %s\n' "$phrase" "$location"
+        done
+        (( stops_saying_it > 0 )) || printf 'no stop of the code says: %s\n' "$phrase"
+    done
+}
+
+# without_line_numbers — reads problem lines and drops each PATH:LINE's line number, so a row's
+# expected text does not move with the code.
+without_line_numbers() {
+    sed -E 's/(\.sh|bin\/checks):[0-9]+$/\1/'
+}
+
 # front_matter_problems FILE — says so when FILE's description holds what ends or cuts a plain YAML
 # scalar.
 front_matter_problems() {
@@ -462,10 +532,35 @@ TREE=$(changed_tree lib/journal.sh 's/ run_s peak_mib / peak_mib run_s /') || fa
 check "columns the code reorders fail" "$(column_problems "$SKILL_FILE" "$TREE" | sort -u | tr '\n' ';')" \
       "column 12 is not run_s;column 13 is not peak_mib;"
 
+echo
+echo "=== stops ==="
+check "the skill names the phrases of the gate's stops" "$(stop_phrases "$SKILL_FILE" | tr '\n' ';')" \
+      "not run;stopped at the run limit;stopped: starved;killed;"
+check "the code's checks: lines are found, each quote and each function" \
+      "$(checks_line_templates "$REPOSITORY_DIR" | cut -f2 | grep -cE "^ *printf 'checks: |^ *printf \"checks: |^ *checks: %s $STOP_PHRASE_PREFIX|^ *checks: ")" \
+      "$(checks_line_templates "$REPOSITORY_DIR" | wc -l)"
+check "each stop phrase is said by a stop, and by no other checks: line" \
+      "$(stop_phrase_problems "$SKILL_FILE" "$REPOSITORY_DIR")" ""
+TREE=$(changed_tree lib/run.sh 's/(the run record does not name the command)/\1, and if checks is killed/') || fatal "a copy could not be changed: see any failed row above"
+check "a line that is not a stop, saying killed, fails" \
+      "$(stop_phrase_problems "$SKILL_FILE" "$TREE" | without_line_numbers)" "not a stop, and says killed: lib/run.sh"
+TREE=$(changed_tree lib/admission.sh 's/(admission_notice_line "waiting: \$WAIT_REASON_SHOWN)"/\1; it has not run"/') || fatal "a copy could not be changed: see any failed row above"
+check "a waiting line that says not run fails" \
+      "$(stop_phrase_problems "$SKILL_FILE" "$TREE" | without_line_numbers)" "not a stop, and says not run: lib/admission.sh"
+TREE=$(changed_tree bin/checks "s/(printf \"checks: run 'checks --help' for usage)/\1, or it is killed/") || fatal "a copy could not be changed: see any failed row above"
+check "a line in double quotes that is not a stop fails" \
+      "$(stop_phrase_problems "$SKILL_FILE" "$TREE" | without_line_numbers)" "not a stop, and says killed: bin/checks"
+TREE=$(changed_tree lib/starvation.sh 's/— stopped: starved of memory/— starved of memory/') || fatal "a copy could not be changed: see any failed row above"
+check "a phrase no stop of the code says fails" \
+      "$(stop_phrase_problems "$SKILL_FILE" "$TREE")" "no stop of the code says: stopped: starved"
+SKILL=$(changed_skill 's/`stopped: starved` or `killed`/`stopped: starved`, `killed` or `aborted`/') || fatal "a copy could not be changed: see any failed row above"
+check "a phrase the skill adds, which no stop says, fails" \
+      "$(stop_phrase_problems "$SKILL" "$REPOSITORY_DIR")" "no stop of the code says: aborted"
+
 # --- the row total -------------------------------------------------------------
 # The total catches a row that VANISHED (an early exit, an emptied list): every
 # row that still ran would pass in silence.
-EXPECTED_ROWS=67
+EXPECTED_ROWS=75
 echo
 if (( PASS + FAIL != EXPECTED_ROWS )); then
     printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \

@@ -271,7 +271,7 @@ run_in_place() {
     child_start=$(pid_start_time "$RUN_CHILD_PID")
     record_set "$record_path" in_place "$RECORD_IN_PLACE_MARK" \
         child_pid "$RUN_CHILD_PID" child_start "$child_start" ||
-        printf 'checks: the run record does not name the command: a waiter cannot see it if checks is killed\n' >&2
+        printf 'checks: the run record does not name the command: a waiter cannot see it if checks dies before it\n' >&2
 
     while (( ! RUN_CHILD_REAPED )); do
         poll_start_us=${EPOCHREALTIME/[.,]/}
