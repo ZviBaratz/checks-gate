@@ -3577,12 +3577,238 @@ kill "$SLEEPER_PID"
 wait "$SLEEPER_PID" 2>/dev/null
 
 # --- exclusive runs stay alone ---
+# A call behind a measurement waits past the wait limit: the time it spends
+# there is not counted toward giving up. "Past the limit" is read from the
+# waiter's own notice, an event: its reason unchanged for twice the limit.
+readonly PAST_SHORT_WAIT_S=$(( 2 * SHORT_MAX_WAIT_S ))
+readonly MEASUREMENT_WAIT_TEXT='a measurement has the machine to itself: nothing starts beside it, and this wait is not counted toward giving up'
+# waiter_out_has NAME NEEDLE — prints 1 when the waiter's output holds NEEDLE as
+# a fixed string, else 0; `unreadable` when it has no output to search.
+waiter_out_has() {
+    grep -qF -- "$2" "$T/holder-$1.out"
+    case $? in
+        0) printf 1 ;;
+        1) printf 0 ;;
+        *) printf unreadable ;;
+    esac
+}
+# waiter_still_waited_for NAME SECONDS — succeeds once the waiter has said it is
+# still waiting on a reason unchanged for SECONDS.
+waiter_still_waited_for() {
+    grep -qE -- "still waiting: .* \\(for $2s\\)\$" "$T/holder-$1.out"
+}
+# wait_past_short_limit NAME — prints `past` once the waiter has waited
+# PAST_SHORT_WAIT_S on one reason, `never` when it does not within
+# TRIGGER_TIMEOUT_S: it gave up, or ran.
+wait_past_short_limit() {
+    if wait_for "$TRIGGER_TIMEOUT_S" waiter_still_waited_for "$1" "$PAST_SHORT_WAIT_S"; then
+        printf past
+    else
+        printf never
+    fi
+}
+# waited_behind_measurement_past_limit — prints `yes` when the last journal
+# line's detail says the call waited behind a measurement for at least
+# PAST_SHORT_WAIT_S, else `no:` and the field found.
+waited_behind_measurement_past_limit() {
+    local behind_field
+    behind_field=$(detail_fields behind_exclusive_s)
+    if [[ $behind_field =~ ^behind_exclusive_s=([0-9]+)\.[0-9]{3}$ ]] &&
+       (( 10#${BASH_REMATCH[1]} >= PAST_SHORT_WAIT_S )); then
+        printf yes
+    else
+        printf 'no:%s' "$behind_field"
+    fi
+}
+# What end_waiter returns for a waiter that has not ended within
+# TRIGGER_TIMEOUT_S, as timeout(1) would: no row expects it.
+readonly WAITER_NEVER_ENDED_STATUS=124
+# waiter_has_ended NAME — succeeds once the waiter's checks has ended.
+waiter_has_ended() {
+    ! kill -0 "${HOLDER_PIDS[$1]}" 2>/dev/null
+}
+# end_waiter NAME — waits up to TRIGGER_TIMEOUT_S for the waiter's checks,
+# forgets it and returns its status; one that has not ended by then is stopped,
+# and WAITER_NEVER_ENDED_STATUS returned, so that a wait with no end fails its
+# row instead of hanging the table.
+end_waiter() {
+    local waiter_status
+    if ! wait_for "$TRIGGER_TIMEOUT_S" waiter_has_ended "$1"; then
+        stop_holder "$1"
+        return "$WAITER_NEVER_ENDED_STATUS"
+    fi
+    wait "${HOLDER_PIDS[$1]}"
+    waiter_status=$?
+    unset "HOLDER_PIDS[$1]"
+    return "$waiter_status"
+}
+# waiter_was_told NAME TEXT — succeeds once the waiter's output holds TEXT.
+waiter_was_told() {
+    grep -qF -- "$2" "$T/holder-$1.out"
+}
+
+scope_root
+start_run_until_ended measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+short_wait
+start_waiter behind
+check "no heavy run starts beside an exclusive one, and a call behind it is still waiting past the wait limit" \
+      "$(wait_past_short_limit behind):$(holder_alive behind):$(ran_marker):$(waiter_out_has behind "waiting: live run: exclusive 'measurement'")" \
+      "past:yes:not-run:1"
+check "a call behind an exclusive run is told a measurement has the machine, not that memory cannot be counted" \
+      "$(waiter_out_has behind "$MEASUREMENT_WAIT_TEXT"):$(waiter_out_has behind 'cannot be counted')" "1:0"
+end_run measurement
+end_waiter behind
+check "it starts once the measurement ends, and its journal says how long it waited behind one" \
+      "$?:$(ran_marker):$(journal_field label):$(waited_behind_measurement_past_limit)" "0:yes:behind:yes"
+stop_holders
+
+# The measurement ends and a hold still blocks: only now does the limit run.
+scope_root
+start_run_until_ended measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+hold_machine
+short_wait
+start_waiter held
+waited_behind_hold=$(wait_past_short_limit held)
+check "a call behind a hold and a measurement is told of the measurement, which is not counted" \
+      "$(waiter_out_has held "$MEASUREMENT_WAIT_TEXT")" "1"
+end_run measurement
+end_waiter held
+held_status=$?
+gave_up_behind_pattern='gave up after waiting [0-9]+s \([0-9]+s of it behind a measurement, which is not counted\), on: '
+check "what a call waits once the measurement is over still adds up to the limit: 75, saying how much was behind one" \
+      "$waited_behind_hold:$held_status:$(ran_marker):$(journal_field event):$(waited_behind_measurement_past_limit):$(grep -c -E -- "$gave_up_behind_pattern" "$T/holder-held.out")" \
+      "past:75:not-run:gave-up:yes:1"
+stop_holders
+
+# A call made from inside the measurement waits on the run that waits for it:
+# its wait is counted as before, so it gives up and the run goes on.
+readonly MEASUREMENT_OWN_CALL_TEXT='a measurement has the machine to itself, and this call was made from inside it: the run waits for this call, which waits for the run'
+# Longer than the wait limit a row sets, and far under the table's own patience:
+# what ends an inner call that never gives up, in place of a hung table.
+readonly INNER_CALL_TIMEOUT_S=15
+# holder_record_field NAME KEY — prints the field KEY of the holder's run
+# record; a holder with no record is a harness fault.
+holder_record_field() {
+    local record_path
+    for record_path in "$RUNS_DIR/${HOLDER_PIDS[$1]}"-*; do
+        [[ -f $record_path && $record_path != *.inner ]] || continue
+        ticket_field "$record_path" "$2"
+        return 0
+    done
+    cannot_run "the holder $1 has no run record"
+}
+# The cgroup newroot names for a session: the systemd-run stub points the root's
+# self_cgroup at the scope it starts, so a row whose call must stand outside
+# that scope places it back here.
+readonly SESSION_SLICE_NAME=app.slice
+readonly SESSION_SCOPE_UNIT=test-checks.scope
+scope_root
+start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+measurement_unit=$(holder_record_field measurement unit)
+short_wait
+place_self_in_scope "$SESSION_SLICE_NAME" "$SESSION_SCOPE_UNIT"
+rc=$(run_checks_admitted "$measurement_unit" -- "${MARK_RAN[@]}")
+check "a call that names the measurement it came from, from outside its scope, still gives up at the limit" \
+      "$rc:$(ran_marker):$(out_has "$MEASUREMENT_OWN_CALL_TEXT"):$(journal_has stale-admission):$(detail_fields behind_exclusive_s)" \
+      "75:not-run:1:1:"
+stop_holders
+
+# The measurement's own command calls checks with the variable lost: the call is
+# a descendant of the run's checks, and that is how it is known.
+scope_root
+# shellcheck disable=SC2016  # the words are the inner shell's, by design
+CALL_CHECKS_WITHOUT_ADMISSION=(bash -c 'CHECKS_TEST_MAX_WAIT_S=$3 timeout "$4" env -u CHECKS_ADMITTED "$1" -- true >"$2" 2>&1; printf "%s" "$?" >"$2.status"' \
+    _ "$CHECKS_COMMAND" "$T/inner-call.out" "$SHORT_MAX_WAIT_S" "$INNER_CALL_TIMEOUT_S")
+# inner_call_line_says PREFIX — prints 1 when a line of the inner call's output
+# that holds PREFIX also holds MEASUREMENT_OWN_CALL_TEXT, else 0.
+inner_call_line_says() {
+    local matching_lines
+    matching_lines=$(grep -F -- "$1" "$T/inner-call.out" 2>/dev/null)
+    if grep -qF -- "$MEASUREMENT_OWN_CALL_TEXT" <<<"$matching_lines"; then
+        printf 1
+    else
+        printf 0
+    fi
+}
+rm -f "$T/inner-call.out" "$T/inner-call.out.status"
+rc=$(run_checks --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB" -- "${CALL_CHECKS_WITHOUT_ADMISSION[@]}")
+check "a call made from inside a measurement, its CHECKS_ADMITTED lost, still gives up at the limit, its wait and give-up lines saying why" \
+      "$rc:$(cat "$T/inner-call.out.status" 2>/dev/null):$(inner_call_line_says 'waiting: '):$(inner_call_line_says 'gave up after waiting')" \
+      "0:75:1:1"
+
+# Not only the head of the queue is told: a call behind it waits on the head,
+# and is told of the measurement all the same, in its line and in --status.
+scope_root
+start_run_until_ended measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+short_wait
+start_waiter head
+wait_for "$TRIGGER_TIMEOUT_S" waiter_has_reason head || cannot_run "the waiter head never queued"
+start_waiter second
+told_second=no
+wait_for "$TRIGGER_TIMEOUT_S" waiter_was_told second "$MEASUREMENT_WAIT_TEXT" && told_second=yes
+run_checks --status >/dev/null
+second_status_lines=$(grep -F -- "'second'" "$T/out")
+check "a call behind the head of the queue is told a measurement has the machine, in its line and in --status" \
+      "$told_second:$(grep -cF -- "$MEASUREMENT_WAIT_TEXT" <<<"$second_status_lines"):$(holder_alive second)" "yes:1:yes"
+end_run measurement
+stop_holders
+
+# A measurement whose checks is gone may have no end: nothing enforces its run
+# limit. The wait behind it is counted, and the call gives up at the limit.
+# killed_measurement_call — kills the holder measurement's checks, leaving its
+# run as it is, then makes a call bounded by INNER_CALL_TIMEOUT_S into $T/out;
+# prints the call's status.
+killed_measurement_call() {
+    kill -KILL "${HOLDER_PIDS[measurement]}"
+    wait "${HOLDER_PIDS[measurement]}" 2>/dev/null
+    unset "HOLDER_PIDS[measurement]"
+    timeout "$INNER_CALL_TIMEOUT_S" env -u CHECKS_ADMITTED "$CHECKS_COMMAND" -- "${MARK_RAN[@]}" >"$T/out" 2>&1
+    printf '%s' "$?"
+}
+scope_root
+export STUB_SCOPE_FAIL=1
+start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+short_wait
+rc=$(killed_measurement_call)
+check "behind a measurement run in place whose checks is gone, a call gives up at the limit, not told its wait is not counted" \
+      "$rc:$(ran_marker):$(out_has 'not counted'):$(detail_fields behind_exclusive_s)" "75:not-run:0:"
+run_checks --status >/dev/null
+check "--status says a measurement whose checks is gone holds the machine, and a wait behind it is counted" \
+      "$(out_has 'a measurement whose checks is gone holds the machine'):$(out_has "$MEASUREMENT_WAIT_TEXT")" "1:0"
+kill_in_place_groups "$ROOT"
+
 scope_root
 start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
 short_wait
-rc=$(run_checks -- "${MARK_RAN[@]}")
-check "no heavy run starts beside an exclusive one" \
-      "$rc:$(ran_marker):$(out_has "waiting: live run: exclusive 'measurement'")" "75:not-run:1"
+rc=$(killed_measurement_call)
+check "behind a measurement in a scope whose checks is gone, a call gives up at the limit" \
+      "$rc:$(ran_marker):$(out_has 'not counted')" "75:not-run:0"
+kill_stub_groups
+
+# CHECKS_ADMITTED in the form of a run in place, pid:<child>:<start>, from a
+# call that is no descendant of the child: stale, and yet it names the
+# measurement, so the call is known as made from inside it.
+scope_root
+export STUB_SCOPE_FAIL=1
+start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+in_place_admission="pid:$(holder_record_field measurement child_pid):$(holder_record_field measurement child_start)"
+short_wait
+rc=$(run_checks_admitted "$in_place_admission" -- "${MARK_RAN[@]}")
+check "a call whose CHECKS_ADMITTED names a measurement run in place, from outside it, still gives up at the limit" \
+      "$rc:$(ran_marker):$(out_has "$MEASUREMENT_OWN_CALL_TEXT"):$(journal_has stale-admission)" "75:not-run:1:1"
+stop_holders
+kill_in_place_groups "$ROOT"
+
+# A call stopped while it waits behind a measurement journals how long it was.
+scope_root
+start_run_until_ended measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+short_wait
+start_waiter stopped
+waited_behind_before_stop=$(wait_past_short_limit stopped)
+stop_holder stopped
+check "a call interrupted behind a measurement journals interrupted, with how long it waited behind one" \
+      "$waited_behind_before_stop:$(journal_field event):$(waited_behind_measurement_past_limit)" "past:interrupted:yes"
+end_run measurement
 stop_holders
 
 scope_root
@@ -4213,6 +4439,13 @@ check "--status says when a live run cannot be counted" \
 stop_holders
 
 scope_root
+start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+run_checks --status >/dev/null
+check "--status names a measurement that has the machine to itself" \
+      "$(out_has "budget: a measurement has the machine to itself, so nothing starts beside it (1 of $EXPECTED_SLOTS slots held)"):$(out_has 'cannot be counted')" "1:0"
+stop_holders
+
+scope_root
 plant_head heavy "$LARGEST_NEED_MIB" memory "$HEAD_WAITED_FOR_STATUS_S"
 own_start_time=$(pid_start_time "$$")
 plant_ticket "$OLD_ARRIVAL-$$" "$$" "$own_start_time" heavy
@@ -4417,7 +4650,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=295
+EXPECTED_ROWS=308
 
 # ==============================================================================
 section "the count this table is documented as running"

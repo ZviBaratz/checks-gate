@@ -132,13 +132,17 @@ runs_beside_count() {
 # admitted_how_text — prints, for the end event's detail, what the admission
 # did that one run at a time would not have: `beside=N` when N other runs
 # claimed a slot as this one was admitted or as it ended, whichever is more,
-# and `passed_head=1` when it started ahead of the head of the queue. Nothing
-# for a run that had the slice to itself and went in its turn (runs_beside_count).
+# `passed_head=1` when it started ahead of the head of the queue, and
+# `behind_exclusive_s=N` when part of its wait was behind an exclusive run
+# (waited_behind_exclusive_detail). Nothing for a run that had the slice to
+# itself, went in its turn and waited behind no measurement (runs_beside_count).
 admitted_how_text() {
-    local beside_count how_text=''
+    local beside_count how_text='' behind_exclusive_text
     beside_count=$(runs_beside_count)
     (( beside_count > 0 )) && how_text="beside=$beside_count"
     (( ${ADMITTED_PAST_HEAD:-0} )) && how_text+="${how_text:+ }passed_head=1"
+    behind_exclusive_text=$(waited_behind_exclusive_detail)
+    [[ -n $behind_exclusive_text ]] && how_text+="${how_text:+ }$behind_exclusive_text"
     printf '%s' "$how_text"
 }
 
@@ -305,7 +309,8 @@ run_in_place() {
 # sends SIGNAL to the run's process group, never checks' own; in a scope, the
 # scope is stopped), journals `interrupted` and removes the record, unless the
 # stop failed: the record then stays as the witness of a run still alive.
-# Waiting: removes the ticket and journals `interrupted`. Either way the timer
+# Waiting: removes the ticket and journals `interrupted`, with what it waited
+# behind an exclusive run in its detail. Either way the timer
 # is stopped first, and checks exits 128 + the signal. A second signal
 # meanwhile does not restart this. Once the run's end event is journaled, a
 # signal only removes the record and exits with the run's status: a run has
@@ -330,7 +335,8 @@ interrupt_call() {
     [[ -z ${CALL_TICKET-} ]] || ticket_remove "$CALL_TICKET"
     milliseconds_as_seconds waited_seconds "${WAITED_MS:-0}"
     journal_append interrupted "${CALL_JOURNAL_FIELDS[@]}" "waited_s=$waited_seconds" \
-        "reason=${WAIT_REASON_SHOWN-}" "exit=$interrupted_status"
+        "reason=${WAIT_REASON_SHOWN-}" "exit=$interrupted_status" \
+        "detail=$(waited_behind_exclusive_detail)"
     # After the line: a reader that sees a record go finds its end journaled.
     [[ -z ${CALL_RECORD-} ]] || record_remove "$CALL_RECORD"
     exit "$interrupted_status"

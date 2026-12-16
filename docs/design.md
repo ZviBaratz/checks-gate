@@ -121,6 +121,27 @@ with 7 calls waiting.
 - **An exclusive head is never passed.** It goes ahead of every heavy call so that nothing new
   starts while it waits.
 
+**A wait behind an exclusive run is not counted toward giving up.** Read from the journal of
+2026-12-01 to 2026-12-16 and from each scope's CPU time in the user manager's log:
+- **A measurement is quiet on purpose.** Of 102 exclusive runs, 42 ran past five minutes, and every
+  one of those used 1 to 13% of a core. The longest took 54 minutes and ended with 0. Low CPU does
+  not mark a stuck run, so nothing is admitted beside a quiet one: it would spoil each of the 42.
+- **The harm was the hour, not the run.** On three nights a measurement went ahead of 11 to 14
+  calls that were already waiting, some for close to the hour, and 29 of the 110 give-ups of those
+  days ended behind it. 23 of them had spent ten minutes or more of their hour there. 25 of the 29
+  callers called again within three hours, from the back of the queue.
+- **So the polls in which an exclusive run's `checks` is alive are left out of a waiter's hour,**
+  whatever it waits on then, and every waiter's line says so, not only the head's. That `checks`
+  enforces the run limit: once it is gone (a run in place, or a scope that could not be stopped),
+  nothing may end the run, and the wait is counted again. They stay in `waited_s`, and `detail` says how many seconds they were.
+  The measurement is untouched: it goes first, runs alone, and has the run limit.
+- **The cost:** behind a measurement that hangs, a waiter gets its 75 up to two hours later, at the
+  run limit. None of the 102 hung. Exclusive calls go first, so measurements queued one after
+  another add up, with no bound on the sum.
+- **A call made from inside the measurement is not behind it** ("Nested calls"): its hour runs.
+- **The wait line names it.** It used to say `nothing starts beside a run whose memory cannot be
+  counted`, which read as a fault of the gate.
+
 **A slot is a lock file, taken by the admitted call itself.** There are two, `slot.lock` and
 `slot-2.lock`, and a third lock, `admission.lock`, that makes admission one call at a time:
 - **Nothing holds a lock while waiting.** `flock -n` is tried only once all four conditions hold:
@@ -386,6 +407,13 @@ inner call would wait on its own run until it gave up.
   passes the proof in either form, naming its own shell, an ancestor, or a scope it started
   itself under a `checks-<n>-<n>.scope` name, and runs at once.
 - **`--exclusive` inside a heavy run is refused with 64:** it would measure the throttle.
+- **A call made from inside an exclusive run, without its admission, counts its whole wait.** It
+  queues as a fresh call, and the run waits for the call that waits for the run. A wait behind an
+  exclusive run is otherwise not counted, and this one would then last until the run limit. It is
+  known by a stale `CHECKS_ADMITTED` that names the run, or by the run's `checks` among its
+  ancestors. **Not covered:** a child the service manager started, or a process of the run's own
+  scope reparented away from its `checks` with the variable lost, which keep neither. No such call
+  was journaled in the 16 days read on 2026-12-16.
 - **`checks` never takes another gate's lock**, which its own ancestor might hold.
 
 ## Observability
@@ -450,7 +478,10 @@ inner call would wait on its own run until it gave up.
 - **A run limit of two hours.** Decided 2026-12-02, up from one: a full suite on the machine it
   was built for took 24 to 38 minutes on CI runners and runs slower at weight 20 on a busy machine. A per-call limit was
   rejected: a caller may not widen its own gate. The cost: a hung run holds its slot for two
-  hours, while its waiters give up after one.
+  hours, while its waiters give up after one; behind a hung exclusive run, they wait the two hours.
+- **A wait behind an exclusive run is not counted toward giving up.** Decided 2026-12-16, from the
+  counts in "Admission: a queue, then two slots". Not chosen: a call that fits starting beside a
+  quiet exclusive run, a limit on an exclusive run's length, and exclusive calls in order of arrival.
 - **A run starved of memory for ten minutes is stopped, with 122.** Decided 2026-12-12, for the
   reasons and from the measurements in "A starved run". The slice's limits stay as they were. The
   cost: a run that would have got through after more than ten starved minutes is stopped too.
