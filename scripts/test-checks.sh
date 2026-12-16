@@ -2475,10 +2475,38 @@ modelled_state() {
     set_full_avg60 "$3"
     starved_or_not
 }
+# What starved_detail prints for a run whose starved time never broke.
+readonly UNBROKEN_STARVED_FIELDS='starved_s=N starved_total_s=N starved_breaks=0'
 # starved_detail — prints the journal's last `detail`, the seconds in its
-# `starved_s` (at least one) as N.
+# `starved_s` (at least one) as N, and in its `starved_total_s` too when they are
+# the same, as they are for a run whose starved time never broke.
 starved_detail() {
-    journal_field detail | sed -E 's/starved_s=[1-9][0-9]*\.[0-9]{3}$/starved_s=N/'
+    journal_field detail |
+        sed -E 's/starved_s=([1-9][0-9]*\.[0-9]{3}) starved_total_s=\1 /starved_s=N starved_total_s=N /'
+}
+# set_starving_use — makes the modelled run read as starved: both limits reached
+# as on 2026-12-08, with that day's stall.
+set_starving_use() {
+    set_slice_limits "$EXPECTED_SLICE_MEMORY_HIGH_BYTES" "$EXPECTED_SLICE_MEMORY_MAX_BYTES" \
+                     "$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES" "$EXPECTED_SLICE_CPU_WEIGHT"
+    set_slice_use "$STARVED_CASE_MEMORY_BYTES" "$STARVED_CASE_SWAP_BYTES"
+    set_full_avg60 "$STARVED_CASE_FULL_AVG60"
+}
+# count_starving_polls COUNT — counts COUNT polls of the modelled run, starving.
+count_starving_polls() {
+    local poll_number
+    set_starving_use
+    for (( poll_number = 0; poll_number < $1; poll_number++ )); do
+        count_starved_poll "$MODELLED_SCOPE_DIR"
+    done
+}
+# starved_fields — prints what the end event's detail says of the modelled run's
+# starved time. Call it in a $(…) only: it loads timer.sh, which the rest of the
+# table does not call in this shell.
+starved_fields() {
+    # shellcheck source=SCRIPTDIR/../lib/timer.sh
+    source "$CHECKS_LIB_DIR/timer.sh" || cannot_run "loading timer.sh"
+    starved_time_text || printf 'starved_time_text failed'
 }
 # starved_run_root — scope_root, with the slice and the scope of every run in it
 # reading as on 2026-12-08, and a short limit on how long a run may starve.
@@ -2565,6 +2593,79 @@ stretches+=" $STARVED_MS/$LONGEST_STARVED_MS"
 check "starved polls add up, one that is not starts the count again, and the longest stretch is kept" \
       "$stretches" "600/600 0/600 200/600"
 
+# What the journal keeps of a count that broke: the total, the breaks and the
+# signs that were missing. Each sign in turn dips under its threshold by the
+# least step, and the run starves again after it.
+modelled_scope_root
+reset_starved_time
+count_starved_poll "$MODELLED_SCOPE_DIR"
+never_starved_fields=$(starved_fields)
+set_starving_use
+set_slice_use 0 0
+count_starved_poll "$MODELLED_SCOPE_DIR"
+before_starving_fields=$(starved_fields)
+check "a run that has not starved yet breaks nothing: no field in its detail" \
+      "$never_starved_fields:$before_starving_fields" ":"
+count_starving_polls 3
+unbroken_fields=$(starved_fields)
+set_slice_use "$(( LEAST_STARVED_MEMORY_BYTES - 1 ))" "$STARVED_CASE_SWAP_BYTES"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+fields_after_each_dip=$(starved_fields)
+count_starving_polls 1
+set_slice_use "$STARVED_CASE_MEMORY_BYTES" "$(( LEAST_STARVED_SWAP_BYTES - 1 ))"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+fields_after_each_dip+=" | $(starved_fields)"
+count_starving_polls 2
+set_full_avg60 "$MOST_HEALTHY_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+fields_after_each_dip+=" | $(starved_fields)"
+count_starving_polls 1
+check "starved without a break: the total is the longest stretch, and no break" \
+      "$unbroken_fields" "starved_s=0.600 starved_total_s=0.600 starved_breaks=0"
+check "each sign that dips breaks the count under its own name, and the total holds every stretch" \
+      "$fields_after_each_dip | $(starved_fields)" \
+      "starved_s=0.600 starved_total_s=0.600 starved_breaks=1 breaks_memory=1 | starved_s=0.600 starved_total_s=0.800 starved_breaks=2 breaks_memory=1 breaks_swap=1 | starved_s=0.600 starved_total_s=1.200 starved_breaks=3 breaks_memory=1 breaks_swap=1 breaks_stall=1 | starved_s=0.600 starved_total_s=1.400 starved_breaks=3 breaks_memory=1 breaks_swap=1 breaks_stall=1"
+
+# Only the first poll of a dip breaks the count: the polls after it find nothing
+# counted, whichever sign they miss.
+set_slice_use "$STARVED_CASE_MEMORY_BYTES" 0
+count_starved_poll "$MODELLED_SCOPE_DIR"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+set_full_avg60 "$HEALTHY_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+check "a dip of several polls is one break, under the sign its first poll missed" \
+      "$(starved_fields)" \
+      "starved_s=0.600 starved_total_s=1.400 starved_breaks=4 breaks_memory=1 breaks_swap=2 breaks_stall=1"
+
+reset_starved_time
+check "the next run starts with no starved time and no break" "$(starved_fields)" ""
+count_starving_polls 1
+set_slice_use 0 0
+set_full_avg60 "$HEALTHY_CASE_FULL_AVG60"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+check "a break in which every sign was missing is one break, counted under each" \
+      "$(starved_fields)" \
+      "starved_s=0.200 starved_total_s=0.200 starved_breaks=1 breaks_memory=1 breaks_swap=1 breaks_stall=1"
+
+# Doubt breaks the count as it always did, and is never called a dip.
+reset_starved_time
+for doubtful_file in "$ROOT/cgroup/$CONTAINED_SLICE_NAME"/memory.{current,high,swap.current,swap.max} \
+                     "$MODELLED_SCOPE_DIR/memory.pressure"; do
+    count_starving_polls 1
+    rm "$doubtful_file" || cannot_run "removing $doubtful_file"
+    count_starved_poll "$MODELLED_SCOPE_DIR"
+done
+check "a break because a file could not be read is counted as unread, under no sign" \
+      "$(starved_fields)" "starved_s=0.200 starved_total_s=1.000 starved_breaks=5 breaks_unread=5"
+reset_starved_time
+count_starving_polls 1
+rm "$ROOT/cgroup/$CONTAINED_SLICE_NAME/memory.current" "$MODELLED_SCOPE_DIR/memory.pressure" ||
+    cannot_run "removing two files of the model"
+set_slice_limits "$EXPECTED_SLICE_MEMORY_HIGH_BYTES" "$EXPECTED_SLICE_MEMORY_MAX_BYTES" max "$EXPECTED_SLICE_CPU_WEIGHT"
+count_starved_poll "$MODELLED_SCOPE_DIR"
+check "several files that could not be read at once, a limit of max among them, are one unread break" \
+      "$(starved_fields)" "starved_s=0.200 starved_total_s=0.200 starved_breaks=1 breaks_unread=1"
+
 scope_root
 # shellcheck disable=SC2153  # MAX_STARVED_MS is set by config.sh
 check "a run may starve for ten minutes in a row" "$MAX_STARVED_MS" "$EXPECTED_MAX_STARVED_MS"
@@ -2580,7 +2681,7 @@ check "its line on stderr says it starved of memory, where, and what to change" 
       "1:1:1:0"
 check "its end event's detail holds how long it starved and what was read" \
       "$(starved_detail)" \
-      "memory.current=$STARVED_CASE_MEMORY_BYTES memory.high=$EXPECTED_SLICE_MEMORY_HIGH_BYTES memory.swap.current=$STARVED_CASE_SWAP_BYTES memory.swap.max=$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES run_swap=$STARVED_CASE_RUN_SWAP_BYTES full_avg60=$STARVED_CASE_FULL_AVG60 starved_s=N"
+      "memory.current=$STARVED_CASE_MEMORY_BYTES memory.high=$EXPECTED_SLICE_MEMORY_HIGH_BYTES memory.swap.current=$STARVED_CASE_SWAP_BYTES memory.swap.max=$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES run_swap=$STARVED_CASE_RUN_SWAP_BYTES full_avg60=$STARVED_CASE_FULL_AVG60 $UNBROKEN_STARVED_FIELDS"
 
 # The same use, but hardly any of the swap is the run's own.
 starved_run_root
@@ -2613,14 +2714,14 @@ SET_TWO_LIMITS_THEN_SLEEP=(bash -c 'printf "%s\n" "$2" >"$1/memory.high"; printf
 rc=$(run_checks -- "${SET_TWO_LIMITS_THEN_SLEEP[@]}")
 check "a starved run on a slice with the wrong limits: its detail holds each limit once, as read at the stop" \
       "$rc:$(journal_field contained):$(starved_detail)" \
-      "122:limits-mismatch:memory.max=max cpu.weight=$UNLIMITED_CPU_WEIGHT memory.current=$STARVED_CASE_MEMORY_BYTES memory.high=$EXPECTED_SLICE_MEMORY_HIGH_BYTES memory.swap.current=$STARVED_CASE_SWAP_BYTES memory.swap.max=$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES run_swap=$STARVED_CASE_RUN_SWAP_BYTES full_avg60=$STARVED_CASE_FULL_AVG60 starved_s=N"
+      "122:limits-mismatch:memory.max=max cpu.weight=$UNLIMITED_CPU_WEIGHT memory.current=$STARVED_CASE_MEMORY_BYTES memory.high=$EXPECTED_SLICE_MEMORY_HIGH_BYTES memory.swap.current=$STARVED_CASE_SWAP_BYTES memory.swap.max=$EXPECTED_SLICE_MEMORY_SWAP_MAX_BYTES run_swap=$STARVED_CASE_RUN_SWAP_BYTES full_avg60=$STARVED_CASE_FULL_AVG60 $UNBROKEN_STARVED_FIELDS"
 
 # The record stays as the witness of a run still alive, as at the run limit.
 starved_run_root
 export STUB_STOP_FAIL=1
 rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
 check "a starved run that cannot be stopped: exit 122, its record stays, and its detail still says how long" \
-      "$rc:$(run_record_count):$(journal_has starved):$(starved_detail | grep -o 'starved_s=.*')" "122:1:1:starved_s=N"
+      "$rc:$(run_record_count):$(journal_has starved):$(starved_detail | grep -o 'starved_s=.*')" "122:1:1:$UNBROKEN_STARVED_FIELDS"
 unset STUB_STOP_FAIL
 # A run that was not stopped as starved has ended by now, which is the row's to
 # report: systemctl's "not loaded" is no fault of the table.
@@ -2657,21 +2758,38 @@ starved_run_root
 export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
 rc=$(run_checks -- sleep "$OUTLASTS_STARVED_LIMIT_S")
 check "a run that starved for less than the limit ends as itself, its longest stretch in the detail" \
-      "$rc:$(journal_has ended):$(starved_detail)" "0:1:starved_s=N"
+      "$rc:$(journal_has ended):$(starved_detail)" "0:1:$UNBROKEN_STARVED_FIELDS"
+
+# The command lets go of the slice's memory for a while, as a build between two
+# compilers does, then takes it back. The file is replaced, never truncated, so
+# that no poll reads it empty.
+starved_run_root
+export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
+# shellcheck disable=SC2016  # expanded by the command's own bash
+STARVE_DIP_STARVE=(bash -c 'sleep "$3"; echo 0 >"$1.new"; mv "$1.new" "$1"; sleep "$3"
+                            echo "$2" >"$1.new"; mv "$1.new" "$1"; sleep "$3"'
+                   _ "$ROOT/cgroup/$CONTAINED_SLICE_NAME/memory.current" "$STARVED_CASE_MEMORY_BYTES"
+                   "$OUTLASTS_STARVED_LIMIT_S")
+rc=$(run_checks -- "${STARVE_DIP_STARVE[@]}")
+broken_run_detail=$(journal_field detail)
+longest_then_total=$(sed -E 's/^starved_s=([0-9]+)\.([0-9]{3}) starved_total_s=([0-9]+)\.([0-9]{3}) .*/\1\2 \3\4/' <<<"$broken_run_detail")
+check "a run that starves, dips and starves again ends as itself, its total above its longest stretch, the break named" \
+      "$rc:$(journal_has ended):$(awk '{ print ($2 > $1 && $1 > 0) }' <<<"$longest_then_total"):${broken_run_detail#*starved_total_s=* }" \
+      "0:1:1:starved_breaks=1 breaks_memory=1"
 
 starved_run_root
 export CHECKS_TEST_MAX_STARVED_S=$WIDE_STARVED_LIMIT_S
 export CHECKS_TEST_MAX_RUN_S=$OUTLASTS_STARVED_LIMIT_S
 rc=$(run_checks -- sleep "$LONG_SLEEP_S")
 check "the run limit still stops a run that starved for less: exit 124, its longest stretch in the detail" \
-      "$rc:$(journal_has run-limit):$(journal_has starved):$(starved_detail)" "124:1:0:starved_s=N"
+      "$rc:$(journal_has run-limit):$(journal_has starved):$(starved_detail)" "124:1:0:$UNBROKEN_STARVED_FIELDS"
 
 starved_run_root
 export CHECKS_TEST_POLL_S=$POLL_PAST_BOTH_LIMITS_S
 export CHECKS_TEST_MAX_RUN_S=$ROW_STARVED_LIMIT_S
 rc=$(run_checks -- sleep "$UNSTOPPED_STARVED_RUN_S")
 check "a poll that finds a run past both limits at once ends it at the run limit: exit 124, not 122" \
-      "$rc:$(journal_has run-limit):$(journal_has starved):$(starved_detail)" "124:1:0:starved_s=N"
+      "$rc:$(journal_has run-limit):$(journal_has starved):$(starved_detail)" "124:1:0:$UNBROKEN_STARVED_FIELDS"
 
 # How 2026-12-08's two runs ended: someone stopped them.
 starved_run_root
@@ -2685,7 +2803,7 @@ sleep "$OUTLASTS_STARVED_LIMIT_S"
 kill -TERM "$background_checks_pid"
 wait "$background_checks_pid"
 check "a starving run stopped by hand: exit 143, journaled interrupted, its longest stretch in the detail" \
-      "$?:$(journal_has interrupted):$(starved_detail)" "143:1:starved_s=N"
+      "$?:$(journal_has interrupted):$(starved_detail)" "143:1:$UNBROKEN_STARVED_FIELDS"
 
 # One poll outlasts the command and both limits, so the poll in which the
 # command ends is also the one that crosses them.
@@ -4238,6 +4356,8 @@ rm -f "${RUNS_DIR:?}/${OTHER_RECORD_NAME:?}"
 count_starved_poll "$MODELLED_SCOPE_DIR" "$RUNS_DIR/$OWN_RECORD_NAME"
 check "time that counted before a later run stalled is held while it does, and goes on after" \
       "$due_while_spared:$STARVED_MS/$STARVED_DUE_MS" "$MODELLED_POLL_MS:$(( 3 * MODELLED_POLL_MS ))/$TWO_MODELLED_POLLS_MS"
+check "time held while a later run stalls is in the total, and is no break" \
+      "$(starved_fields)" "starved_s=30.000 starved_total_s=30.000 starved_breaks=0"
 
 # A poll that is not starved ends the stretch: what counted towards the stop
 # starts from nothing, as the stretch does.
@@ -4650,7 +4770,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=308
+EXPECTED_ROWS=318
 
 # ==============================================================================
 section "the count this table is documented as running"
