@@ -44,7 +44,11 @@
 # records.sh. Sets STARVED_MS, how long the run has
 # starved without a break; STARVED_DUE_MS, how much of that counts towards
 # stopping it; LONGEST_STARVED_MS, its longest starved stretch; and the
-# STARVED_* readings of the last poll.
+# STARVED_* readings of the last poll. For the journal alone, and deciding
+# nothing: STARVED_TOTAL_MS, all the time the run has starved;
+# STARVED_BREAK_COUNT, how often that time was broken; and
+# STARVED_BREAKS_BY_SIGN, how often each sign was missing from a poll that broke
+# it.
 
 readonly MEMORY_PRESSURE_FILE=memory.pressure
 readonly WHOLE_PERCENT=100
@@ -53,6 +57,16 @@ readonly HUNDREDTHS_PER_PERCENT=100
 # not one that timeout, xargs, env or the shell gives a meaning of its own.
 # shellcheck disable=SC2034  # read by contained.sh
 readonly STARVED_STATUS=122
+# What a poll that is not starved can lack: one of the three signs, or a file
+# that says whether one holds. In the order the journal names them.
+readonly STARVED_SIGN_MEMORY=memory
+readonly STARVED_SIGN_SWAP=swap
+readonly STARVED_SIGN_STALL=stall
+readonly STARVED_SIGN_UNREAD=unread
+readonly -a STARVED_SIGNS=("$STARVED_SIGN_MEMORY" "$STARVED_SIGN_SWAP" "$STARVED_SIGN_STALL" "$STARVED_SIGN_UNREAD")
+# Keyed by STARVED_SIGNS. Declared here, as a name first used as `name[key]`
+# would be an array indexed by number.
+declare -A STARVED_MISSED_SIGNS=() STARVED_BREAKS_BY_SIGN=()
 
 # read_byte_count VARIABLE FILE — sets VARIABLE to the whole number FILE's first
 # line holds. Returns 1, printing nothing, when FILE cannot be read or holds
@@ -113,6 +127,20 @@ read_other_runs_swap_bytes() {
     printf -v "$swap_variable_name" '%s' "$other_runs_swap_bytes"
 }
 
+# note_missed_slice_sign SIGN USED_VARIABLE USED_FILE LIMIT_VARIABLE LIMIT_FILE —
+# reads the slice's USED_FILE and LIMIT_FILE into the two variables, and marks in
+# STARVED_MISSED_SIGNS SIGN when the first is not at the limit the second holds,
+# or STARVED_SIGN_UNREAD when either cannot be read.
+note_missed_slice_sign() {
+    local sign=$1 used_variable_name=$2 limit_variable_name=$4
+    if ! read_byte_count "$used_variable_name" "$SLICE_CGROUP_DIR/$3" ||
+       ! read_byte_count "$limit_variable_name" "$SLICE_CGROUP_DIR/$5"; then
+        STARVED_MISSED_SIGNS[$STARVED_SIGN_UNREAD]=1
+    elif ! is_at_limit "${!used_variable_name}" "${!limit_variable_name}"; then
+        STARVED_MISSED_SIGNS[$sign]=1
+    fi
+}
+
 # run_is_starved SCOPE_DIR — succeeds when the heavy run in SCOPE_DIR is starved
 # of memory now, by the three signs above, with the readings that say so in
 # STARVED_MEMORY_BYTES, STARVED_MEMORY_LIMIT_BYTES, STARVED_SWAP_BYTES,
@@ -120,24 +148,42 @@ read_other_runs_swap_bytes() {
 # how much of that swap is the run's own, and in STARVED_OTHER_RUNS_SWAP_BYTES
 # how much the other live runs hold (read_other_runs_swap_bytes), each empty
 # when it cannot be read: they are told to the caller, and decide nothing.
-# Prints nothing.
+# Otherwise fails, with each of STARVED_SIGNS that was missing a key of
+# STARVED_MISSED_SIGNS: all three are read at every poll, so that a poll which
+# missed two names both. Prints nothing.
 run_is_starved() {
     local scope_dir=$1
-    read_byte_count STARVED_MEMORY_BYTES "$SLICE_CGROUP_DIR/memory.current" || return 1
-    read_byte_count STARVED_MEMORY_LIMIT_BYTES "$SLICE_CGROUP_DIR/memory.high" || return 1
-    is_at_limit "$STARVED_MEMORY_BYTES" "$STARVED_MEMORY_LIMIT_BYTES" || return 1
-    read_byte_count STARVED_SWAP_BYTES "$SLICE_CGROUP_DIR/memory.swap.current" || return 1
-    read_byte_count STARVED_SWAP_LIMIT_BYTES "$SLICE_CGROUP_DIR/memory.swap.max" || return 1
-    is_at_limit "$STARVED_SWAP_BYTES" "$STARVED_SWAP_LIMIT_BYTES" || return 1
-    read_full_stall "$scope_dir" || return 1
+    STARVED_MISSED_SIGNS=()
+    note_missed_slice_sign "$STARVED_SIGN_MEMORY" STARVED_MEMORY_BYTES memory.current \
+        STARVED_MEMORY_LIMIT_BYTES memory.high
+    note_missed_slice_sign "$STARVED_SIGN_SWAP" STARVED_SWAP_BYTES memory.swap.current \
+        STARVED_SWAP_LIMIT_BYTES memory.swap.max
+    if ! read_full_stall "$scope_dir"; then
+        STARVED_MISSED_SIGNS[$STARVED_SIGN_UNREAD]=1
+    elif (( STARVED_FULL_AVG60_HUNDREDTHS < STARVED_MIN_FULL_PRESSURE_PERCENT * HUNDREDTHS_PER_PERCENT )); then
+        STARVED_MISSED_SIGNS[$STARVED_SIGN_STALL]=1
+    fi
+    (( ${#STARVED_MISSED_SIGNS[@]} == 0 )) || return 1
     read_byte_count STARVED_OWN_SWAP_BYTES "$scope_dir/memory.swap.current" || STARVED_OWN_SWAP_BYTES=''
     read_other_runs_swap_bytes STARVED_OTHER_RUNS_SWAP_BYTES "$scope_dir"
-    (( STARVED_FULL_AVG60_HUNDREDTHS >= STARVED_MIN_FULL_PRESSURE_PERCENT * HUNDREDTHS_PER_PERCENT ))
+    return 0
 }
 
 # reset_starved_time — starts the count for a new run.
 reset_starved_time() {
     STARVED_MS=0 STARVED_DUE_MS=0 LONGEST_STARVED_MS=0
+    STARVED_TOTAL_MS=0 STARVED_BREAK_COUNT=0 STARVED_BREAKS_BY_SIGN=()
+}
+
+# count_starved_break — counts the poll that just found the run not starved, after
+# one that did, as a break of its starved time: once in STARVED_BREAK_COUNT, and
+# once in STARVED_BREAKS_BY_SIGN for each sign it missed (STARVED_MISSED_SIGNS).
+count_starved_break() {
+    local missed_sign
+    STARVED_BREAK_COUNT=$(( STARVED_BREAK_COUNT + 1 ))
+    for missed_sign in "${!STARVED_MISSED_SIGNS[@]}"; do
+        STARVED_BREAKS_BY_SIGN[$missed_sign]=$(( ${STARVED_BREAKS_BY_SIGN[$missed_sign]:-0} + 1 ))
+    done
 }
 
 # run_was_admitted_later STARTED_AT NAME OTHER_STARTED_AT OTHER_NAME — succeeds
@@ -184,18 +230,21 @@ later_run_is_stalled() {
 }
 
 # count_starved_poll SCOPE_DIR [RECORD] — counts the poll that just ended
-# (POLL_ELAPSED_MS): adds it to STARVED_MS when the run in SCOPE_DIR is starved,
-# else sets STARVED_MS back to 0. Keeps the longest stretch in
+# (POLL_ELAPSED_MS): adds it to STARVED_MS and STARVED_TOTAL_MS when the run in
+# SCOPE_DIR is starved, else sets STARVED_MS back to 0, which is a break when it
+# held anything (count_starved_break). Keeps the longest stretch in
 # LONGEST_STARVED_MS. STARVED_DUE_MS, what the run is stopped on, goes back to
 # 0 with STARVED_MS, and grows with it only in a poll in which no run admitted
 # after RECORD's is stalled too (later_run_is_stalled): in one where such a run
 # is, it stays as it was.
 count_starved_poll() {
     if ! run_is_starved "$1"; then
+        (( STARVED_MS > 0 )) && count_starved_break
         STARVED_MS=0 STARVED_DUE_MS=0
         return 0
     fi
     STARVED_MS=$(( STARVED_MS + POLL_ELAPSED_MS ))
+    STARVED_TOTAL_MS=$(( STARVED_TOTAL_MS + POLL_ELAPSED_MS ))
     if (( STARVED_MS > LONGEST_STARVED_MS )); then
         LONGEST_STARVED_MS=$STARVED_MS
     fi
@@ -203,14 +252,28 @@ count_starved_poll() {
     STARVED_DUE_MS=$(( STARVED_DUE_MS + POLL_ELAPSED_MS ))
 }
 
-# longest_starved_text — prints `starved_s=N`, the run's longest starved stretch
-# in seconds, for its end event's detail; nothing when it never starved. It is
-# what MAX_STARVED_S is to be tuned from.
-longest_starved_text() {
-    local starved_seconds
+# starved_time_text — prints, for the end event's detail, how long the run
+# starved and what broke that time; nothing when it never starved:
+#   starved_s=N         its longest starved stretch, in seconds: what
+#                       MAX_STARVED_S is to be tuned from;
+#   starved_total_s=N   every starved stretch together;
+#   starved_breaks=N    how often a stretch ended while the run went on;
+#   breaks_SIGN=N       for each of STARVED_SIGNS that was missing from a poll
+#                       that broke one, how many it was missing from. A poll that
+#                       missed two counts under both, so these can add up to more
+#                       than starved_breaks.
+starved_time_text() {
+    local longest_seconds total_seconds sign sign_break_count
     (( LONGEST_STARVED_MS > 0 )) || return 0
-    milliseconds_as_seconds starved_seconds "$LONGEST_STARVED_MS"
-    printf 'starved_s=%s' "$starved_seconds"
+    milliseconds_as_seconds longest_seconds "$LONGEST_STARVED_MS"
+    milliseconds_as_seconds total_seconds "$STARVED_TOTAL_MS"
+    printf 'starved_s=%s starved_total_s=%s starved_breaks=%s' \
+        "$longest_seconds" "$total_seconds" "$STARVED_BREAK_COUNT"
+    for sign in "${STARVED_SIGNS[@]}"; do
+        sign_break_count=${STARVED_BREAKS_BY_SIGN[$sign]:-0}
+        (( sign_break_count > 0 )) && printf ' breaks_%s=%s' "$sign" "$sign_break_count"
+    done
+    return 0
 }
 
 # starved_readings_text — prints the last starved poll's readings, for the

@@ -410,7 +410,7 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
 | `run_s` | seconds run, counted poll by poll |
 | `peak_mib` | the scope's `memory.peak`, page cache included; empty when unknown |
 | `leftovers` | how many processes were stopped after the command returned |
-| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did; `beside=N`, how many other runs were live when it started or when it ended, whichever is more, when any were; `passed_head=1` when it started ahead of the head of the queue; `behind_exclusive_s=N`, the seconds of its wait spent while an exclusive run was live and its `checks` alive, on a `gave-up` or `interrupted` line too, when there were any; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB. The path is last, as it may hold spaces |
+| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did, with `starved_total_s=N`, all the seconds it starved, and `starved_breaks=N`, how often that time was broken while the run went on; after a break, for each of `breaks_memory=N`, `breaks_swap=N` and `breaks_stall=N` that is not 0, how many breaks found the slice under its memory limit, under its swap limit, or the run hardly stalled (one break can count under several), and `breaks_unread=N` when a file could not be read, or a limit of the slice was `max`; `beside=N`, how many other runs were live when it started or when it ended, whichever is more, when any were; `passed_head=1` when it started ahead of the head of the queue; `behind_exclusive_s=N`, the seconds of its wait spent while an exclusive run was live and its `checks` alive, on a `gave-up` or `interrupted` line too, when there were any; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB. The path is last, as it may hold spaces |
 | `repository` | the repository the call ran in, so that worktrees of one repository count as one. In a git checkout, or a linked worktree of one: its origin's `owner/name`, the last two segments of the origin's path, with the host and any user or token left out. When the origin names none, or there is no origin: the main checkout's full path; for a submodule, or a repository made with `git init --separate-git-dir`, the path of its git directory. Anywhere else: the working directory's full path. A path starts with `/` and an `owner/name` never does. Lines written before this column was added end at `detail` |
 
 - **Events:** `started`, `ended`, `gave-up`, `interrupted`, `nested`, `stale-admission`,
@@ -879,7 +879,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (308 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (320 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 
