@@ -16,6 +16,13 @@
 
 # Guarded as config.sh's constants are, so a second source does not fail.
 if [[ $(declare -p SUBCOMMAND_PATTERN 2>/dev/null) != 'declare -r'* ]]; then
+    # What a `checks:` line of a stop says, and no other may: a caller tells a
+    # stop of the gate from the command's own status by these phrases
+    # (skills/checks/SKILL.md, held to this list by scripts/test-skill.sh). In
+    # lower case; label_without_stop_phrases keeps them out of labels.
+    readonly -a STOP_PHRASES=('not run' 'stopped at the run limit' 'stopped: starved' 'killed')
+    # How much of a one-word phrase stands after the hyphen: `kill-ed`.
+    readonly ONE_WORD_PHRASE_ENDING_LENGTH=2
     # A second word kept in the label as a subcommand: `npm run`, `make test`.
     # No digit, since a token or a generated password nearly always holds one,
     # and no colon, since `user:password` does.
@@ -81,6 +88,36 @@ trap command test mkdir rm sleep : true echo exit "
     readonly SHELL_SETUP_COMMANDS_THAT_RUN_CODE=' source . command trap '
     readonly SHELL_RESERVED_WORDS=' if then elif else fi for while until do done case esac in select function time coproc '
 fi
+
+# label_without_stop_phrases VARIABLE LABEL — sets VARIABLE to LABEL as the gate
+# shows it: on one line, each control character a space, and with every phrase
+# of STOP_PHRASES in it, in any letter case, broken by a hyphen: `not-run`,
+# `kill-ed`. The hyphen takes the place of the phrase's first space, or stands
+# before the end of a phrase of one word. A label is free text, and a line
+# quotes the labels of other calls too, so a phrase left in one would make a
+# line that only waits read as a stop.
+label_without_stop_phrases() {
+    # Bytes, so that a letter's lower case is as long as the letter.
+    local LC_ALL=C
+    local variable_name=$1 label_text=${2//[[:cntrl:]]/ }
+    local phrase text_before_phrase words_before_break break_start break_end
+    for phrase in "${STOP_PHRASES[@]}"; do
+        while [[ ${label_text,,} == *"$phrase"* ]]; do
+            text_before_phrase=${label_text,,}
+            text_before_phrase=${text_before_phrase%%"$phrase"*}
+            if [[ $phrase == *' '* ]]; then
+                words_before_break=${phrase%% *}
+                break_start=$(( ${#text_before_phrase} + ${#words_before_break} ))
+                break_end=$(( break_start + 1 ))
+            else
+                break_start=$(( ${#text_before_phrase} + ${#phrase} - ONE_WORD_PHRASE_ENDING_LENGTH ))
+                break_end=$break_start
+            fi
+            label_text="${label_text:0:break_start}-${label_text:break_end}"
+        done
+    done
+    printf -v "$variable_name" '%s' "$label_text"
+}
 
 # path_basename VARIABLE PATH — sets VARIABLE to PATH's last component, with
 # any trailing slashes dropped first (`tests/` is `tests`; `/` stays `/`).
@@ -330,7 +367,8 @@ find_labelled_words() {
 # SUBCOMMAND_PATTERN. The need is not looked up by that third word (needs.sh).
 # A first word that is neither a file nor made as a program's name or path is
 # (PROGRAM_WORD_PATTERN) is an assignment, a URL or a whole command line, and is
-# not shown. A caller with --label text passes that through unchanged instead. Returns 0.
+# not shown. A caller's --label text is taken instead. Either goes through
+# label_without_stop_phrases before it is shown or written. Returns 0.
 command_label() {
     # So that a-z in a pattern is those 26 letters, in every locale.
     local LC_ALL=C

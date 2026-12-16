@@ -21,7 +21,7 @@ checks -- pytest -q > test.log 2>&1; echo "status $?"
 | Option | Use |
 |---|---|
 | `--needs-mib N` | the memory the command needs, in MiB: see "Size the claim". At most 8192 |
-| `--label TEXT` | the name shown in the queue and the journal. Give one to a script with a vague name, and to a `bash -c` string: `checks -- a && b` gates `a` alone |
+| `--label TEXT` | the name shown in the queue and the journal. Give one to a script with a vague name, and to a `bash -c` string: `checks -- a && b` gates `a` alone. A phrase of a stop ("What came back") gets a hyphen in it: look for the label as the `checks:` lines show it |
 | `--exclusive` | a measurement, with the machine to itself: see "Measure" |
 | `--status` | what runs, what waits and why, and the memory available. Changes nothing. Exits 2 when the runtime, queue or runs directory cannot be read |
 | `-h`, `--help` | the usage |

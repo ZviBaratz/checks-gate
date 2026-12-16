@@ -456,6 +456,12 @@ inner call would wait on its own run until it gave up.
   One project's typecheck, lint and build all read `npm run` before, so a tile could not tell them
   apart. The name passes the subcommand's rule, and the need is not looked up by it: what a script
   needs is the project's, and no seed row names one.
+- **A stop's words never stand in a label.** Callers read a stop of the gate from four phrases on a
+  `checks:` line, and a waiting line quotes other calls' labels: two runs that had only waited were read
+  as stopped on 2026-12-16, because a label held `killed`. Rather than have every reader judge where in a
+  line the phrase stands (the line of a call that gave up says `not run` last, after the labels it
+  quotes), the gate breaks the phrase with a hyphen once, where the call's label is settled. It does not
+  refuse the label: a name is no reason to lose a run. Decided 2026-12-16.
 - **The gate's files are the interface for other programs,** as a documented format with a version
   ([guide](guide.md#reading-the-gates-state)). `waits_on` says in one word what `reason` says in a
   sentence, so no program takes the sentence apart.

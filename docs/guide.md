@@ -117,7 +117,7 @@ checks --status
 | Option | Meaning |
 |---|---|
 | `--needs-mib N` | the memory the command needs, in whole MiB, at most 8192. Default: the needs table, else 1536 |
-| `--label TEXT` | what the journal, the queue and `--status` call the run. It may not be empty |
+| `--label TEXT` | what the journal, the queue and `--status` call the run. It may not be empty, and [a stop's words in it get a hyphen](#the-label) |
 | `--exclusive` | run alone and unthrottled, for a measurement |
 | `--status` | print the gate's state and exit. It takes no other option and no command |
 | `--` | ends the options. The next word is the command, even one that starts with `-` |
@@ -178,6 +178,12 @@ checks --status
   - **What is left:** a secret of at most 20 lower-case letters, `_` and `-`, given as a program's
     very first argument, reads as a subcommand, and given as the script `npm run` or the like starts,
     as that script's name.
+- **A label never says what a stop says.** A caller tells a stop of the gate from its command's own
+  status by the words `not run`, `stopped at the run limit`, `stopped: starved` and `killed` on a
+  `checks:` line, and a waiting line quotes the labels of other calls. So in a label such words, in any
+  letter case, get a hyphen: `--label 'mutant killed-never'` is `mutant kill-ed-never`, and `not run` is
+  `not-run`. A newline, a tab or another control character becomes a space. The journal, the queue and
+  `--status` have the label in the same form.
 - **The scope is described as `checks: <label>`** for the same reason. Without
   `--description=`, systemd would write the whole command line into the user journal.
 
@@ -934,11 +940,12 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-skill.sh`** (67 rows, hermetic) is the table for the skill an agent reads,
+**`scripts/test-skill.sh`** (87 rows, hermetic) is the table for the skill an agent reads,
 [skills/checks/SKILL.md](../skills/checks/SKILL.md). Every option and exit status the skill names is one the code has, and
 every one the code has for a caller is in the skill's tables. Each statement of a limit has a row of its own, in words the
 skill uses once, and holds its constant's value; a duration or an amount of memory with no row fails. Each message of the gate
-the skill quotes is in the code, and each journal column it names is in its place. Each rule is also run on copies of the
+the skill quotes is in the code, and each journal column it names is in its place. The phrases it reads a stop of the gate
+from are said by the code's stops alone, and are the ones the code keeps out of labels. Each rule is also run on copies of the
 skill and of the code with one thing changed, where it must fail. It compares names and numbers, never the advice beside them.
 
 **`scripts/test-checks-format.sh`** (125 rows, hermetic) is the table for
