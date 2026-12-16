@@ -67,9 +67,11 @@ Lines that are not failures:
 - **A call that fits may pass a first call that cannot start,** and may pass it for ten minutes. After that, everyone waits
   behind it. A first call that is exclusive is never passed: nothing starts from when it queues until it has ended.
 - **A wait is normal.** The `waiting:` lines and `checks --status` say on what. Meanwhile do what does not need the result.
-  No option waits longer than the hour. Only `--exclusive` goes ahead, and it is for measurements.
+  No option waits longer than the hour, not counting time behind a measurement. Only `--exclusive` goes ahead, and it
+  is for measurements.
 - **Behind a measurement a call keeps its place.** While an `--exclusive` run is live nothing starts, and the line says
-  `a measurement has the machine to itself`. What a call waits then is not counted toward giving up.
+  `a measurement has the machine to itself`. What a call waits then is not counted toward giving up, up to the two-hour
+  run limit for each measurement.
 - **One call for each piece of work.** A sweep of many runs is one `checks` call a run, never one around the whole sweep.
 - **A hold or a window** blocks every call: a person or a workflow has the machine. Wait, or report it. If your own workflow
   set it, your calls wait on it too, until it is removed.

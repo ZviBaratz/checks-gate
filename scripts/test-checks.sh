@@ -3620,14 +3620,31 @@ waited_behind_measurement_past_limit() {
         printf 'no:%s' "$behind_field"
     fi
 }
-# end_waiter NAME — waits for the waiter's checks, forgets it and returns its
-# status.
+# What end_waiter returns for a waiter that has not ended within
+# TRIGGER_TIMEOUT_S, as timeout(1) would: no row expects it.
+readonly WAITER_NEVER_ENDED_STATUS=124
+# waiter_has_ended NAME — succeeds once the waiter's checks has ended.
+waiter_has_ended() {
+    ! kill -0 "${HOLDER_PIDS[$1]}" 2>/dev/null
+}
+# end_waiter NAME — waits up to TRIGGER_TIMEOUT_S for the waiter's checks,
+# forgets it and returns its status; one that has not ended by then is stopped,
+# and WAITER_NEVER_ENDED_STATUS returned, so that a wait with no end fails its
+# row instead of hanging the table.
 end_waiter() {
     local waiter_status
+    if ! wait_for "$TRIGGER_TIMEOUT_S" waiter_has_ended "$1"; then
+        stop_holder "$1"
+        return "$WAITER_NEVER_ENDED_STATUS"
+    fi
     wait "${HOLDER_PIDS[$1]}"
     waiter_status=$?
     unset "HOLDER_PIDS[$1]"
     return "$waiter_status"
+}
+# waiter_was_told NAME TEXT — succeeds once the waiter's output holds TEXT.
+waiter_was_told() {
+    grep -qF -- "$2" "$T/holder-$1.out"
 }
 
 scope_root
@@ -3652,6 +3669,8 @@ hold_machine
 short_wait
 start_waiter held
 waited_behind_hold=$(wait_past_short_limit held)
+check "a call behind a hold and a measurement is told of the measurement, which is not counted" \
+      "$(waiter_out_has held "$MEASUREMENT_WAIT_TEXT")" "1"
 end_run measurement
 end_waiter held
 held_status=$?
@@ -3716,6 +3735,81 @@ rc=$(run_checks --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB" -- "${CALL_CHE
 check "a call made from inside a measurement, its CHECKS_ADMITTED lost, still gives up at the limit, its wait and give-up lines saying why" \
       "$rc:$(cat "$T/inner-call.out.status" 2>/dev/null):$(inner_call_line_says 'waiting: '):$(inner_call_line_says 'gave up after waiting')" \
       "0:75:1:1"
+
+# Not only the head of the queue is told: a call behind it waits on the head,
+# and is told of the measurement all the same, in its line and in --status.
+scope_root
+start_run_until_ended measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+short_wait
+start_waiter head
+wait_for "$TRIGGER_TIMEOUT_S" waiter_has_reason head || cannot_run "the waiter head never queued"
+start_waiter second
+told_second=no
+wait_for "$TRIGGER_TIMEOUT_S" waiter_was_told second "$MEASUREMENT_WAIT_TEXT" && told_second=yes
+run_checks --status >/dev/null
+second_status_lines=$(grep -F -- "'second'" "$T/out")
+check "a call behind the head of the queue is told a measurement has the machine, in its line and in --status" \
+      "$told_second:$(grep -cF -- "$MEASUREMENT_WAIT_TEXT" <<<"$second_status_lines"):$(holder_alive second)" "yes:1:yes"
+end_run measurement
+stop_holders
+
+# A measurement whose checks is gone may have no end: nothing enforces its run
+# limit. The wait behind it is counted, and the call gives up at the limit.
+# killed_measurement_call — kills the holder measurement's checks, leaving its
+# run as it is, then makes a call bounded by INNER_CALL_TIMEOUT_S into $T/out;
+# prints the call's status.
+killed_measurement_call() {
+    kill -KILL "${HOLDER_PIDS[measurement]}"
+    wait "${HOLDER_PIDS[measurement]}" 2>/dev/null
+    unset "HOLDER_PIDS[measurement]"
+    timeout "$INNER_CALL_TIMEOUT_S" env -u CHECKS_ADMITTED "$CHECKS_COMMAND" -- "${MARK_RAN[@]}" >"$T/out" 2>&1
+    printf '%s' "$?"
+}
+scope_root
+export STUB_SCOPE_FAIL=1
+start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+short_wait
+rc=$(killed_measurement_call)
+check "behind a measurement run in place whose checks is gone, a call gives up at the limit, not told its wait is not counted" \
+      "$rc:$(ran_marker):$(out_has 'not counted'):$(detail_fields behind_exclusive_s)" "75:not-run:0:"
+run_checks --status >/dev/null
+check "--status says a measurement whose checks is gone holds the machine, and a wait behind it is counted" \
+      "$(out_has 'a measurement whose checks is gone holds the machine'):$(out_has "$MEASUREMENT_WAIT_TEXT")" "1:0"
+kill_in_place_groups "$ROOT"
+
+scope_root
+start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+short_wait
+rc=$(killed_measurement_call)
+check "behind a measurement in a scope whose checks is gone, a call gives up at the limit" \
+      "$rc:$(ran_marker):$(out_has 'not counted')" "75:not-run:0"
+kill_stub_groups
+
+# CHECKS_ADMITTED in the form of a run in place, pid:<child>:<start>, from a
+# call that is no descendant of the child: stale, and yet it names the
+# measurement, so the call is known as made from inside it.
+scope_root
+export STUB_SCOPE_FAIL=1
+start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+in_place_admission="pid:$(holder_record_field measurement child_pid):$(holder_record_field measurement child_start)"
+short_wait
+rc=$(run_checks_admitted "$in_place_admission" -- "${MARK_RAN[@]}")
+check "a call whose CHECKS_ADMITTED names a measurement run in place, from outside it, still gives up at the limit" \
+      "$rc:$(ran_marker):$(out_has "$MEASUREMENT_OWN_CALL_TEXT"):$(journal_has stale-admission)" "75:not-run:1:1"
+stop_holders
+kill_in_place_groups "$ROOT"
+
+# A call stopped while it waits behind a measurement journals how long it was.
+scope_root
+start_run_until_ended measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
+short_wait
+start_waiter stopped
+waited_behind_before_stop=$(wait_past_short_limit stopped)
+stop_holder stopped
+check "a call interrupted behind a measurement journals interrupted, with how long it waited behind one" \
+      "$waited_behind_before_stop:$(journal_field event):$(waited_behind_measurement_past_limit)" "past:interrupted:yes"
+end_run measurement
+stop_holders
 
 scope_root
 start_holder first --needs-mib "$SMALL_NEED_MIB"
@@ -4556,7 +4650,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=301
+EXPECTED_ROWS=308
 
 # ==============================================================================
 section "the count this table is documented as running"

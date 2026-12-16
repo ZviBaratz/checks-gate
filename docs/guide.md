@@ -190,11 +190,17 @@ checks --status
 - **Its numbers are not comparable** with ones taken in place, or in `checks.slice`. The
   journal's `contained` column says which kind each run was.
 - **Inside a heavy run it is refused with 64.** It would measure the throttle.
-- **A call behind one keeps its place.** While an exclusive run is live, what a call waits is not
-  counted toward the hour's limit, whatever else it waits on then. Its wait line says
+- **A call behind one keeps its place.** While an exclusive run is live and its `checks` is alive,
+  what a call waits is not counted toward the hour's limit, whatever else it waits on then. Every
+  waiting call's line, the head's and those behind it, says
   `a measurement has the machine to itself: nothing starts beside it, and this wait is not counted toward giving up`,
-  and the journal line that carries its `waited_s` holds `behind_exclusive_s=N` in `detail`. So keep
-  a measurement short: every other call waits for as long as it runs.
+  and its `ended`, `gave-up` or `interrupted` line holds `behind_exclusive_s=N` in `detail` (not
+  its `started` line). So keep a measurement short: every other call waits for as long as it runs,
+  up to the two-hour run limit for each measurement, and measurements queued one after another add
+  up, with no bound on the sum.
+- **Behind a measurement whose `checks` is gone, the wait is counted.** Nothing then enforces its
+  run limit (a run in place, or a scope that could not be stopped), so a call behind it gives up at
+  the hour as before, and `--status` says `a measurement whose checks is gone holds the machine`.
 - **A call made from inside one is not behind it.** A `checks` call from the measurement's own
   command that did not inherit its admission queues as a fresh call, and the run waits for the call
   that waits for the run. Its wait is counted, it gives up at the hour, and its line says
@@ -365,8 +371,9 @@ memory
 - **A run whose `checks` was killed** reads `its checks is gone`. A slice populated by a run no
   record explains is named too.
 - **`budget:`** says what the live runs count for and how many of the two slots they hold, or that
-  one of them is a measurement or cannot be counted, so that nothing starts beside it. It is absent
-  when nothing is live.
+  one of them is a measurement or cannot be counted, so that nothing starts beside it, and of a
+  measurement whose `checks` is gone, that a wait behind it is counted. It is absent when nothing is
+  live.
 - **`the head first waited`** is printed for a head that has waited on memory or on the budget:
   how long ago it first did, how many calls are behind it, and for how long a call that fits may
   still pass it. A head that has only waited for a slot has no such line.
@@ -403,7 +410,7 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
 | `run_s` | seconds run, counted poll by poll |
 | `peak_mib` | the scope's `memory.peak`, page cache included; empty when unknown |
 | `leftovers` | how many processes were stopped after the command returned |
-| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did; `beside=N`, how many other runs were live when it started or when it ended, whichever is more, when any were; `passed_head=1` when it started ahead of the head of the queue; `behind_exclusive_s=N`, the seconds of its wait spent while an exclusive run was live, on a `gave-up` or `interrupted` line too, when there were any; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB. The path is last, as it may hold spaces |
+| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did; `beside=N`, how many other runs were live when it started or when it ended, whichever is more, when any were; `passed_head=1` when it started ahead of the head of the queue; `behind_exclusive_s=N`, the seconds of its wait spent while an exclusive run was live and its `checks` alive, on a `gave-up` or `interrupted` line too, when there were any; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB. The path is last, as it may hold spaces |
 | `repository` | the repository the call ran in, so that worktrees of one repository count as one. In a git checkout, or a linked worktree of one: its origin's `owner/name`, the last two segments of the origin's path, with the host and any user or token left out. When the origin names none, or there is no origin: the main checkout's full path; for a submodule, or a repository made with `git init --separate-git-dir`, the path of its git directory. Anywhere else: the working directory's full path. A path starts with `/` and an `owner/name` never does. Lines written before this column was added end at `detail` |
 
 - **Events:** `started`, `ended`, `gave-up`, `interrupted`, `nested`, `stale-admission`,
@@ -831,7 +838,8 @@ exec checks [options] -- "$@"
   only when both fit the budget, and otherwise waits for it and gives up at 75 after the hour. From
   inside an exclusive run, a child that kept neither the variable nor the run's `checks` among its
   ancestors is taken for a call behind the measurement: its wait is not counted, and the two wait
-  on each other until the run limit.
+  on each other until the run limit. So is a process of the measurement's own scope that lost the
+  variable and was reparented away from its `checks` (`env -u CHECKS_ADMITTED setsid -f …`).
 - **A caller can step around the queue through its environment.**
   - A private `XDG_RUNTIME_DIR` gives a call a queue and slots of its own.
   - A private `XDG_CONFIG_HOME`, or `HOME`, gives it an empty window registry.
@@ -871,7 +879,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (301 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (308 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 

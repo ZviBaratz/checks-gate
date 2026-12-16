@@ -54,6 +54,11 @@ readonly MEASUREMENT_WAIT_TEXT='a measurement has the machine to itself: nothing
 # What a call made from inside that run is told (call_is_inside_run): its wait
 # is counted as any other, so that it gives up and the run can go on.
 readonly MEASUREMENT_OWN_CALL_TEXT='a measurement has the machine to itself, and this call was made from inside it: the run waits for this call, which waits for the run'
+# What a poll of admission_wait is, as to a measurement: behind none (or behind
+# one whose checks is gone), behind one, or made from inside one.
+readonly MEASUREMENT_POLL_NONE=none
+readonly MEASUREMENT_POLL_BEHIND=behind
+readonly MEASUREMENT_POLL_INSIDE=inside
 # What admission_try_lock returns when it does not get the lock.
 readonly TRY_LOCK_HELD_BY_ANOTHER=1
 readonly TRY_LOCK_UNUSABLE=2
@@ -160,11 +165,11 @@ admission_live_run_reason() {
     (( CLAIMED_RUN_COUNT == 0 )) && return 1
     local stable_reason="live run: $CLAIMED_RUN_LINES" shown_reason="live run: $CLAIMED_RUN_LINES_SHOWN"
     local budget_text
+    # Nothing starts beside a measurement. What the wait behind one means,
+    # admission_wait adds to whichever reason a poll finds
+    # (admission_add_measurement_words).
     if (( CLAIMED_EXCLUSIVE_COUNT > 0 )); then
-        local measurement_text=$MEASUREMENT_WAIT_TEXT
-        (( ${WAIT_IS_INSIDE_EXCLUSIVE:-0} )) && measurement_text=$MEASUREMENT_OWN_CALL_TEXT
-        admission_set_reason "$WAITS_ON_RUN" "$stable_reason; $measurement_text" \
-            "$shown_reason; $measurement_text"
+        admission_set_reason "$WAITS_ON_RUN" "$stable_reason" "$shown_reason"
         return 0
     fi
     if [[ $run_kind != "$TICKET_KIND_HEAVY" ]] || (( CLAIMED_RUN_COUNT >= SLOTS )); then
@@ -358,6 +363,23 @@ admission_print_notice() {
     admission_notice_line "still waiting: $WAIT_REASON_SHOWN (for $(milliseconds_as_age "$reason_age_ms"))"
 }
 
+# admission_add_measurement_words POLL_KIND — in a poll behind a watched
+# measurement (POLL_KIND MEASUREMENT_POLL_BEHIND) or made from inside one
+# (MEASUREMENT_POLL_INSIDE), adds what that means for the wait to the reason
+# found, in both its forms, whatever the reason: a call behind the head, or
+# behind a hold, is told as the head is. Nothing for MEASUREMENT_POLL_NONE.
+admission_add_measurement_words() {
+    local measurement_text
+    case $1 in
+        "$MEASUREMENT_POLL_BEHIND") measurement_text=$MEASUREMENT_WAIT_TEXT ;;
+        "$MEASUREMENT_POLL_INSIDE") measurement_text=$MEASUREMENT_OWN_CALL_TEXT ;;
+        *) return 0 ;;
+    esac
+    [[ $ADMISSION_REASON == *"$measurement_text"* ]] && return 0
+    ADMISSION_REASON+="${ADMISSION_REASON:+; }$measurement_text"
+    ADMISSION_REASON_SHOWN+="${ADMISSION_REASON_SHOWN:+; }$measurement_text"
+}
+
 # waited_behind_exclusive_detail — prints `behind_exclusive_s=N`, the seconds of
 # this call's wait spent while an exclusive run had the machine
 # (WAITED_BEHIND_EXCLUSIVE_MS), for the detail of the journal line that carries
@@ -407,14 +429,14 @@ admission_note_head_waits() {
 # hold tries the slot. Returns 0 admitted, holding the slot on SLOT_FD and the
 # admission lock on ADMISSION_FD, with TICKET removed; 75 when it gave up: once
 # it has waited MAX_WAIT_MS, not counting the polls in which an exclusive run
-# claimed a slot (exclusive_run_claims_slot). A measurement is alone by design
-# and may be long; a call behind one keeps its place, whatever else it waits on
-# then. Those polls still count in WAITED_MS, which the journal records. A call
-# made from inside that run (call_is_inside_run) is not behind it, and every
-# poll of its wait counts: WAIT_IS_INSIDE_EXCLUSIVE is 1 in such a poll, for
-# the reason's words.
+# was watched (exclusive_run_is_watched: its checks, which enforces its run
+# limit, is alive). A measurement is alone by design and may be long; a call
+# behind one keeps its place, whatever else it waits on then, and every poll's
+# reason says so (admission_add_measurement_words). Those polls still count in
+# WAITED_MS, which the journal records. A call made from inside that run
+# (call_is_inside_run) is not behind it, and every poll of its wait counts.
 admission_wait() {
-    local ticket_path=$1 need_mib=$2 poll_start_us poll_seconds is_first_poll=1 is_behind_exclusive
+    local ticket_path=$1 need_mib=$2 poll_start_us poll_seconds is_first_poll=1 measurement_poll
     WAITED_MS=0 WAIT_REASON='' WAIT_REASON_SHOWN='' WAIT_REASON_SINCE_MS=0 WAIT_REASON_NOTICES=0
     WAITED_BEHIND_EXCLUSIVE_MS=0
     HEAD_WAITS_SINCE='' ADMITTED_BESIDE_COUNT=0 ADMITTED_PAST_HEAD=0
@@ -425,12 +447,12 @@ admission_wait() {
         records_prune_stale
         # A call made from inside the measurement is not behind it: the run
         # waits for the call, so its wait is counted and it gives up as before.
-        is_behind_exclusive=0 WAIT_IS_INSIDE_EXCLUSIVE=0
-        if exclusive_run_claims_slot; then
-            if call_is_inside_run "$CLAIMING_EXCLUSIVE_RECORD"; then
-                WAIT_IS_INSIDE_EXCLUSIVE=1
+        measurement_poll=$MEASUREMENT_POLL_NONE
+        if exclusive_run_is_watched; then
+            if call_is_inside_run "$WATCHED_EXCLUSIVE_RECORD"; then
+                measurement_poll=$MEASUREMENT_POLL_INSIDE
             else
-                is_behind_exclusive=1
+                measurement_poll=$MEASUREMENT_POLL_BEHIND
             fi
         fi
         # Best effort: a ticket pruned between its test and its touch is
@@ -446,6 +468,7 @@ admission_wait() {
             ticket_remove "$ticket_path"
             return 0
         fi
+        admission_add_measurement_words "$measurement_poll"
         # After every touch: a ticket written again has lost its reason.
         ticket_set_reason "$ticket_path" "$ADMISSION_REASON" "$ADMISSION_WAITS_ON"
         admission_note_head_waits "$ticket_path"
@@ -461,7 +484,7 @@ admission_wait() {
         ACTIVE_TIMER_PID=''
         measure_poll_ms "$poll_start_us"
         WAITED_MS=$(( WAITED_MS + POLL_ELAPSED_MS ))
-        if (( is_behind_exclusive )); then
+        if [[ $measurement_poll == "$MEASUREMENT_POLL_BEHIND" ]]; then
             WAITED_BEHIND_EXCLUSIVE_MS=$(( WAITED_BEHIND_EXCLUSIVE_MS + POLL_ELAPSED_MS ))
         fi
     done

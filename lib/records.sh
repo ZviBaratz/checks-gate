@@ -369,18 +369,22 @@ record_is_exclusive() {
     [[ -r $1 && $(record_field "$1" kind) == "$TICKET_KIND_EXCLUSIVE" ]]
 }
 
-# exclusive_run_claims_slot — succeeds when an exclusive run's record claims a
-# slot (record_is_claim), setting CLAIMING_EXCLUSIVE_RECORD to its path: a
-# measurement has the machine to itself. What a call waits meanwhile is not
-# counted toward giving up (admission_wait). Fails, with that empty, otherwise.
-exclusive_run_claims_slot() {
+# exclusive_run_is_watched — succeeds when an exclusive run's outer checks is
+# alive, setting WATCHED_EXCLUSIVE_RECORD to its record's path: a measurement
+# has the machine to itself, and that checks enforces its run limit, so the
+# wait behind it ends. What a call waits meanwhile is not counted toward giving
+# up (admission_wait). An exclusive run whose checks is gone may never end (run
+# in place, or a scope that could not be stopped): the wait behind it counts.
+# Fails, with WATCHED_EXCLUSIVE_RECORD empty, otherwise.
+exclusive_run_is_watched() {
     local record_path
-    CLAIMING_EXCLUSIVE_RECORD=''
+    WATCHED_EXCLUSIVE_RECORD=''
     while IFS= read -r record_path; do
-        [[ -n $record_path ]] || continue
-        if record_is_exclusive "$record_path" && record_is_claim "$record_path"; then
+        [[ -n $record_path && -r $record_path ]] || continue
+        record_is_exclusive "$record_path" || continue
+        if pid_lives_with_start "$(record_field "$record_path" outer_pid)"             "$(record_field "$record_path" outer_start)"; then
             # shellcheck disable=SC2034  # read by admission.sh
-            CLAIMING_EXCLUSIVE_RECORD=$record_path
+            WATCHED_EXCLUSIVE_RECORD=$record_path
             return 0
         fi
     done < <(record_paths)

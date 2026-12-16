@@ -130,11 +130,14 @@ with 7 calls waiting.
   calls that were already waiting, some for close to the hour, and 29 of the 110 give-ups of those
   days ended behind it. 23 of them had spent ten minutes or more of their hour there. 25 of the 29
   callers called again within three hours, from the back of the queue.
-- **So the polls in which an exclusive run claims a slot are left out of a waiter's hour,**
-  whatever it waits on then. They stay in `waited_s`, and `detail` says how many seconds they were.
+- **So the polls in which an exclusive run's `checks` is alive are left out of a waiter's hour,**
+  whatever it waits on then, and every waiter's line says so, not only the head's. That `checks`
+  enforces the run limit: once it is gone (a run in place, or a scope that could not be stopped),
+  nothing may end the run, and the wait is counted again. They stay in `waited_s`, and `detail` says how many seconds they were.
   The measurement is untouched: it goes first, runs alone, and has the run limit.
 - **The cost:** behind a measurement that hangs, a waiter gets its 75 up to two hours later, at the
-  run limit. None of the 102 hung.
+  run limit. None of the 102 hung. Exclusive calls go first, so measurements queued one after
+  another add up, with no bound on the sum.
 - **A call made from inside the measurement is not behind it** ("Nested calls"): its hour runs.
 - **The wait line names it.** It used to say `nothing starts beside a run whose memory cannot be
   counted`, which read as a fault of the gate.
@@ -408,8 +411,9 @@ inner call would wait on its own run until it gave up.
   queues as a fresh call, and the run waits for the call that waits for the run. A wait behind an
   exclusive run is otherwise not counted, and this one would then last until the run limit. It is
   known by a stale `CHECKS_ADMITTED` that names the run, or by the run's `checks` among its
-  ancestors. **Not covered:** a child the service manager started, which keeps neither. No such
-  call was journaled in the 16 days read on 2026-12-16.
+  ancestors. **Not covered:** a child the service manager started, or a process of the run's own
+  scope reparented away from its `checks` with the variable lost, which keep neither. No such call
+  was journaled in the 16 days read on 2026-12-16.
 - **`checks` never takes another gate's lock**, which its own ancestor might hold.
 
 ## Observability
@@ -474,7 +478,7 @@ inner call would wait on its own run until it gave up.
 - **A run limit of two hours.** Decided 2026-12-02, up from one: a full suite on the machine it
   was built for took 24 to 38 minutes on CI runners and runs slower at weight 20 on a busy machine. A per-call limit was
   rejected: a caller may not widen its own gate. The cost: a hung run holds its slot for two
-  hours, while its waiters give up after one.
+  hours, while its waiters give up after one; behind a hung exclusive run, they wait the two hours.
 - **A wait behind an exclusive run is not counted toward giving up.** Decided 2026-12-16, from the
   counts in "Admission: a queue, then two slots". Not chosen: a call that fits starting beside a
   quiet exclusive run, a limit on an exclusive run's length, and exclusive calls in order of arrival.

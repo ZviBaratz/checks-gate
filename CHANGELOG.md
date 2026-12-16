@@ -38,10 +38,12 @@ All notable changes to this project are documented here. The format follows
   behind a measurement keeps its place. Its wait line says `a measurement has the machine to itself:
   nothing starts beside it, and this wait is not counted toward giving up`, where it said the run's
   memory could not be counted, and `--status` says the same in `budget:`. `waited_s` still holds the
-  whole wait; `detail` holds `behind_exclusive_s=N` on the line that carries it. Over 16 days, 29 of
+  whole wait; `detail` holds `behind_exclusive_s=N` on the `ended`, `gave-up` and `interrupted` lines.
+  Every waiting call is told, not only the head of the queue. The hour is paused only while the
+  measurement's own `checks` is alive, as it enforces the run limit. Over 16 days, 29 of
   110 give-ups ended behind three measurements that were healthy and quiet by design (1 to 13% of a
   core). The cost: behind a measurement that hangs, a call waits up to the two-hour run limit before
-  its hour. A call made from inside the measurement, which the run itself waits for, still counts its
+  its hour, and measurements queued one after another add up. A call made from inside the measurement, which the run itself waits for, still counts its
   whole wait.
 - **A command's need is looked up past the same wrappers as its label,** where it stopped at `env`:
   `timeout 600 pre-commit run` now needs 1088 MiB, as `pre-commit run` does, not the default 1536,

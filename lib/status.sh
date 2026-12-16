@@ -78,12 +78,19 @@ status_live_runs() {
 # status_budget — prints, when a run claims a slot, how much of the budget the
 # claims count for and how many of the slots they hold (read_claimed_runs); or
 # that one of them is a measurement (an exclusive run), or cannot be counted, so
-# that nothing starts beside it. Nothing when no run claims a slot.
+# that nothing starts beside it; and, of a measurement, whether its checks is
+# gone (exclusive_run_is_watched), so that a wait behind it is counted.
+# Nothing when no run claims a slot.
 status_budget() {
     read_claimed_runs
     (( CLAIMED_RUN_COUNT > 0 )) || return 0
+    local slots_held_text="$CLAIMED_RUN_COUNT of $SLOTS slots held"
+    if (( CLAIMED_EXCLUSIVE_COUNT > 0 )) && exclusive_run_is_watched; then
+        status_item "budget: a measurement has the machine to itself, so nothing starts beside it ($slots_held_text)"
+        return 0
+    fi
     if (( CLAIMED_EXCLUSIVE_COUNT > 0 )); then
-        status_item "budget: a measurement has the machine to itself, so nothing starts beside it ($CLAIMED_RUN_COUNT of $SLOTS slots held)"
+        status_item "budget: a measurement whose checks is gone holds the machine, so nothing starts beside it, and a wait behind it is counted ($slots_held_text)"
         return 0
     fi
     if (( ! CLAIMS_ARE_COUNTABLE )); then
