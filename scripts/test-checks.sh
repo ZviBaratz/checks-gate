@@ -3678,10 +3678,16 @@ holder_record_field() {
     done
     cannot_run "the holder $1 has no run record"
 }
+# The cgroup newroot names for a session: the systemd-run stub points the root's
+# self_cgroup at the scope it starts, so a row whose call must stand outside
+# that scope places it back here.
+readonly SESSION_SLICE_NAME=app.slice
+readonly SESSION_SCOPE_UNIT=test-checks.scope
 scope_root
 start_holder measurement --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB"
 measurement_unit=$(holder_record_field measurement unit)
 short_wait
+place_self_in_scope "$SESSION_SLICE_NAME" "$SESSION_SCOPE_UNIT"
 rc=$(run_checks_admitted "$measurement_unit" -- "${MARK_RAN[@]}")
 check "a call that names the measurement it came from, from outside its scope, still gives up at the limit" \
       "$rc:$(ran_marker):$(out_has "$MEASUREMENT_OWN_CALL_TEXT"):$(journal_has stale-admission):$(detail_fields behind_exclusive_s)" \
@@ -3694,11 +3700,22 @@ scope_root
 # shellcheck disable=SC2016  # the words are the inner shell's, by design
 CALL_CHECKS_WITHOUT_ADMISSION=(bash -c 'CHECKS_TEST_MAX_WAIT_S=$3 timeout "$4" env -u CHECKS_ADMITTED "$1" -- true >"$2" 2>&1; printf "%s" "$?" >"$2.status"' \
     _ "$CHECKS_COMMAND" "$T/inner-call.out" "$SHORT_MAX_WAIT_S" "$INNER_CALL_TIMEOUT_S")
+# inner_call_line_says PREFIX — prints 1 when a line of the inner call's output
+# that holds PREFIX also holds MEASUREMENT_OWN_CALL_TEXT, else 0.
+inner_call_line_says() {
+    local matching_lines
+    matching_lines=$(grep -F -- "$1" "$T/inner-call.out" 2>/dev/null)
+    if grep -qF -- "$MEASUREMENT_OWN_CALL_TEXT" <<<"$matching_lines"; then
+        printf 1
+    else
+        printf 0
+    fi
+}
 rm -f "$T/inner-call.out" "$T/inner-call.out.status"
 rc=$(run_checks --exclusive --needs-mib "$EXCLUSIVE_ROW_NEED_MIB" -- "${CALL_CHECKS_WITHOUT_ADMISSION[@]}")
-check "a call made from inside a measurement, its CHECKS_ADMITTED lost, still gives up at the limit" \
-      "$rc:$(cat "$T/inner-call.out.status" 2>/dev/null):$(grep -c -F -- "$MEASUREMENT_OWN_CALL_TEXT" "$T/inner-call.out" 2>/dev/null)" \
-      "0:75:1"
+check "a call made from inside a measurement, its CHECKS_ADMITTED lost, still gives up at the limit, its wait and give-up lines saying why" \
+      "$rc:$(cat "$T/inner-call.out.status" 2>/dev/null):$(inner_call_line_says 'waiting: '):$(inner_call_line_says 'gave up after waiting')" \
+      "0:75:1:1"
 
 scope_root
 start_holder first --needs-mib "$SMALL_NEED_MIB"
