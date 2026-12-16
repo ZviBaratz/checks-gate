@@ -3623,6 +3623,67 @@ check "a third call waits while two runs are live: 75, not run, naming both" \
       "75:not-run:1:1:yesyes"
 stop_holders
 
+# --- a label never puts a stop's phrase into a line ---
+# A caller reads a stop of the gate from these phrases on any `checks:` line, in
+# whatever letter case it looks for them (skills/checks/SKILL.md).
+readonly STOP_PHRASE_PATTERN='not run|stopped at the run limit|stopped: starved|killed'
+# lines_read_as_stops — prints how many lines of $T/out hold a stop's phrase.
+lines_read_as_stops() {
+    grep -ciE -- "$STOP_PHRASE_PATTERN" "$T/out"
+}
+# shown_label LABEL — prints what the gate calls a run given --label LABEL.
+shown_label() {
+    local shown_text=''
+    label_without_stop_phrases shown_text "$1"
+    printf '%s' "$shown_text"
+}
+
+# The one line that may be read as a stop is the give-up line, which is one.
+scope_root
+start_holder 'mutant killed-never'
+start_holder 'probe of not run'
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a waiting line that quotes live runs labelled with a stop's phrase is not read as a stop" \
+      "$rc:$(out_has "waiting: live run: heavy 'mutant kill-ed-never'"):$(out_has "heavy 'probe of not-run'"):$(lines_read_as_stops)" \
+      "75:1:1:1"
+stop_holders
+
+scope_root
+start_holder measuring --exclusive
+start_waiter 'a head, Killed at once' --exclusive
+wait_for "$TRIGGER_TIMEOUT_S" grep -q 'waiting: ' "$T/holder-a head, Killed at once.out" ||
+    cannot_run "the labelled call never waited"
+env -u CHECKS_ADMITTED "$CHECKS_COMMAND" -- "${MARK_RAN[@]}" >"$T/out" 2>&1 &
+HOLDER_PIDS[behind-the-head]=$!
+wait_for "$TRIGGER_TIMEOUT_S" grep -q 'waiting: ' "$T/out" || cannot_run "the call behind the head never waited"
+check "a waiting line that quotes the queue's head, labelled with a stop's phrase, is not read as a stop" \
+      "$(out_has "not next: the exclusive call 'a head, Kill-ed at once'"):$(lines_read_as_stops)" "1:0"
+stop_holders
+
+scope_root
+rc=$(run_checks --label 'stopped: starved, or killed' -- bash -c 'sleep 300 & exit 3')
+check "a call's own label with a stop's phrase leaves its lines no stop, and is the same in the journal" \
+      "$rc:$(out_has 'checks: stopped:-starved, or kill-ed — stopped 1 process the command left running'):$(lines_read_as_stops):$(journal_field label)" \
+      "3:1:0:stopped:-starved, or kill-ed"
+
+scope_root
+PROGRAM_LABELLED_KILLED="$T/label-from-command/killed"
+mkdir -p "${PROGRAM_LABELLED_KILLED%/*}" || cannot_run "making the directory of the program labelled killed"
+printf '#!/bin/sh\nsleep 300 &\n' >"$PROGRAM_LABELLED_KILLED" || cannot_run "writing the program labelled killed"
+chmod +x "$PROGRAM_LABELLED_KILLED" || cannot_run "making the program labelled killed executable"
+rc=$(run_checks -- "$PROGRAM_LABELLED_KILLED")
+check "a label made from the command is kept from a stop's phrase too" \
+      "$rc:$(out_has 'checks: kill-ed — stopped 1 process'):$(lines_read_as_stops)" "0:1:0"
+
+check "each stop's phrase in a label is broken by a hyphen, wherever and however often it stands" \
+      "$(shown_label 'not run|stopped at the run limit|stopped: starved|killed|NOT RUN, Killed, killedkilled')" \
+      "not-run|stopped-at the run limit|stopped:-starved|kill-ed|NOT-RUN, Kill-ed, kill-edkill-ed"
+check "a newline or a tab in a label is a space before its phrases are looked for" \
+      "$(shown_label $'not\nrun, stopped:\tstarved')" "not-run, stopped:-starved"
+check "a label with a stop's words and no phrase stays as it was given" \
+      "$(shown_label 'run not, stopped at noon, kill, ünit tests')" "run not, stopped at noon, kill, ünit tests"
+
 scope_root
 flock -F "$SLOT" sleep "$LONG_SLEEP_S" </dev/null >/dev/null 2>&1 &
 slot_holder_pid=$!
@@ -4798,7 +4859,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=320
+EXPECTED_ROWS=327
 
 # ==============================================================================
 section "the count this table is documented as running"
