@@ -16,7 +16,9 @@
 # - Its front matter stays plain: no `: ` or ` #` in the description.
 # - The phrases the skill reads a stop of the gate from are said by the code's stops alone: each opens
 #   what follows the dash of a `checks:` line, and no other `checks:` line holds one. Every
-#   `checks:` line of the code is read, and how many stops say each phrase is pinned.
+#   `checks:` line of the code is read, and how many stops say each phrase is pinned. No other text
+#   of the code holds one, such as the reason a waiting line quotes from a variable.
+# - The code keeps the same phrases out of labels, which its lines quote (STOP_PHRASES).
 # - Each of those rules is shown to fail: it is run on copies of the skill, and of the code, with one
 #   thing changed.
 #
@@ -30,9 +32,9 @@
 # by its words, between the skill's placeholders, so a short quote is found easily. It knows a stop of
 # the gate by its shape, a phrase right after the line's dash: a line that is not a stop and is written
 # that way is seen only by the pinned count of stops per phrase, so one that comes with a stop losing
-# the same phrase passes. A phrase in text the line takes from a variable passes, and so does one on a
-# later line of a `printf` whose format goes on there. It knows a function that prints a `checks:`
-# line around its text by a `printf` of `checks:` that is given "$1".
+# the same phrase passes. A phrase that a line puts together from two texts passes, and so does one in
+# text that is not the code's: a path, or the first line of a hold's file. It knows a function that
+# prints a `checks:` line around its text by a `printf` of `checks:` that is given "$1".
 #
 # Requires: bash >= 5.1.
 #
@@ -86,6 +88,14 @@ NOT_A_CHECKS_LINE_PATTERN='scope_description="checks: '
 # How many `checks:` lines of the code say each stop phrase right after their dash. A stop added,
 # dropped or reworded changes it, and the change is made here on purpose.
 EXPECTED_STOPS_PER_PHRASE='not run=3;stopped at the run limit=2;stopped: starved=1;killed=3;'
+# The code's own list of those phrases, which it keeps out of labels.
+CODE_STOP_PHRASES_DECLARATION='readonly -a STOP_PHRASES=('
+# Lines of the code that hold a stop phrase and are printed in no `checks:` line: that list, and the
+# exit statuses in the usage.
+NOT_LINE_TEXTS_WITH_STOP_PHRASE=(
+    "$CODE_STOP_PHRASES_DECLARATION"
+    'not rerun COMMAND without checks); 124 stopped at the run limit; 122 stopped'
+)
 # The words that open the skill's list of journal columns.
 JOURNAL_LEGEND_MARKER='Its columns:'
 # A limit in words: an amount of memory, a duration, or a number of four digits or more.
@@ -428,7 +438,8 @@ stops_per_phrase() {
 
 # stop_phrase_problems SKILL TREE — prints each phrase of SKILL's stops that no `checks:` line of
 # TREE says right after its dash, and each `checks:` line of TREE that holds such a phrase anywhere
-# else: a line that is not a stop and would be read as one.
+# else, in any letter case: a line that is not a stop and would be read as one. A stop says its phrase
+# in the skill's own case.
 stop_phrase_problems() {
     local -a phrases templates
     local phrase template location stops_saying_it occurrences occurrences_as_stop
@@ -440,7 +451,7 @@ stop_phrase_problems() {
         for template in "${templates[@]}"; do
             location=${template%%$'\t'*}
             template=${template#*$'\t'}
-            occurrences=$(grep -oF -- "$phrase" <<< "$template" | wc -l)
+            occurrences=$(grep -oiF -- "$phrase" <<< "$template" | wc -l)
             occurrences_as_stop=$(grep -oF -- "$STOP_PHRASE_PREFIX$phrase" <<< "$template" | wc -l)
             (( occurrences_as_stop > 0 )) && stops_saying_it=$((stops_saying_it + 1))
             (( occurrences == occurrences_as_stop )) ||
@@ -448,6 +459,29 @@ stop_phrase_problems() {
         done
         (( stops_saying_it > 0 )) || printf 'no stop of the code says: %s\n' "$phrase"
     done
+}
+
+# code_stop_phrases TREE — prints each phrase of TREE's STOP_PHRASES, one a line.
+code_stop_phrases() {
+    grep -F -- "$CODE_STOP_PHRASES_DECLARATION" "$1/lib/words.sh" | grep -oE "'[^']+'" | tr -d "'"
+}
+
+# stray_stop_phrases SKILL TREE — prints the place of each line of TREE's code, outside a comment,
+# that holds a phrase of SKILL's stops, in any letter case, and is neither a place
+# checks_line_templates reads, which stop_phrase_problems judges, nor one of
+# NOT_LINE_TEXTS_WITH_STOP_PHRASE: a text that can reach a `checks:` line through a variable, as the
+# reason of a wait does.
+stray_stop_phrases() {
+    local -a code_paths
+    mapfile -t code_paths < <(code_files "$2")
+    local read_places place
+    read_places=$(checks_line_templates "$2" | cut -f1)
+    grep -niF -- "$(stop_phrases "$1")" "${code_paths[@]}" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' |
+        grep -vF -- "$(printf '%s\n' "${NOT_LINE_TEXTS_WITH_STOP_PHRASE[@]}")" |
+        cut -d: -f1,2 | sed "s|^$2/||" |
+        while IFS= read -r place; do
+            grep -qxF -- "$place" <<< "$read_places" || printf 'a stop phrase in another text: %s\n' "$place"
+        done
 }
 
 # without_line_numbers — reads problem lines and drops each PATH:LINE's line number, so a row's
@@ -641,6 +675,9 @@ check "a line that is not a stop, saying killed, fails" \
 TREE=$(changed_tree lib/admission.sh 's/(admission_notice_line "waiting: \$WAIT_REASON_SHOWN)"/\1; it has not run"/') || fatal "a copy could not be changed: see any failed row above"
 check "a waiting line that says not run fails" \
       "$(stop_phrase_problems "$SKILL_FILE" "$TREE" | without_line_numbers)" "not a stop, and says not run: lib/admission.sh"
+TREE=$(changed_tree lib/admission.sh 's/(admission_notice_line "waiting: \$WAIT_REASON_SHOWN)"/\1; not Killed"/') || fatal "a copy could not be changed: see any failed row above"
+check "a waiting line that says Killed, with a capital, fails" \
+      "$(stop_phrase_problems "$SKILL_FILE" "$TREE" | without_line_numbers)" "not a stop, and says killed: lib/admission.sh"
 TREE=$(changed_tree bin/checks "s/(printf \"checks: run 'checks --help' for usage)/\1, or it is killed/") || fatal "a copy could not be changed: see any failed row above"
 check "a line in double quotes that is not a stop fails" \
       "$(stop_phrase_problems "$SKILL_FILE" "$TREE" | without_line_numbers)" "not a stop, and says killed: bin/checks"
@@ -650,11 +687,26 @@ check "a phrase no stop of the code says fails" \
 SKILL=$(changed_skill 's/`stopped: starved` or `killed`/`stopped: starved`, `killed` or `aborted`/') || fatal "a copy could not be changed: see any failed row above"
 check "a phrase the skill adds, which no stop says, fails" \
       "$(stop_phrase_problems "$SKILL" "$REPOSITORY_DIR")" "no stop of the code says: aborted"
+check "no other text of the code holds a stop phrase" "$(stray_stop_phrases "$SKILL_FILE" "$REPOSITORY_DIR")" ""
+TREE=$(changed_tree lib/admission.sh 's/"slot busy: another call is being admitted"/"slot busy: this call has not run, another is being admitted"/') || fatal "a copy could not be changed: see any failed row above"
+check "a reason that says not run fails" \
+      "$(stray_stop_phrases "$SKILL_FILE" "$TREE" | without_line_numbers)" "a stop phrase in another text: lib/admission.sh"
+TREE=$(changed_tree lib/admission.sh 's/"slot busy: another call is being admitted"/"slot busy: Not run yet, another call is being admitted"/') || fatal "a copy could not be changed: see any failed row above"
+check "a reason that says Not run, with a capital, fails" \
+      "$(stray_stop_phrases "$SKILL_FILE" "$TREE" | without_line_numbers)" "a stop phrase in another text: lib/admission.sh"
+TREE=$(changed_tree lib/records.sh 's/, its checks is gone"/, its checks was killed"/') || fatal "a copy could not be changed: see any failed row above"
+check "a live run's line that says killed fails" \
+      "$(stray_stop_phrases "$SKILL_FILE" "$TREE" | without_line_numbers)" "a stop phrase in another text: lib/records.sh"
+check "the phrases the code keeps out of labels are the skill's" \
+      "$(code_stop_phrases "$REPOSITORY_DIR")" "$(stop_phrases "$SKILL_FILE")"
+TREE=$(changed_tree lib/words.sh "/^ *readonly -a STOP_PHRASES=/s/ 'killed'//") || fatal "a copy could not be changed: see any failed row above"
+check "a phrase the code stops keeping out of labels fails" \
+      "$(missing_from 'left in labels:' "$(code_stop_phrases "$TREE")" "$(stop_phrases "$SKILL_FILE")")" "left in labels: killed"
 
 # --- the row total -------------------------------------------------------------
 # The total catches a row that VANISHED (an early exit, an emptied list): every
 # row that still ran would pass in silence.
-EXPECTED_ROWS=82
+EXPECTED_ROWS=89
 echo
 if (( PASS + FAIL != EXPECTED_ROWS )); then
     printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \

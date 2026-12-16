@@ -39,6 +39,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A label never says what a stop says.** A caller reads a stop of the gate from `not run`, `stopped at
+  the run limit`, `stopped: starved` or `killed` on a `checks:` line, and a waiting line quotes other
+  calls' labels, so a label such as `mutant killed-never` made a wait read as a stop. Such words in a
+  label, given or made from the command, now get a hyphen (`kill-ed`, `not-run`), and a control character
+  becomes a space, in the lines, the queue, `--status` and the journal alike.
 - **A wait behind an `--exclusive` run is not counted toward giving up.** A call gives up with 75 once
   it has waited an hour not counting the polls in which an exclusive run had the machine, so a call
   behind a measurement keeps its place. Its wait line says `a measurement has the machine to itself:

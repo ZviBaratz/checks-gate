@@ -233,7 +233,8 @@ call_gave_up() {
 # run. An interrupt exits 128 + the signal from its trap.
 # shellcheck disable=SC2034  # RUN_* and CALL_* are read by the modules
 run_call() {
-    RUN_LABEL=${REQUESTED_LABEL:-$(command_label "${COMMAND_ARGV[@]}")}
+    # One label from here on: in lines, the ticket, the run record and the journal.
+    label_without_stop_phrases RUN_LABEL "${REQUESTED_LABEL:-$(command_label "${COMMAND_ARGV[@]}")}"
     RUN_NEED_MIB=${REQUESTED_NEED_MIB:-$(need_for_command "${COMMAND_ARGV[@]}")}
     local call_repository
     checkout_repository call_repository
