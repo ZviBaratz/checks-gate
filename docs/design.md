@@ -322,6 +322,27 @@ gate's journal, the peaks systemd logs for each scope, and `sysstat`'s pressure 
 - **A stall that has ended counts for up to three and a half minutes more:** `full avg60` is a running
   average, which takes 210 s to fall from 100 to 3. So `starved_s` overstates the stall by as much.
 
+**A crawl can pass the rule by, so the journal says what broke the count.** On 2026-12-14 two runs
+side by side stalled the machine for about 25 minutes, at 67 to 77% `full avg60`, with 7 GB free: the
+slice's throttle. The longest stretch counted was 350 s, so nothing was stopped, and the run ended by
+itself after 29 minutes. One poll that misses a sign starts the count again, and `starved_s` alone
+does not say which sign it was. So a run that starved also journals, in `detail`:
+
+| Field | What it is for |
+|---|---|
+| `starved_total_s` | every starved stretch together: far above `starved_s`, the run crawled and the count did not see it |
+| `starved_breaks` | how often a stretch ended while the run went on: many short breaks, or one long one |
+| `breaks_memory`, `breaks_swap`, `breaks_stall` | how many breaks each sign was missing from, so which threshold a change would be about. A poll that missed two counts under both |
+| `breaks_unread` | breaks in which a file could not be read, or a limit was `max`: doubt, not a dip |
+
+- **They decide nothing.** The rule is as it was: one poll without a sign still starts the ten minutes
+  again. Whether it should is decided once these fields have been read on real runs.
+- **The poll that breaks a stretch is the one read,** not the ones after it, and the run's own end is
+  no break. A run that starved once and then got on has one break: the total beside `starved_s` tells
+  it from a crawl.
+- **All three signs are read at every poll,** where the first one missing used to end the reading: a
+  break that missed two would otherwise name only the first.
+
 **Levels, not event counters.** In a scope starved on purpose (limits of 64 and 128 MiB, 16 MiB of
 swap, 2026-12-12), all three signs held at every sample from the tenth second to the end, three
 minutes in. The kernel never killed it, and `memory.swap.events`' `max` stayed at 0: with swap
@@ -440,8 +461,9 @@ inner call would wait on its own run until it gave up.
     racing the others, and a killed one would leave it wrong.
 - **`contained` comes from the inner stage's proof**, not from `systemd-run`'s status.
 - **`peak_mib` is recorded though it overstates:** it is what the slice's values are tuned from.
-- **A run's longest starved stretch is recorded,** however it ended: it is what the ten minutes
-  are tuned from.
+- **How long a run starved is recorded,** however it ended, with its longest stretch, its total and
+  what broke it: it is what the ten minutes, and the rule that one poll starts them again, are tuned
+  from.
 - **`--status` is read-only.** It makes no file, takes no lock and removes nothing stale, so it
   cannot change what it reports.
 

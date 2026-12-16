@@ -20,9 +20,9 @@
 # Sets RUN_CHILD_PID, RUN_CHILD_REAPED, RUN_CHILD_STATUS, RUN_MS, and
 # RUN_END_STATUS once the run's one end event is journaled. Every run sets, for
 # its end event, RUN_CONTAINED, RUN_DETAIL and RUN_PEAK_MIB, and names in
-# RUN_STOP_FUNCTION what stops it on an interrupt. journal_run_end adds the
-# run's longest starved stretch, from starvation.sh, and what it left in memory,
-# from left-in-memory.sh.
+# RUN_STOP_FUNCTION what stops it on an interrupt. journal_run_end adds how
+# long the run starved and what broke that time, from starvation.sh, and what it
+# left in memory, from left-in-memory.sh.
 
 # How often a stop checks whether the run's process group has emptied.
 readonly GROUP_STOP_POLL_MS=100
@@ -149,13 +149,13 @@ admitted_how_text() {
 # journal_run_end EVENT EXIT LEFTOVERS — journals the run's one end event
 # (ended, run-limit, starved, oom-kill or interrupted) with its exit status, how
 # long it waited and ran, the reason it last waited on, LEFTOVERS, and the run's
-# RUN_CONTAINED, RUN_PEAK_MIB and RUN_DETAIL, with its longest starved stretch
-# added (longest_starved_text), how it was admitted (admitted_how_text), then
-# what it left in memory, which is also said
-# on stderr (report_left_in_memory), whichever way it ended.
+# RUN_CONTAINED, RUN_PEAK_MIB and RUN_DETAIL, with how long it starved and what
+# broke that time added (starved_time_text), how it was admitted
+# (admitted_how_text), then what it left in memory, which is also said on stderr
+# (report_left_in_memory), whichever way it ended.
 journal_run_end() {
     local waited_seconds run_seconds
-    add_run_detail "$(longest_starved_text)"
+    add_run_detail "$(starved_time_text)"
     add_run_detail "$(admitted_how_text)"
     report_left_in_memory
     milliseconds_as_seconds waited_seconds "$WAITED_MS"
