@@ -50,10 +50,10 @@ A call that waits more than an hour gives up with 75 and runs nothing.
 | status | meaning | what a caller does |
 |---|---|---|
 | the command's own | the command ran | read it as usual |
-| 75 | not run | report it; do not rerun the command without `checks` |
-| 124 | stopped at the run limit (two hours) | treat as a failure, not a flaky test |
+| 75 | not run | report it; do not rerun the command without `checks`. If it waited the hour, queue it again through `checks`, once |
+| 124 | stopped at the run limit (two hours) | report a stop by the gate, not a test failure |
 | 122 | stopped after ten minutes starved of memory, at the slice's limits | not a test failure; do what its `checks:` line says (usually fewer parallel jobs), then run it again |
-| 137, with a `checks:` line | the run was killed by SIGKILL | report a kill, not a test failure; the line says whether the slice counted an OOM kill |
+| 137, with a `checks:` line that says `killed` | the run was killed by SIGKILL | report a kill, not a test failure; the line says whether the slice counted an OOM kill. If it says another run was live beside it, run it again once through `checks` |
 | 64 | usage error | fix the call |
 | 128 + N | `checks` itself was interrupted by SIGTERM, SIGINT or SIGHUP | as for any interrupted command |
 
@@ -79,6 +79,10 @@ cd checks-gate
 
 `install.sh` makes links into the checkout, never copies, and never enables or starts anything:
 the slice starts with the first run's scope. `./install.sh --remove` takes the links away.
+
+**For coding agents,** [skills/checks/SKILL.md](skills/checks/SKILL.md) says when and how to call `checks`, and what to do on each
+status. Link it into the agent's skills, so that it stays this checkout's: for Claude Code,
+`ln -s "$PWD/skills/checks" ~/.claude/skills/checks`. `install.sh` does not.
 
 ## What it is not
 
@@ -114,6 +118,7 @@ bash scripts/test-checks.sh      # hermetic: stubs systemd-run and systemctl
 bash scripts/test-checks-format.sh   # hermetic: the files other programs read, and the labels
 bash scripts/test-checks-link.sh     # hermetic: the link to another machine, with a stand-in for ssh
 bash scripts/test-install.sh     # hermetic
+bash scripts/test-skill.sh       # hermetic: the skill names the options, statuses, limits, messages and columns the code has
 # Against the real user manager. Run it directly, never through checks:
 systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-systemd.sh
 ```

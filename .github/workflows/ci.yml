@@ -117,6 +117,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/test-install.sh
 
+      - name: Run the state table of the skill for agents
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-skill.sh
+
       - name: Run the row-total guard's state table
         if: ${{ !cancelled() }}
         run: bash scripts/test-state-table-totals.sh
