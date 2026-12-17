@@ -1219,6 +1219,17 @@ rc=$(blocking_reason_status)
 check "an existing hold blocks and quotes its first line" \
       "$rc:$(out_has 'operator measuring the idle baseline'):$(out_has 'second line')" "0:1:0"
 
+# A caller reads a stop of the gate from such phrases on a `checks:` line, and a
+# waiting line quotes this reason. The path is one a reader opens: it stays.
+windows_root
+hold_file="$ROOT/lane/not run/HOLD"
+mkdir -p "${hold_file%/*}" || cannot_run "making ${hold_file%/*}"
+printf 'Do not run suites:\tthe last was Killed\n' >"$hold_file" || cannot_run "writing $hold_file"
+register_lane example "hold $hold_file"
+rc=$(blocking_reason_status)
+check "a stop's phrase in a hold's first line is broken by a hyphen, and the hold's path stays as it is" \
+      "$rc:$(<"$T/out")" "0:hold $hold_file in force: Do not-run suites: the last was Kill-ed"
+
 windows_root
 window_file="$ROOT/lane/window.lock"
 mkdir "$ROOT/lane"
@@ -3676,6 +3687,18 @@ rc=$(run_checks -- "$PROGRAM_LABELLED_KILLED")
 check "a label made from the command is kept from a stop's phrase too" \
       "$rc:$(out_has 'checks: kill-ed — stopped 1 process'):$(lines_read_as_stops)" "0:1:0"
 
+# The first line of a hold is the other free text a waiting line quotes.
+scope_root
+HOLD_FILE="$ROOT/lane/HOLD"
+mkdir -p "$ROOT/lane" || cannot_run "making $ROOT/lane"
+printf 'do not run suites: the last one was killed\n' >"$HOLD_FILE" || cannot_run "writing $HOLD_FILE"
+register_lane example "hold $HOLD_FILE"
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a waiting line that quotes a hold with a stop's phrase is not read as a stop, and the journal has the same form" \
+      "$rc:$(ran_marker):$(out_has "waiting: hold $HOLD_FILE in force: do not-run suites: the last one was kill-ed"):$(lines_read_as_stops):$(journal_field reason)" \
+      "75:not-run:1:1:hold $HOLD_FILE in force: do not-run suites: the last one was kill-ed"
+
 check "each stop's phrase in a label is broken by a hyphen, wherever and however often it stands" \
       "$(shown_label 'not run|stopped at the run limit|stopped: starved|killed|NOT RUN, Killed, killedkilled')" \
       "not-run|stopped-at the run limit|stopped:-starved|kill-ed|NOT-RUN, Kill-ed, kill-edkill-ed"
@@ -4859,7 +4882,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=327
+EXPECTED_ROWS=329
 
 # ==============================================================================
 section "the count this table is documented as running"
