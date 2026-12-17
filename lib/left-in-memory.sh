@@ -13,6 +13,13 @@
 # its own scope, and is left out both times; and a run during which another
 # heavy run ended is told nothing, since the difference is then not its own.
 #
+# The figure alone is not enough to say it. The kernel brings memory.stat up to
+# date late, so files the run deleted itself can still be counted; and a run can
+# be charged for shared memory it did not write. There is nothing to delete in
+# either case. So it is said only when the files written during the run, all
+# together, hold at least half of the figure; the journal keeps any other figure
+# as `unplaced_mib`.
+#
 # Which folder is a guess, since the kernel does not tell whose a page is: of
 # the entries of /tmp in which files were written during the run, the one whose
 # size is closest to what was left, as long as it can account for it. Other
@@ -36,7 +43,8 @@ readonly MEMORY_STAT_FILE=memory.stat
 readonly SWAP_USE_FILE=memory.swap.current
 # The most and the least of what was left that the folder named may hold. The
 # most is over 100: files that ended runs left may be deleted during the run,
-# which makes what it left read as less.
+# which makes what it left read as less. The least is also what all the files
+# written during the run must hold together for anything to be said.
 readonly LEFT_FOLDER_MOST_PERCENT=110
 readonly LEFT_FOLDER_LEAST_PERCENT=50
 # find's %b counts blocks of this many bytes, whatever the filesystem's own.
@@ -200,7 +208,9 @@ weigh_entries() {
 # LEFT_FOLDER_MOST_PERCENT of it), the one closest to it wins. LEFT_FOLDER is
 # the deepest folder in that entry that holds every one of those files: a
 # folder many runs share is not named whole. It is empty when no entry can
-# account for LEFT_BYTES. A file's change time decides: cp and npm set a
+# account for LEFT_BYTES. WRITTEN_FILES_BYTES is set to what those files take in
+# every entry together, whoever of this user's programs wrote them: 0 when there
+# is none, or no memory directory. A file's change time decides: cp and npm set a
 # modification time of old. The entries are weighed in the order of their
 # paths' bytes, so of two equally close the first by name wins, and which is
 # named never follows the order of bash's hash or awk's.
@@ -208,7 +218,7 @@ find_left_folder() {
     local left_bytes=$1 entry_bytes entry_path folder_below entry_distance best_distance=''
     local -a sorted_entry_paths=()
     local -A bytes_by_entry=() folder_below_by_entry=()
-    LEFT_FOLDER='' LEFT_FOLDER_BYTES=0
+    LEFT_FOLDER='' LEFT_FOLDER_BYTES=0 WRITTEN_FILES_BYTES=0
     find_memory_dirs
     (( ${#MEMORY_DIRS[@]} > 0 )) || return 0
     # One pass per entry, not per file. With IFS empty, read keeps a tab or a
@@ -219,6 +229,7 @@ find_left_folder() {
         [[ $entry_bytes =~ ^[0-9]+$ ]] || continue
         bytes_by_entry[$entry_path]=$entry_bytes
         folder_below_by_entry[$entry_path]=$folder_below
+        WRITTEN_FILES_BYTES=$(( WRITTEN_FILES_BYTES + entry_bytes ))
     done < <(find "${MEMORY_DIRS[@]}" -xdev -type f -user "$UID" -newerct "@$RUN_STARTED_AT" \
                   -printf '%b\0%H\0%P\0' 2>/dev/null | weigh_entries)
     (( ${#bytes_by_entry[@]} > 0 )) || return 0
@@ -251,10 +262,13 @@ set_printable_path() {
 # when it left LEAST_LEFT_MIB or more in memory, says on stderr how much and
 # most likely where, and adds `left_mib=N`, and `left_path=PATH` when a folder
 # accounts for it, to the end event's detail. The path comes last there, since
-# it may hold spaces. Says nothing when the scope is still populated: a run that
-# could not be stopped has left nothing yet. Says nothing either when another
-# heavy run has ended since this one started (another_heavy_run_ended_since):
-# what that one left would be counted as this one's.
+# it may hold spaces. When the files written during the run hold less than
+# LEFT_FOLDER_LEAST_PERCENT of it together, says nothing, and adds
+# `unplaced_mib=N` instead: there may be nothing to delete. Says nothing when
+# the scope is still populated: a run that could not be stopped has left nothing
+# yet. Says nothing either when another heavy run has ended since this one
+# started (another_heavy_run_ended_since): what that one left would be counted
+# as this one's.
 report_left_in_memory() {
     local held_bytes left_bytes left_mib folder_text
     [[ -n ${HELD_BEFORE_RUN_BYTES-} ]] || return 0
@@ -264,9 +278,13 @@ report_left_in_memory() {
     left_bytes=$(( held_bytes - HELD_BEFORE_RUN_BYTES ))
     (( left_bytes >= LEAST_LEFT_MIB * BYTES_PER_MIB )) || return 0
     left_mib=$(( left_bytes / BYTES_PER_MIB ))
-    add_run_detail "left_mib=$left_mib"
     find_left_folder "$left_bytes"
-    folder_text='in files checks could not place'
+    if (( WRITTEN_FILES_BYTES * WHOLE_PERCENT < left_bytes * LEFT_FOLDER_LEAST_PERCENT )); then
+        add_run_detail "unplaced_mib=$left_mib"
+        return 0
+    fi
+    add_run_detail "left_mib=$left_mib"
+    folder_text='in files spread over several places, or in a folder another program wrote to as well'
     if [[ -n $LEFT_FOLDER ]]; then
         set_printable_path "$LEFT_FOLDER"
         folder_text="most likely $PRINTABLE_PATH ($(( LEFT_FOLDER_BYTES / BYTES_PER_MIB )) MiB)"

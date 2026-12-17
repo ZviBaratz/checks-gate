@@ -411,11 +411,21 @@ held 764 MiB of the 852 MiB that ended runs had in the slice.
   another program's at 107%: being larger is no sign of being the run's. And `/tmp`'s entry is not
   named whole when the run wrote below it: `pytest-of-user` held 271 MiB, of which the run's own
   `pytest-7` was 70, so the line names `pytest-7`, the deepest folder that holds all the run wrote there.
+- **Files have to account for it, or nothing is said.** The figure can be wrong, or not the run's
+  doing. The kernel brings `memory.stat` up to date late, by up to 2 seconds as seen: 4 of 500 runs that
+  deleted their own 90 MiB were told they had left 65 to 77. And runs that open no file in `/tmp` were
+  charged up to 218 MiB of shared memory, mostly while they stalled on memory; it was gone within minutes.
+  It may be the graphics driver's, which is not proven. Either way the line told a caller to delete files
+  that were not there. So the files written during the run have to hold, all together, at least half of
+  the figure, the bound one folder has. A figure that files do not account for is
+  `unplaced_mib` in the journal, so its rate can still be read; older lines have it as `left_mib`.
 - **64 MiB,** 3% of the slice's swap: of what was in `/tmp` that day the one folder passed it, and the
   next largest that could be a run's took 17.5.
 
 **Not chosen:**
 - **Deleting the files.** They may be the result of the run, and the folder is a guess.
+- **Waiting 2.5 seconds and reading the figure again.** It would end the late figure only, not the
+  shared memory, and hold the slot and the interrupts meanwhile.
 - **Giving runs a `TMPDIR` on disk.** It was on disk already. The suite's own script had set another.
 
 ## Nested calls
