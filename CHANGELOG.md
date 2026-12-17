@@ -44,6 +44,9 @@ All notable changes to this project are documented here. The format follows
   calls' labels, so a label such as `mutant killed-never` made a wait read as a stop. Such words in a
   label, given or made from the command, now get a hyphen (`kill-ed`, `not-run`), and a control character
   becomes a space, in the lines, the queue, `--status` and the journal alike.
+- **Nor does the first line of a hold, where a waiting line quotes it:** `do not run suites` is quoted as
+  `do not-run suites`, in the waiting lines, `--status` and the journal alike. The hold's file and path
+  stay as they are.
 - **A wait behind an `--exclusive` run is not counted toward giving up.** A call gives up with 75 once
   it has waited an hour not counting the polls in which an exclusive run had the machine, so a call
   behind a measurement keeps its place. Its wait line says `a measurement has the machine to itself:

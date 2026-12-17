@@ -18,7 +18,7 @@
 #   what follows the dash of a `checks:` line, and no other `checks:` line holds one. Every
 #   `checks:` line of the code is read, and how many stops say each phrase is pinned. No other text
 #   of the code holds one, such as the reason a waiting line quotes from a variable.
-# - The code keeps the same phrases out of labels, which its lines quote (STOP_PHRASES).
+# - The code keeps the same phrases out of the labels and the holds its lines quote (STOP_PHRASES).
 # - Each of those rules is shown to fail: it is run on copies of the skill, and of the code, with one
 #   thing changed.
 #
@@ -33,8 +33,9 @@
 # the gate by its shape, a phrase right after the line's dash: a line that is not a stop and is written
 # that way is seen only by the pinned count of stops per phrase, so one that comes with a stop losing
 # the same phrase passes. A phrase that a line puts together from two texts passes, and so does one in
-# text that is not the code's: a path, or the first line of a hold's file. It knows a function that
-# prints a `checks:` line around its text by a `printf` of `checks:` that is given "$1".
+# text that is not the code's, such as a path (scripts/test-checks.sh has the rows for a label and for
+# a hold's first line). It knows a function that prints a `checks:` line around its text by a `printf`
+# of `checks:` that is given "$1".
 #
 # Requires: bash >= 5.1.
 #
@@ -88,7 +89,7 @@ NOT_A_CHECKS_LINE_PATTERN='scope_description="checks: '
 # How many `checks:` lines of the code say each stop phrase right after their dash. A stop added,
 # dropped or reworded changes it, and the change is made here on purpose.
 EXPECTED_STOPS_PER_PHRASE='not run=3;stopped at the run limit=2;stopped: starved=1;killed=3;'
-# The code's own list of those phrases, which it keeps out of labels.
+# The code's own list of those phrases, which it keeps out of labels and of a hold's quoted line.
 CODE_STOP_PHRASES_DECLARATION='readonly -a STOP_PHRASES=('
 # Lines of the code that hold a stop phrase and are printed in no `checks:` line: that list, and the
 # exit statuses in the usage.

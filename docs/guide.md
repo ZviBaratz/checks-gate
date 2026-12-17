@@ -708,7 +708,9 @@ hold   /home/me/work/plan/HOLD
 window /home/me/work/plan/window.lock
 ```
 
-- **A hold** blocks every caller and never expires. A waiter quotes its first line.
+- **A hold** blocks every caller and never expires. A waiter quotes its first line, with a stop's words
+  in it given a hyphen, as in [a label](#the-label): `do not run suites` is quoted as `do not-run
+  suites`, so a wait does not read as a stop. The hold's path is quoted as it is.
 - **A window** blocks every caller too, and a waiter names how long it has been open, from its
   modification time. There is no holder exemption yet: the workflow that opened a window cannot
   run its own work through `checks` while it is open.
@@ -885,7 +887,7 @@ exec checks [options] -- "$@"
 
 ## Testing
 
-State table: `scripts/test-checks.sh` (327 checks, hermetic). It uses real `flock` and real child
+State table: `scripts/test-checks.sh` (329 checks, hermetic). It uses real `flock` and real child
 processes, with stubs for `systemd-run` and `systemctl`. The stub models both cases in which
 `systemd-run` exits 1, and a scope that stays populated while anything it started lives.
 
@@ -945,7 +947,7 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 every one the code has for a caller is in the skill's tables. Each statement of a limit has a row of its own, in words the
 skill uses once, and holds its constant's value; a duration or an amount of memory with no row fails. Each message of the gate
 the skill quotes is in the code, and each journal column it names is in its place. The phrases it reads a stop of the gate
-from are said by the code's stops alone, and are the ones the code keeps out of labels. Each rule is also run on copies of the
+from are said by the code's stops alone, and are the ones the code keeps out of labels and holds. Each rule is also run on copies of the
 skill and of the code with one thing changed, where it must fail. It compares names and numbers, never the advice beside them.
 
 **`scripts/test-checks-format.sh`** (125 rows, hermetic) is the table for
