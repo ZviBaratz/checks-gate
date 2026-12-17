@@ -462,6 +462,9 @@ inner call would wait on its own run until it gave up.
   line the phrase stands (the line of a call that gave up says `not run` last, after the labels it
   quotes), the gate breaks the phrase with a hyphen once, where the call's label is settled. It does not
   refuse the label: a name is no reason to lose a run. Decided 2026-12-16.
+- **Nor in a hold's first line, as a waiting line quotes it.** `do not run suites` is a natural thing for
+  a hold to say, and it put `not run` into a line that only waits. The quote gets the label's hyphen; the
+  hold's file is not touched, and its path is quoted as it is, for whoever opens it.
 - **The gate's files are the interface for other programs,** as a documented format with a version
   ([guide](guide.md#reading-the-gates-state)). `waits_on` says in one word what `reason` says in a
   sentence, so no program takes the sentence apart.

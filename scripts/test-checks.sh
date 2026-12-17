@@ -3645,7 +3645,7 @@ lines_read_as_stops() {
 # shown_label LABEL — prints what the gate calls a run given --label LABEL.
 shown_label() {
     local shown_text=''
-    label_without_stop_phrases shown_text "$1"
+    text_without_stop_phrases shown_text "$1"
     printf '%s' "$shown_text"
 }
 

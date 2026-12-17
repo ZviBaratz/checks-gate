@@ -111,8 +111,9 @@ windows_read_lane() {
 
 # window_file_reason KIND PATH — prints why the registered file blocks and
 # returns 0; returns 1 (printing nothing) when it is absent or its directory is
-# truly gone (windows_missing_dirs reports that). A hold quotes its first line; a
-# window names how long it has been open.
+# truly gone (windows_missing_dirs reports that). A hold quotes its first line, with
+# no stop's phrase left in it (text_without_stop_phrases, words.sh); a window names
+# how long it has been open. A path is printed as it is, for whoever opens it.
 window_file_reason() {
     local kind=$1 file_path=$2 directory=${2%/*} directory_state
     # A directory that is gone is a known fact, not a doubt: nothing there can
@@ -135,6 +136,7 @@ window_file_reason() {
     if [[ $kind == "$WINDOW_KIND_HOLD" ]]; then
         local first_line=''
         IFS= read -r first_line <"$file_path" || true
+        text_without_stop_phrases first_line "$first_line"
         printf 'hold %s in force: %s' "$file_path" "$first_line"
         return 0
     fi
