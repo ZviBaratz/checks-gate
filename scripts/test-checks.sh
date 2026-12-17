@@ -3754,7 +3754,8 @@ rc=$(run_checks -- "$PROGRAM_LABELLED_KILLED")
 check "a label made from the command is kept from a stop's phrase too" \
       "$rc:$(out_has 'checks: kill-ed — stopped 1 process'):$(lines_read_as_stops)" "0:1:0"
 
-# The first line of a hold is the other free text a waiting line quotes.
+# A waiting line quotes two more free texts: the first line of a hold, and an
+# unparsable line of a registry file.
 scope_root
 HOLD_FILE="$ROOT/lane/HOLD"
 mkdir -p "$ROOT/lane" || cannot_run "making $ROOT/lane"
@@ -3765,6 +3766,22 @@ rc=$(run_checks -- "${MARK_RAN[@]}")
 check "a waiting line that quotes a hold with a stop's phrase is not read as a stop, and the journal has the same form" \
       "$rc:$(ran_marker):$(out_has "waiting: hold $HOLD_FILE in force: do not-run suites: the last one was kill-ed"):$(lines_read_as_stops):$(journal_field reason)" \
       "75:not-run:1:1:hold $HOLD_FILE in force: do not-run suites: the last one was kill-ed"
+
+# A registry file's name is a path, and is quoted as it is, for whoever opens it.
+scope_root
+register_lane killed $'do not run suites:\tthe last one was killed'
+rc=$(blocking_reason_status)
+check "an unparsable registry line is quoted with no stop's phrase, its file and line number as they are" \
+      "$rc:$(out_has "$WINDOWS_DIR/killed:1: unparsable registry line: do not-run suites: the last one was kill-ed")" \
+      "0:1"
+
+scope_root
+register_lane example 'do not run suites: the last one was killed'
+short_wait
+rc=$(run_checks -- "${MARK_RAN[@]}")
+check "a waiting line that quotes an unparsable registry line with a stop's phrase is not read as a stop, and the journal has the same form" \
+      "$rc:$(ran_marker):$(out_has "waiting: $WINDOWS_DIR/example:1: unparsable registry line: do not-run suites: the last one was kill-ed"):$(lines_read_as_stops):$(journal_field reason)" \
+      "75:not-run:1:1:$WINDOWS_DIR/example:1: unparsable registry line: do not-run suites: the last one was kill-ed"
 
 check "each stop's phrase in a label is broken by a hyphen, wherever and however often it stands" \
       "$(shown_label 'not run|stopped at the run limit|stopped: starved|killed|NOT RUN, Killed, killedkilled')" \
@@ -4953,7 +4970,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=334
+EXPECTED_ROWS=336
 
 # ==============================================================================
 section "the count this table is documented as running"
