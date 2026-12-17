@@ -2858,9 +2858,16 @@ readonly THIRD_LEFT_MIB=$(( (LEFT_MIB + 2) / 3 ))
 readonly QUARTER_LEFT_MIB=$(( HALF_LEFT_MIB / 2 ))
 readonly REST_OF_HALF_LEFT_MIB=$(( HALF_LEFT_MIB - QUARTER_LEFT_MIB ))
 readonly UNDER_REST_OF_HALF_LEFT_MIB=$(( REST_OF_HALF_LEFT_MIB - 1 ))
+# A figure more than twice what the run's files hold: they hold KEPT_MIB, and
+# the rest of it is files the run deleted or memory it did not write.
+readonly TOO_HIGH_LEFT_MIB=170
+readonly KEPT_MIB=80
+# The least that is said, and a MiB less.
+readonly LEAST_LEFT_MIB_IN_FILES=64
+readonly UNDER_LEAST_LEFT_MIB_IN_FILES=63
 # What the line says in place of a folder, when the files account for what was
 # left and no one folder does.
-readonly SPREAD_FILES_TEXT='in files spread over several places, or in a folder another program wrote to as well'
+readonly SPREAD_FILES_TEXT='in files spread over several places, or in a folder that holds more than that'
 # Two folders that fit beside the run's own of LEFT_MIB: one larger and closer
 # (106%), one smaller and farther (86%).
 readonly CLOSE_LARGER_MIB=74
@@ -2997,6 +3004,24 @@ rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/first/f
 check "files in two folders that hold half of what was left together are enough to say it, and a MiB less is not" \
       "$said_at_half $rc:$(said_left):$(journal_field detail)" \
       "0:1:left_mib=$LEFT_MIB 0:0:unplaced_mib=$LEFT_MIB"
+
+# The figure is too high, not the files wrong: what the run did leave is said by
+# what its files hold, and only the rest is the journal's alone.
+left_root
+too_high_held_bytes=$(( ALREADY_HELD_BYTES + TOO_HIGH_LEFT_MIB * 1024 * 1024 ))
+rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$KEPT_MIB")
+check "of a figure more than twice what the run's files hold, what they hold is said, with the folder, and the journal has the rest" \
+      "$rc:$(out_has "left $KEPT_MIB MiB in memory when it ended, most likely $MEMORY_DIR/kept ($KEPT_MIB MiB)"):$(journal_field detail)" \
+      "0:1:unplaced_mib=$(( TOO_HIGH_LEFT_MIB - KEPT_MIB )) left_mib=$KEPT_MIB left_path=$MEMORY_DIR/kept"
+
+left_root
+rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$LEAST_LEFT_MIB_IN_FILES")
+said_at_least_left="$rc:$(said_left):$(journal_field detail)"
+left_root
+rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$UNDER_LEAST_LEFT_MIB_IN_FILES")
+check "of such a figure, files of 64 MiB are said, and of 63 MiB not" \
+      "$said_at_least_left $rc:$(said_left):$(journal_field detail)" \
+      "0:1:unplaced_mib=$(( TOO_HIGH_LEFT_MIB - LEAST_LEFT_MIB_IN_FILES )) left_mib=$LEAST_LEFT_MIB_IN_FILES left_path=$MEMORY_DIR/kept 0:0:unplaced_mib=$TOO_HIGH_LEFT_MIB"
 
 # A folder many runs share, as pytest's is, was there before: only what the run
 # wrote in it counts, and the folder named is the deepest that holds all of
@@ -4925,7 +4950,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=332
+EXPECTED_ROWS=334
 
 # ==============================================================================
 section "the count this table is documented as running"
