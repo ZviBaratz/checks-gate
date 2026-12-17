@@ -3017,11 +3017,13 @@ check "of a figure more than twice what the run's files hold, what they hold is 
 left_root
 rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$LEAST_LEFT_MIB_IN_FILES")
 said_at_least_left="$rc:$(said_left):$(journal_field detail)"
+# Each run has a root of its own, so the first one's folder is noted here.
+least_left_dir="$MEMORY_DIR/kept"
 left_root
 rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$UNDER_LEAST_LEFT_MIB_IN_FILES")
 check "of such a figure, files of 64 MiB are said, and of 63 MiB not" \
       "$said_at_least_left $rc:$(said_left):$(journal_field detail)" \
-      "0:1:unplaced_mib=$(( TOO_HIGH_LEFT_MIB - LEAST_LEFT_MIB_IN_FILES )) left_mib=$LEAST_LEFT_MIB_IN_FILES left_path=$MEMORY_DIR/kept 0:0:unplaced_mib=$TOO_HIGH_LEFT_MIB"
+      "0:1:unplaced_mib=$(( TOO_HIGH_LEFT_MIB - LEAST_LEFT_MIB_IN_FILES )) left_mib=$LEAST_LEFT_MIB_IN_FILES left_path=$least_left_dir 0:0:unplaced_mib=$TOO_HIGH_LEFT_MIB"
 
 # A folder many runs share, as pytest's is, was there before: only what the run
 # wrote in it counts, and the folder named is the deepest that holds all of
