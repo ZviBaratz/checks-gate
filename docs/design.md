@@ -419,6 +419,9 @@ held 764 MiB of the 852 MiB that ended runs had in the slice.
   that were not there. So the files written during the run have to hold, all together, at least half of
   the figure, the bound one folder has. A figure that files do not account for is
   `unplaced_mib` in the journal, so its rate can still be read; older lines have it as `left_mib`.
+- **A figure that is too high hides no files.** A run that left 80 MiB and deleted 170 of its own read as
+  having left 205 to 214 in 3 of 215 runs under load. Its files are less than half of that, but they are
+  there, so from 64 MiB what they hold is said in place of the figure.
 - **64 MiB,** 3% of the slice's swap: of what was in `/tmp` that day the one folder passed it, and the
   next largest that could be a run's took 17.5.
 

@@ -3116,6 +3116,7 @@ left_folder_found() {
     printf -v TEST_MEMORY_FILE_DIRS '%s:' "$@"
     TEST_MEMORY_FILE_DIRS=${TEST_MEMORY_FILE_DIRS%:}
     RUN_STARTED_AT=$since
+    weigh_written_files
     find_left_folder "$left_bytes"
     printf '%s' "$LEFT_FOLDER"
 }

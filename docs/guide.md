@@ -337,10 +337,11 @@ checks: npm test — left 764 MiB in memory when it ended, most likely /tmp/suit
   `/tmp/pytest-of-you`, which other runs share, unless something else of yours wrote in that shared
   folder while it ran. `checks` cannot tell whose a file is.
 - **When no entry fits, all of them together decide.** If what was written in them adds up to at least
-  half of the size, the line says the files are spread over several places, or in a folder another
-  program wrote to as well. If it adds up to less, nothing is said: the kernel's figure can be late and
-  still count files the run has deleted itself, or hold shared memory the run did not write, and then
-  there is nothing to delete. The journal keeps that size as `unplaced_mib=N`.
+  half of the size, the line says the files are spread over several places, or in a folder that holds
+  more than that. If it adds up to less, the size is not the files': the kernel's figure can be late and
+  still count files the run has deleted itself, or hold shared memory the run did not write. The line
+  then says what the files hold, when that is 64 MiB or more, and nothing when it is less. The journal
+  keeps the rest, or all of it when nothing is said, as `unplaced_mib=N`.
 - **A control character in a folder's name is shown as a space,** here and in the advice to a starved
   run, so a name cannot break the line. The journal keeps the name as it is, except a line break or
   a tab, which become a space there too.
@@ -422,7 +423,7 @@ awk -F'\t' '$2 == "gave-up"' ~/.local/state/checks/journal.tsv     # every call 
 | `run_s` | seconds run, counted poll by poll |
 | `peak_mib` | the scope's `memory.peak`, page cache included; empty when unknown |
 | `leftovers` | how many processes were stopped after the command returned |
-| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did, with `starved_total_s=N`, all the seconds it starved, and `starved_breaks=N`, how often that time was broken while the run went on; after a break, for each of `breaks_memory=N`, `breaks_swap=N` and `breaks_stall=N` that is not 0, how many breaks found the slice under its memory limit, under its swap limit, or the run hardly stalled (one break can count under several), and `breaks_unread=N` when a file could not be read, or a limit of the slice was `max`; `beside=N`, how many other runs were live when it started or when it ended, whichever is more, when any were; `passed_head=1` when it started ahead of the head of the queue; `behind_exclusive_s=N`, the seconds of its wait spent while an exclusive run was live and its `checks` alive, on a `gave-up` or `interrupted` line too, when there were any; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB, or `unplaced_mib=N` in their place when the files written during the run do not account for it, which the run is not told. The path is last, as it may hold spaces |
+| `detail` | what a placement check found, the reason for a fallback, the `CHECKS_ADMITTED` a nested call honoured, or why one was stale; `starved_s=N`, the longest the run starved in a row, when it did, with `starved_total_s=N`, all the seconds it starved, and `starved_breaks=N`, how often that time was broken while the run went on; after a break, for each of `breaks_memory=N`, `breaks_swap=N` and `breaks_stall=N` that is not 0, how many breaks found the slice under its memory limit, under its swap limit, or the run hardly stalled (one break can count under several), and `breaks_unread=N` when a file could not be read, or a limit of the slice was `max`; `beside=N`, how many other runs were live when it started or when it ended, whichever is more, when any were; `passed_head=1` when it started ahead of the head of the queue; `behind_exclusive_s=N`, the seconds of its wait spent while an exclusive run was live and its `checks` alive, on a `gave-up` or `interrupted` line too, when there were any; and `left_mib=N left_path=PATH`, what it left in memory and most likely where, from 64 MiB; before them, or in their place, `unplaced_mib=N`, what no file written during the run accounts for, which the run is not told. The path is last, as it may hold spaces |
 | `repository` | the repository the call ran in, so that worktrees of one repository count as one. In a git checkout, or a linked worktree of one: its origin's `owner/name`, the last two segments of the origin's path, with the host and any user or token left out. When the origin names none, or there is no origin: the main checkout's full path; for a submodule, or a repository made with `git init --separate-git-dir`, the path of its git directory. Anywhere else: the working directory's full path. A path starts with `/` and an `owner/name` never does. Lines written before this column was added end at `detail` |
 
 - **Events:** `started`, `ended`, `gave-up`, `interrupted`, `nested`, `stale-admission`,
@@ -846,8 +847,12 @@ exec checks [options] -- "$@"
   whose `checks` was killed journals no end: what it left is then counted as left by the run
   that outlived it.
 - **A run can still be told it left memory that it did not,** when the kernel's figure is wrong and
-  another program of yours wrote at least half as much to `/tmp` while the run was live: `checks`
-  cannot tell whose a file is.
+  another program of yours wrote at least half as much, or 64 MiB, to `/tmp` while the run was live:
+  `checks` cannot tell whose a file is.
+- **What a run leaves where the search does not see it is in the journal only,** as `unplaced_mib=N`: in
+  a folder you cannot read, in a file of another user id, such as a container's, in a tmpfs other than
+  `/tmp`, `/dev/shm` and `$XDG_RUNTIME_DIR`, or in a System V segment, which stays until `ipcrm` removes
+  it. `checks` cannot tell these from a wrong figure.
 - **Children started through the service manager leave the scope.** A suite's child started with
   `systemd-run --user` or by D-Bus activation runs outside the run's scope: neither contained nor
   stopped with it. A `checks` call from such a child is not inside the admitted scope. It reads
