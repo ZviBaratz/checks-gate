@@ -90,14 +90,15 @@ trap command test mkdir rm sleep : true echo exit "
     readonly SHELL_RESERVED_WORDS=' if then elif else fi for while until do done case esac in select function time coproc '
 fi
 
-# text_without_stop_phrases VARIABLE TEXT — sets VARIABLE to TEXT, a label or the
-# first line of a hold's file, as the gate shows it: on one line, each control
-# character a space, and with every phrase of STOP_PHRASES in it, in any letter
-# case, broken by a hyphen: `not-run`, `kill-ed`. The hyphen takes the place of
-# the phrase's first space, or stands before the end of a phrase of one word.
-# Both are free text, and a waiting line quotes the labels of other calls and
-# the hold in force, so a phrase left in one would make a line that only waits
-# read as a stop.
+# text_without_stop_phrases VARIABLE TEXT — sets VARIABLE to TEXT, a label, the
+# first line of a hold's file or an unparsable registry line, as the gate shows
+# it: on one line, each control character a space, and with every phrase of
+# STOP_PHRASES in it, in any letter case, broken by a hyphen: `not-run`,
+# `kill-ed`. The hyphen takes the place of the phrase's first space, or stands
+# before the end of a phrase of one word.
+# Each is free text, and a waiting line quotes the labels of other calls, the
+# hold in force and a registry line it cannot parse, so a phrase left in one
+# would make a line that only waits read as a stop.
 text_without_stop_phrases() {
     # Bytes, so that a letter's lower case is as long as the letter.
     local LC_ALL=C

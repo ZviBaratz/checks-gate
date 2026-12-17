@@ -33,8 +33,8 @@
 # the gate by its shape, a phrase right after the line's dash: a line that is not a stop and is written
 # that way is seen only by the pinned count of stops per phrase, so one that comes with a stop losing
 # the same phrase passes. A phrase that a line puts together from two texts passes, and so does one in
-# text that is not the code's, such as a path (scripts/test-checks.sh has the rows for a label and for
-# a hold's first line). It knows a function that prints a `checks:` line around its text by a `printf`
+# text that is not the code's, such as a path (scripts/test-checks.sh has the rows for a label, for
+# a hold's first line and for an unparsable registry line). It knows a function that prints a `checks:` line around its text by a `printf`
 # of `checks:` that is given "$1".
 #
 # Requires: bash >= 5.1.
