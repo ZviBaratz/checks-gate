@@ -69,6 +69,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A run is told it left memory only when files account for it.** The line said `in files checks could
+  not place; until they are deleted …` also when there was nothing to delete: the kernel's figure was
+  late and still counted files the run had deleted itself, or held shared memory the run did not write.
+  Now the files written during the run have to hold at least half of the figure, all together. When they
+  do and no one folder fits, the line says they are spread over several places, or in a folder that holds
+  more than that. When they do not, the line says what they hold, from 64 MiB, or nothing, and the
+  journal's `detail` has what they do not account for as `unplaced_mib=N`.
 - **A folder whose name starts with a tab is named with it,** as is a file at the top of `/tmp`
   whose name ends with one: the line named a folder that did not exist, or another of the same name.
   And the search for that folder sums what a run wrote in one `awk` pass, where it read each file in

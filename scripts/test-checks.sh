@@ -2851,6 +2851,23 @@ readonly ALREADY_HELD_BYTES=893386752
 readonly OTHER_PROGRAM_MIB=200
 # What a run left, written as two files of half of it.
 readonly HALF_LEFT_MIB=$(( LEFT_MIB / 2 ))
+# A folder with a third of what the run left, rounded up: too little to be named.
+readonly THIRD_LEFT_MIB=$(( (LEFT_MIB + 2) / 3 ))
+# Two folders that together hold exactly half of what the run left, and the
+# second one a MiB smaller.
+readonly QUARTER_LEFT_MIB=$(( HALF_LEFT_MIB / 2 ))
+readonly REST_OF_HALF_LEFT_MIB=$(( HALF_LEFT_MIB - QUARTER_LEFT_MIB ))
+readonly UNDER_REST_OF_HALF_LEFT_MIB=$(( REST_OF_HALF_LEFT_MIB - 1 ))
+# A figure more than twice what the run's files hold: they hold KEPT_MIB, and
+# the rest of it is files the run deleted or memory it did not write.
+readonly TOO_HIGH_LEFT_MIB=170
+readonly KEPT_MIB=80
+# The least that is said, and a MiB less.
+readonly LEAST_LEFT_MIB_IN_FILES=64
+readonly UNDER_LEAST_LEFT_MIB_IN_FILES=63
+# What the line says in place of a folder, when the files account for what was
+# left and no one folder does.
+readonly SPREAD_FILES_TEXT='in files spread over several places, or in a folder that holds more than that'
 # Two folders that fit beside the run's own of LEFT_MIB: one larger and closer
 # (106%), one smaller and farther (86%).
 readonly CLOSE_LARGER_MIB=74
@@ -2934,17 +2951,27 @@ left_root
 rc=$(run_leaving "$ALREADY_HELD_BYTES" 0)
 left_when_swapped_out="$rc:$(said_left):$(journal_field detail)"
 left_root
-rc=$(run_leaving "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" 0)
+rc=$(run_leaving "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" 0 "$MEMORY_DIR/own/file" "$LEFT_MIB")
 check "swap and RAM are counted together: earlier files swapped out are not the run's, its own in swap are" \
-      "$left_when_swapped_out $rc:$(said_left):$(journal_field detail)" "0:0: 0:1:left_mib=$LEFT_MIB"
+      "$left_when_swapped_out $rc:$(said_left):$(journal_field detail)" \
+      "0:0: 0:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/own"
 
 left_root
-rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEAST_LEFT_BYTES - 1 ))")
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEAST_LEFT_BYTES - 1 ))" "$MEMORY_DIR/own/file" 64)
 left_just_under="$rc:$(said_left):$(journal_field detail)"
 left_root
-rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEAST_LEFT_BYTES ))")
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEAST_LEFT_BYTES ))" "$MEMORY_DIR/own/file" 64)
 check "a byte under 64 MiB is not said, and 64 MiB is" \
-      "$left_just_under $rc:$(said_left):$(journal_field detail)" "0:0: 0:1:left_mib=64"
+      "$left_just_under $rc:$(said_left):$(journal_field detail)" \
+      "0:0: 0:1:left_mib=64 left_path=$MEMORY_DIR/own"
+
+# The kernel's figure can be late, and count files the run has deleted itself;
+# and a run can be charged for shared memory it did not write. There is no file
+# to delete then, so the caller is told nothing.
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))")
+check "memory that no file written during the run accounts for is not said, and the journal keeps it under another name" \
+      "$rc:$(wc -c <"$T/out"):$(journal_field detail)" "0:0:unplaced_mib=$LEFT_MIB"
 
 # Another program fills /tmp while the run lives: more than the run left in all.
 # It is the only folder written, so nothing but the bound keeps it from being
@@ -2952,13 +2979,51 @@ check "a byte under 64 MiB is not said, and 64 MiB is" \
 left_root
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/other/file" "$OTHER_PROGRAM_MIB")
 check "a larger folder another program wrote meanwhile is not blamed on the run" \
-      "$rc:$(journal_field detail):$(out_has "$MEMORY_DIR/other"):$(out_has 'in files checks could not place')" \
+      "$rc:$(journal_field detail):$(out_has "$MEMORY_DIR/other"):$(out_has "$SPREAD_FILES_TEXT")" \
       "0:left_mib=$LEFT_MIB:0:1"
 
 left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/first/file" "$THIRD_LEFT_MIB" \
+    "$MEMORY_DIR/second/file" "$THIRD_LEFT_MIB" "$MEMORY_DIR/third/file" "$THIRD_LEFT_MIB")
+check "three folders with a third each of what the run left: it is said, and none of them is named" \
+      "$rc:$(said_left):$(journal_field detail):$(out_has "$SPREAD_FILES_TEXT"):$(out_has "$MEMORY_DIR")" \
+      "0:1:left_mib=$LEFT_MIB:1:0"
+
+left_root
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/small/file" 34)
-check "a folder with less than half of what the run left is not named" \
-      "$rc:$(said_left):$(journal_field detail):$(out_has "$MEMORY_DIR/small")" "0:1:left_mib=$LEFT_MIB:0"
+check "a folder with less than half of what the run left, and no other file: nothing is said" \
+      "$rc:$(said_left):$(journal_field detail):$(out_has "$MEMORY_DIR/small")" "0:0:unplaced_mib=$LEFT_MIB:0"
+
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/first/file" "$QUARTER_LEFT_MIB" \
+    "$MEMORY_DIR/second/file" "$REST_OF_HALF_LEFT_MIB")
+said_at_half="$rc:$(said_left):$(journal_field detail)"
+left_root
+rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/first/file" "$QUARTER_LEFT_MIB" \
+    "$MEMORY_DIR/second/file" "$UNDER_REST_OF_HALF_LEFT_MIB")
+check "files in two folders that hold half of what was left together are enough to say it, and a MiB less is not" \
+      "$said_at_half $rc:$(said_left):$(journal_field detail)" \
+      "0:1:left_mib=$LEFT_MIB 0:0:unplaced_mib=$LEFT_MIB"
+
+# The figure is too high, not the files wrong: what the run did leave is said by
+# what its files hold, and only the rest is the journal's alone.
+left_root
+too_high_held_bytes=$(( ALREADY_HELD_BYTES + TOO_HIGH_LEFT_MIB * 1024 * 1024 ))
+rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$KEPT_MIB")
+check "of a figure more than twice what the run's files hold, what they hold is said, with the folder, and the journal has the rest" \
+      "$rc:$(out_has "left $KEPT_MIB MiB in memory when it ended, most likely $MEMORY_DIR/kept ($KEPT_MIB MiB)"):$(journal_field detail)" \
+      "0:1:unplaced_mib=$(( TOO_HIGH_LEFT_MIB - KEPT_MIB )) left_mib=$KEPT_MIB left_path=$MEMORY_DIR/kept"
+
+left_root
+rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$LEAST_LEFT_MIB_IN_FILES")
+said_at_least_left="$rc:$(said_left):$(journal_field detail)"
+# Each run has a root of its own, so the first one's folder is noted here.
+least_left_dir="$MEMORY_DIR/kept"
+left_root
+rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$UNDER_LEAST_LEFT_MIB_IN_FILES")
+check "of such a figure, files of 64 MiB are said, and of 63 MiB not" \
+      "$said_at_least_left $rc:$(said_left):$(journal_field detail)" \
+      "0:1:unplaced_mib=$(( TOO_HIGH_LEFT_MIB - LEAST_LEFT_MIB_IN_FILES )) left_mib=$LEAST_LEFT_MIB_IN_FILES left_path=$least_left_dir 0:0:unplaced_mib=$TOO_HIGH_LEFT_MIB"
 
 # A folder many runs share, as pytest's is, was there before: only what the run
 # wrote in it counts, and the folder named is the deepest that holds all of
@@ -3053,6 +3118,7 @@ left_folder_found() {
     printf -v TEST_MEMORY_FILE_DIRS '%s:' "$@"
     TEST_MEMORY_FILE_DIRS=${TEST_MEMORY_FILE_DIRS%:}
     RUN_STARTED_AT=$since
+    weigh_written_files
     find_left_folder "$left_bytes"
     printf '%s' "$LEFT_FOLDER"
 }
@@ -3256,7 +3322,7 @@ left_root
 export CHECKS_TEST_MAX_RUN_S=$ROW_STARVED_LIMIT_S STUB_STOP_FAIL=1
 # shellcheck disable=SC2016  # the words are the inner shell's, by design
 rc=$(run_checks -- bash -c '"$@"; exec sleep 30' _ "${LEAVE_FILES[@]}" \
-    "$ROOT/cgroup/$CONTAINED_SLICE_NAME" 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))")
+    "$ROOT/cgroup/$CONTAINED_SLICE_NAME" 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/own/file" "$LEFT_MIB")
 check "a run that could not be stopped still uses its memory: nothing is called left" \
       "$rc:$(said_left):$(journal_field detail)" "124:0:"
 unset STUB_STOP_FAIL
@@ -3265,7 +3331,7 @@ unset STUB_STOP_FAIL
 
 left_root
 rc=$(run_checks --exclusive -- "${LEAVE_FILES[@]}" "$ROOT/cgroup/$CONTAINED_SLICE_NAME" \
-    0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))")
+    0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/own/file" "$LEFT_MIB")
 check "an exclusive run is not told of what checks.slice holds: it is not in it" \
       "$rc:$(said_left):$(journal_field detail)" "0:0:"
 
@@ -3274,7 +3340,7 @@ left_in_doubt=''
 for doubtful_file in memory.stat memory.swap.current; do
     left_root
     rm "$ROOT/cgroup/$CONTAINED_SLICE_NAME/$doubtful_file" || cannot_run "removing $doubtful_file"
-    rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))")
+    rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/own/file" "$LEFT_MIB")
     left_in_doubt+="$rc:$(wc -c <"$T/out"):$(journal_field detail) "
     left_root
     rc=$(run_checks -- rm "$ROOT/cgroup/$CONTAINED_SLICE_NAME/$doubtful_file")
@@ -3286,9 +3352,10 @@ check "a slice file that cannot be read: the run ends as itself, and nothing is 
 # After a boot the slice has no directory until its first run makes it.
 left_root
 rm -r "$ROOT/cgroup/${CONTAINED_SLICE_NAME:?}" || cannot_run "removing the slice's directory"
-rc=$(run_leaving 0 "$LEFT_BYTES")
+rc=$(run_leaving 0 "$LEFT_BYTES" "$MEMORY_DIR/own/file" "$LEFT_MIB")
 check "the first run in a slice not made yet is told what it left: the slice held nothing before" \
-      "$rc:$(said_left):$(journal_field detail | grep -o 'left_mib=.*')" "0:1:left_mib=$LEFT_MIB"
+      "$rc:$(said_left):$(journal_field detail | grep -o 'left_mib=.*')" \
+      "0:1:left_mib=$LEFT_MIB left_path=$MEMORY_DIR/own"
 
 # --- the advice to a starved run names what was left ---
 # journal_left LABEL MIB PATH — journals a run that ended and left PATH.
@@ -4568,10 +4635,12 @@ check "a run killed at the ceiling beside another is told the ceiling is for the
 stop_holders
 
 # --- what a run left in memory, beside another run ---
-# A command that changes what the neighbour's scope and the slice hold while it
-# runs: SCOPE_DIR SCOPE_SHMEM_BYTES SLICE_DIR SLICE_SHMEM_BYTES.
+# A command during which the neighbour writes FILE, of MIB, and its scope and
+# the slice come to hold it: SCOPE_DIR SCOPE_SHMEM_BYTES SLICE_DIR
+# SLICE_SHMEM_BYTES FILE MIB.
 # shellcheck disable=SC2016  # the words are the inner shell's, by design
 SET_NEIGHBOUR_AND_SLICE=(bash -c '
+    mkdir -p -- "${5%/*}" && fallocate -l "$6MiB" -- "$5" &&
     printf "anon 4096\nshmem %s\n" "$2" >"$1/memory.stat" &&
     printf "anon 4096\nshmem %s\nshmem_thp 1\n" "$4" >"$3/memory.stat"' _)
 # neighbour_holds BYTES — the live holder `neighbour` holds BYTES in files in
@@ -4589,9 +4658,9 @@ start_holder neighbour
 neighbour_holds "$NEIGHBOUR_HELD_BYTES"
 rc=$(run_checks --label "$LEFT_ROW_LABEL" -- "${SET_NEIGHBOUR_AND_SLICE[@]}" "$(holder_scope_dir neighbour)" \
     "$(( NEIGHBOUR_HELD_BYTES + LEFT_BYTES ))" "$ROOT/cgroup/$CONTAINED_SLICE_NAME" \
-    "$(( ALREADY_HELD_BYTES + NEIGHBOUR_HELD_BYTES + LEFT_BYTES ))")
+    "$(( ALREADY_HELD_BYTES + NEIGHBOUR_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/neighbour/file" "$LEFT_MIB")
 check "what a live neighbour came to hold while a run ran is not counted as left by that run" \
-      "$rc:$(said_left):$(detail_fields left_mib)" "0:0:"
+      "$rc:$(said_left):$(detail_fields left_mib unplaced_mib)" "0:0:"
 stop_holders
 
 left_root
@@ -4607,15 +4676,16 @@ start_holder neighbour
 set_slice_held 0 "$(( ALREADY_HELD_BYTES + NEIGHBOUR_HELD_BYTES ))"
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + NEIGHBOUR_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/beside/file" "$LEFT_MIB")
 check "beside a neighbour whose scope cannot be read, a run is told nothing of what it left" \
-      "$rc:$(said_left):$(detail_fields left_mib)" "0:0:"
+      "$rc:$(said_left):$(detail_fields left_mib unplaced_mib)" "0:0:"
 stop_holders
 
 # A command that journals another call's end event, dated now, then makes the
 # slice hold more, as LEAVE_FILES does: JOURNAL KIND PID RUN_SECONDS, then
-# SLICE_DIR SWAP_BYTES SHMEM_BYTES.
+# SLICE_DIR SWAP_BYTES SHMEM_BYTES FILE MIB.
 # shellcheck disable=SC2016  # the words are the inner shell's, by design
 JOURNAL_ANOTHER_END_THEN_LEAVE=(bash -c '
-    journal_path=$1 kind=$2 pid=$3 run_seconds=$4 slice_dir=$5 swap_bytes=$6 shmem_bytes=$7
+    journal_path=$1 kind=$2 pid=$3 run_seconds=$4 slice_dir=$5 swap_bytes=$6 shmem_bytes=$7 file=$8 file_mib=$9
+    mkdir -p -- "${file%/*}" && fallocate -l "${file_mib}MiB" -- "$file" || exit 2
     printf "%s\tended\t%s\tanother\tcheckout\t%s\t100\t0.000\t\t0\tyes\t%s\t5\t0\t\n" \
         "$(date +%Y-%m-%dT%H:%M:%S%z)" "$kind" "$pid" "$run_seconds" >>"$journal_path" || exit 2
     printf "%s\n" "$swap_bytes" >"$slice_dir/memory.swap.current"
@@ -4627,12 +4697,13 @@ readonly ANOTHER_CALL_PID=1
 # RUN_SECONDS (empty: it only waited); prints the exit status.
 run_leaving_after_another_end() {
     run_checks --label "$LEFT_ROW_LABEL" -- "${JOURNAL_ANOTHER_END_THEN_LEAVE[@]}" "$JOURNAL" "$1" \
-        "$ANOTHER_CALL_PID" "$2" "$ROOT/cgroup/$CONTAINED_SLICE_NAME" 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))"
+        "$ANOTHER_CALL_PID" "$2" "$ROOT/cgroup/$CONTAINED_SLICE_NAME" 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" \
+        "$MEMORY_DIR/own/file" "$LEFT_MIB"
 }
 left_root
 rc=$(run_leaving_after_another_end heavy 1.000)
 check "a run during which another heavy run ended is told nothing: what was left may be the other's" \
-      "$rc:$(said_left):$(detail_fields left_mib)" "0:0:"
+      "$rc:$(said_left):$(detail_fields left_mib unplaced_mib)" "0:0:"
 left_root
 rc=$(run_leaving_after_another_end exclusive 1.000)
 left_after_an_exclusive_end="$rc:$(said_left):$(detail_fields left_mib)"
@@ -4882,7 +4953,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=329
+EXPECTED_ROWS=334
 
 # ==============================================================================
 section "the count this table is documented as running"

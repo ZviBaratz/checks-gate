@@ -13,6 +13,14 @@
 # its own scope, and is left out both times; and a run during which another
 # heavy run ended is told nothing, since the difference is then not its own.
 #
+# The figure alone is not enough to say it. The kernel brings memory.stat up to
+# date late, so files the run deleted itself can still be counted; and a run can
+# be charged for shared memory it did not write. The caller has no file to
+# delete for either. So the figure is said only when the files written during
+# the run, all together, hold at least half of it. When they hold less, what
+# they hold is said in its place, from LEAST_LEFT_MIB, and the journal keeps the
+# rest as `unplaced_mib`; or all of the figure, when nothing is said.
+#
 # Which folder is a guess, since the kernel does not tell whose a page is: of
 # the entries of /tmp in which files were written during the run, the one whose
 # size is closest to what was left, as long as it can account for it. Other
@@ -36,7 +44,8 @@ readonly MEMORY_STAT_FILE=memory.stat
 readonly SWAP_USE_FILE=memory.swap.current
 # The most and the least of what was left that the folder named may hold. The
 # most is over 100: files that ended runs left may be deleted during the run,
-# which makes what it left read as less.
+# which makes what it left read as less. The least is also what all the files
+# written during the run must hold together for the figure itself to be said.
 readonly LEFT_FOLDER_MOST_PERCENT=110
 readonly LEFT_FOLDER_LEAST_PERCENT=50
 # find's %b counts blocks of this many bytes, whatever the filesystem's own.
@@ -192,23 +201,17 @@ weigh_entries() {
         }'
 }
 
-# find_left_folder LEFT_BYTES — sets LEFT_FOLDER to where this user's files
-# written since RUN_STARTED_AT most likely account for LEFT_BYTES, and
-# LEFT_FOLDER_BYTES to what they take. Each entry of a memory directory
-# (find_memory_dirs) is weighed by what such files take in it (weigh_entries):
-# of the entries that can account for LEFT_BYTES (LEFT_FOLDER_LEAST_PERCENT to
-# LEFT_FOLDER_MOST_PERCENT of it), the one closest to it wins. LEFT_FOLDER is
-# the deepest folder in that entry that holds every one of those files: a
-# folder many runs share is not named whole. It is empty when no entry can
-# account for LEFT_BYTES. A file's change time decides: cp and npm set a
-# modification time of old. The entries are weighed in the order of their
-# paths' bytes, so of two equally close the first by name wins, and which is
-# named never follows the order of bash's hash or awk's.
-find_left_folder() {
-    local left_bytes=$1 entry_bytes entry_path folder_below entry_distance best_distance=''
-    local -a sorted_entry_paths=()
-    local -A bytes_by_entry=() folder_below_by_entry=()
-    LEFT_FOLDER='' LEFT_FOLDER_BYTES=0
+# weigh_written_files — weighs this user's files changed since RUN_STARTED_AT,
+# by entry of a memory directory (find_memory_dirs, weigh_entries): sets
+# WRITTEN_BYTES_BY_ENTRY to what they take in each, WRITTEN_FOLDER_BY_ENTRY to
+# the deepest folder below the memory directory that holds every one of them,
+# and WRITTEN_FILES_BYTES to what they take in all, whoever of this user's
+# programs wrote them: 0 when there is none, or no memory directory. A file's
+# change time decides: cp and npm set a modification time of old.
+weigh_written_files() {
+    local entry_bytes entry_path folder_below
+    declare -gA WRITTEN_BYTES_BY_ENTRY=() WRITTEN_FOLDER_BY_ENTRY=()
+    WRITTEN_FILES_BYTES=0
     find_memory_dirs
     (( ${#MEMORY_DIRS[@]} > 0 )) || return 0
     # One pass per entry, not per file. With IFS empty, read keeps a tab or a
@@ -217,15 +220,31 @@ find_left_folder() {
     while IFS= read -r -d '' entry_bytes && IFS= read -r -d '' entry_path &&
           IFS= read -r -d '' folder_below; do
         [[ $entry_bytes =~ ^[0-9]+$ ]] || continue
-        bytes_by_entry[$entry_path]=$entry_bytes
-        folder_below_by_entry[$entry_path]=$folder_below
+        WRITTEN_BYTES_BY_ENTRY[$entry_path]=$entry_bytes
+        WRITTEN_FOLDER_BY_ENTRY[$entry_path]=$folder_below
+        WRITTEN_FILES_BYTES=$(( WRITTEN_FILES_BYTES + entry_bytes ))
     done < <(find "${MEMORY_DIRS[@]}" -xdev -type f -user "$UID" -newerct "@$RUN_STARTED_AT" \
                   -printf '%b\0%H\0%P\0' 2>/dev/null | weigh_entries)
-    (( ${#bytes_by_entry[@]} > 0 )) || return 0
+}
+
+# find_left_folder LEFT_BYTES — sets LEFT_FOLDER to where the files
+# weigh_written_files weighed most likely account for LEFT_BYTES, and
+# LEFT_FOLDER_BYTES to what they take. Of the entries that can account for
+# LEFT_BYTES (LEFT_FOLDER_LEAST_PERCENT to LEFT_FOLDER_MOST_PERCENT of it), the
+# one closest to it wins. LEFT_FOLDER is the deepest folder in that entry that
+# holds every one of those files: a folder many runs share is not named whole.
+# It is empty when no entry can account for LEFT_BYTES. The entries are weighed
+# in the order of their paths' bytes, so of two equally close the first by name
+# wins, and which is named never follows the order of bash's hash or awk's.
+find_left_folder() {
+    local left_bytes=$1 entry_bytes entry_path entry_distance best_distance=''
+    local -a sorted_entry_paths=()
+    LEFT_FOLDER='' LEFT_FOLDER_BYTES=0
+    (( ${#WRITTEN_BYTES_BY_ENTRY[@]} > 0 )) || return 0
     # A path may hold any byte but NUL, a line break too.
-    mapfile -t -d '' sorted_entry_paths < <(printf '%s\0' "${!bytes_by_entry[@]}" | LC_ALL=C sort -z)
+    mapfile -t -d '' sorted_entry_paths < <(printf '%s\0' "${!WRITTEN_BYTES_BY_ENTRY[@]}" | LC_ALL=C sort -z)
     for entry_path in "${sorted_entry_paths[@]}"; do
-        entry_bytes=${bytes_by_entry[$entry_path]}
+        entry_bytes=${WRITTEN_BYTES_BY_ENTRY[$entry_path]}
         (( entry_bytes * WHOLE_PERCENT <= left_bytes * LEFT_FOLDER_MOST_PERCENT &&
            entry_bytes * WHOLE_PERCENT >= left_bytes * LEFT_FOLDER_LEAST_PERCENT )) || continue
         entry_distance=$(( entry_bytes - left_bytes ))
@@ -233,7 +252,7 @@ find_left_folder() {
         if [[ -z $best_distance ]] || (( entry_distance < best_distance )); then
             # The entry's path less its name is the memory directory, and the
             # folder below that starts with the entry's name.
-            LEFT_FOLDER="${entry_path%/*}/${folder_below_by_entry[$entry_path]}"
+            LEFT_FOLDER="${entry_path%/*}/${WRITTEN_FOLDER_BY_ENTRY[$entry_path]}"
             LEFT_FOLDER_BYTES=$entry_bytes best_distance=$entry_distance
         fi
     done
@@ -251,22 +270,37 @@ set_printable_path() {
 # when it left LEAST_LEFT_MIB or more in memory, says on stderr how much and
 # most likely where, and adds `left_mib=N`, and `left_path=PATH` when a folder
 # accounts for it, to the end event's detail. The path comes last there, since
-# it may hold spaces. Says nothing when the scope is still populated: a run that
-# could not be stopped has left nothing yet. Says nothing either when another
-# heavy run has ended since this one started (another_heavy_run_ended_since):
-# what that one left would be counted as this one's.
+# it may hold spaces. When the files written during the run hold less than
+# LEFT_FOLDER_LEAST_PERCENT of it together, the figure is too high, or not of
+# files: says what those files hold in its place, when that is LEAST_LEFT_MIB or
+# more, and adds the rest as `unplaced_mib=N`, first; when it is less, says
+# nothing, and `unplaced_mib=N` is the whole figure. Says nothing when the scope
+# is still populated: a run that could not be stopped has left nothing yet. Says
+# nothing either when another heavy run has ended since this one started
+# (another_heavy_run_ended_since): what that one left would be counted as this
+# one's.
 report_left_in_memory() {
     local held_bytes left_bytes left_mib folder_text
+    local least_left_bytes=$(( LEAST_LEFT_MIB * BYTES_PER_MIB ))
     [[ -n ${HELD_BEFORE_RUN_BYTES-} ]] || return 0
     scope_populated_state "$RUN_SCOPE_DIR" && return 0
     another_heavy_run_ended_since "$RUN_STARTED_JOURNAL_TIME" && return 0
     read_slice_held_bytes held_bytes || return 0
     left_bytes=$(( held_bytes - HELD_BEFORE_RUN_BYTES ))
-    (( left_bytes >= LEAST_LEFT_MIB * BYTES_PER_MIB )) || return 0
+    (( left_bytes >= least_left_bytes )) || return 0
+    weigh_written_files
+    if (( WRITTEN_FILES_BYTES * WHOLE_PERCENT < left_bytes * LEFT_FOLDER_LEAST_PERCENT )); then
+        if (( WRITTEN_FILES_BYTES < least_left_bytes )); then
+            add_run_detail "unplaced_mib=$(( left_bytes / BYTES_PER_MIB ))"
+            return 0
+        fi
+        add_run_detail "unplaced_mib=$(( (left_bytes - WRITTEN_FILES_BYTES) / BYTES_PER_MIB ))"
+        left_bytes=$WRITTEN_FILES_BYTES
+    fi
     left_mib=$(( left_bytes / BYTES_PER_MIB ))
     add_run_detail "left_mib=$left_mib"
     find_left_folder "$left_bytes"
-    folder_text='in files checks could not place'
+    folder_text='in files spread over several places, or in a folder that holds more than that'
     if [[ -n $LEFT_FOLDER ]]; then
         set_printable_path "$LEFT_FOLDER"
         folder_text="most likely $PRINTABLE_PATH ($(( LEFT_FOLDER_BYTES / BYTES_PER_MIB )) MiB)"
