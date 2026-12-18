@@ -2949,10 +2949,11 @@ allocated_bytes() {
 # rest_of_too_high_mib FILE — prints what the journal keeps as `unplaced_mib`
 # when TOO_HIGH_LEFT_MIB was left and FILE is the only file written: the figure
 # less what FILE takes (allocated_bytes), in whole MiB rounded down. FILE can
-# take a block more than its size. MEMORY_DIR stands for a /tmp held in memory
-# but lies on $TMPDIR's filesystem, and on ext4 a file whose free space is split
-# into more than four extents takes a block for their index: one more than the
-# MiB it was given, and the rest is then a MiB less.
+# take more than its size. MEMORY_DIR stands for a /tmp held in memory but lies
+# on $TMPDIR's filesystem, and on ext4 a file split into more than four extents,
+# as files are when free space is fragmented, takes a block for their index, and
+# one more for every 340 extents after that. Then the rest is a MiB less than
+# the figure less the MiB FILE was given.
 rest_of_too_high_mib() {
     local file_bytes
     file_bytes=$(allocated_bytes "$1") || exit 2
