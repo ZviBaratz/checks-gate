@@ -3783,6 +3783,86 @@ check "a waiting line that quotes an unparsable registry line with a stop's phra
       "$rc:$(ran_marker):$(out_has "waiting: $WINDOWS_DIR/example:1: unparsable registry line: do not-run suites: the last one was kill-ed"):$(lines_read_as_stops):$(journal_field reason)" \
       "75:not-run:1:1:$WINDOWS_DIR/example:1: unparsable registry line: do not-run suites: the last one was kill-ed"
 
+# A free text can be long: a hold's first line or a registry line can hold
+# thousands of a stop's phrases. A waiting call quotes it at every check of the
+# windows, so its cost is paid on every poll. QUOTE_LIMIT_MS comes from row 4x11's
+# measurement of this text: 31 ms at a load of 17 on an 8-core laptop, and 9.5 s
+# while each phrase found began the search again from the start of the text.
+readonly LONG_FREE_TEXT_PHRASE_COUNT=4000
+readonly QUOTE_LIMIT_MS=1000
+readonly MICROSECONDS_PER_MILLISECOND=1000
+readonly MILLISECONDS_PER_SECOND=1000
+# A call behind the long text polls this often, so that its cap plus one poll,
+# GIVE_UP_LIMIT_MS, leaves room for a loaded machine above the 1 s a call takes
+# to give up behind a short hold.
+readonly GIVE_UP_ROW_POLL_S=1
+readonly GIVE_UP_LIMIT_MS=$(( (SHORT_MAX_WAIT_S + GIVE_UP_ROW_POLL_S) * MILLISECONDS_PER_SECOND ))
+printf -v LONG_FREE_TEXT '%*s' "$LONG_FREE_TEXT_PHRASE_COUNT" ''
+LONG_FREE_TEXT=${LONG_FREE_TEXT// /killed }
+readonly LONG_FREE_TEXT
+readonly LONG_FREE_TEXT_QUOTED=${LONG_FREE_TEXT//killed/kill-ed}
+# time_within LIMIT_MS COMMAND... — runs COMMAND with its stdout and stderr to
+# $T/out. Prints `within` when it took less than LIMIT_MS, else `slow:<ms>ms`.
+time_within() {
+    local limit_ms=$1 start_us elapsed_ms
+    shift
+    start_us=${EPOCHREALTIME/[.,]/}
+    "$@" >"$T/out" 2>&1
+    elapsed_ms=$(( (${EPOCHREALTIME/[.,]/} - start_us) / MICROSECONDS_PER_MILLISECOND ))
+    if (( elapsed_ms < limit_ms )); then
+        printf within
+    else
+        printf 'slow:%dms' "$elapsed_ms"
+    fi
+}
+# out_is TEXT — prints `same` when $T/out is TEXT exactly, else `differs`: the
+# long texts are too long to show in a failed row.
+out_is() {
+    if [[ $(<"$T/out") == "$1" ]]; then printf same; else printf differs; fi
+}
+# run_checks_keeping_status ARGS... — runs `checks ARGS...` as run_checks does,
+# its lines to stdout and stderr, and writes its exit status to $T/status.
+run_checks_keeping_status() {
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" "$@"
+    printf '%s' "$?" >"$T/status"
+}
+# give_up_row_wait — makes every later call of the row give up after
+# SHORT_MAX_WAIT_S, checking the windows every GIVE_UP_ROW_POLL_S.
+give_up_row_wait() {
+    short_wait
+    export CHECKS_TEST_POLL_S=$GIVE_UP_ROW_POLL_S
+}
+
+check "a label of $LONG_FREE_TEXT_PHRASE_COUNT phrases is quoted with each broken, within ${QUOTE_LIMIT_MS} ms" \
+      "$(time_within "$QUOTE_LIMIT_MS" shown_label "$LONG_FREE_TEXT"):$(out_is "$LONG_FREE_TEXT_QUOTED")" \
+      "within:same"
+
+scope_root
+LONG_HOLD_FILE="$ROOT/lane/HOLD"
+mkdir -p "$ROOT/lane" || cannot_run "making $ROOT/lane"
+printf '%s\n' "$LONG_FREE_TEXT" >"$LONG_HOLD_FILE" || cannot_run "writing $LONG_HOLD_FILE"
+register_lane example "hold $LONG_HOLD_FILE"
+check "a hold whose first line is $LONG_FREE_TEXT_PHRASE_COUNT phrases is quoted with each broken, within ${QUOTE_LIMIT_MS} ms" \
+      "$(time_within "$QUOTE_LIMIT_MS" windows_blocking_reason):$(out_is "hold $LONG_HOLD_FILE in force: $LONG_FREE_TEXT_QUOTED")" \
+      "within:same"
+give_up_row_wait
+check "a call behind that hold gives up within its cap plus one poll, ${GIVE_UP_LIMIT_MS} ms" \
+      "$(time_within "$GIVE_UP_LIMIT_MS" run_checks_keeping_status -- "${MARK_RAN[@]}"):$(<"$T/status"):$(ran_marker):$(lines_read_as_stops)" \
+      "within:75:not-run:1"
+
+scope_root
+register_lane example "$LONG_FREE_TEXT"
+check "an unparsable registry line of $LONG_FREE_TEXT_PHRASE_COUNT phrases is quoted with each broken, within ${QUOTE_LIMIT_MS} ms" \
+      "$(time_within "$QUOTE_LIMIT_MS" windows_blocking_reason):$(out_is "$WINDOWS_DIR/example:1: unparsable registry line: $LONG_FREE_TEXT_QUOTED")" \
+      "within:same"
+give_up_row_wait
+check "a call behind that registry line gives up within its cap plus one poll, ${GIVE_UP_LIMIT_MS} ms" \
+      "$(time_within "$GIVE_UP_LIMIT_MS" run_checks_keeping_status -- "${MARK_RAN[@]}"):$(<"$T/status"):$(ran_marker):$(lines_read_as_stops)" \
+      "within:75:not-run:1"
+
+check "two copies of a phrase that share a letter are both broken" \
+      "$(shown_label 'not runot run, KILLEDkilled')" "not-runot-run, KILL-EDkill-ed"
+
 check "each stop's phrase in a label is broken by a hyphen, wherever and however often it stands" \
       "$(shown_label 'not run|stopped at the run limit|stopped: starved|killed|NOT RUN, Killed, killedkilled')" \
       "not-run|stopped-at the run limit|stopped:-starved|kill-ed|NOT-RUN, Kill-ed, kill-edkill-ed"
@@ -4970,7 +5050,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=336
+EXPECTED_ROWS=342
 
 # ==============================================================================
 section "the count this table is documented as running"
