@@ -2843,6 +2843,10 @@ section "what a run leaves in memory"
 
 # 64 MiB, written down here for the same reason as the slice values.
 readonly LEAST_LEFT_BYTES=67108864
+readonly BYTES_IN_A_MIB=$(( 1024 * 1024 ))
+# find's %b counts blocks of this many bytes, written down here for the same
+# reason as the slice values.
+readonly FIND_PRINTF_BLOCK_BYTES=512
 readonly LEFT_MIB=70
 readonly LEFT_BYTES=$(( LEFT_MIB * 1024 * 1024 ))
 # What ended runs already held when the run started.
@@ -2934,6 +2938,27 @@ run_leaving() {
 said_left() {
     grep -c -F 'in memory when it ended' "$T/out"
 }
+# allocated_bytes FILE — prints what FILE takes on its filesystem, as find
+# counts it.
+allocated_bytes() {
+    local block_count
+    block_count=$(find "$1" -maxdepth 0 -printf '%b')
+    [[ $block_count =~ ^[0-9]+$ ]] || cannot_run "reading what $1 takes"
+    printf '%s' "$(( block_count * FIND_PRINTF_BLOCK_BYTES ))"
+}
+# rest_of_too_high_mib FILE — prints what the journal keeps as `unplaced_mib`
+# when TOO_HIGH_LEFT_MIB was left and FILE is the only file written: the figure
+# less what FILE takes (allocated_bytes), in whole MiB rounded down. FILE can
+# take more than its size. MEMORY_DIR stands for a /tmp held in memory but lies
+# on $TMPDIR's filesystem, and on ext4 a file split into more than four extents,
+# as files are when free space is fragmented, takes a block for their index, and
+# one more for every 340 extents after that. Then the rest is a MiB less than
+# the figure less the MiB FILE was given.
+rest_of_too_high_mib() {
+    local file_bytes
+    file_bytes=$(allocated_bytes "$1") || exit 2
+    printf '%s' "$(( (TOO_HIGH_LEFT_MIB * BYTES_IN_A_MIB - file_bytes) / BYTES_IN_A_MIB ))"
+}
 
 left_root
 rc=$(run_leaving 0 "$(( ALREADY_HELD_BYTES + LEFT_BYTES ))" "$MEMORY_DIR/left here/suite/file" "$LEFT_MIB")
@@ -3012,18 +3037,19 @@ too_high_held_bytes=$(( ALREADY_HELD_BYTES + TOO_HIGH_LEFT_MIB * 1024 * 1024 ))
 rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$KEPT_MIB")
 check "of a figure more than twice what the run's files hold, what they hold is said, with the folder, and the journal has the rest" \
       "$rc:$(out_has "left $KEPT_MIB MiB in memory when it ended, most likely $MEMORY_DIR/kept ($KEPT_MIB MiB)"):$(journal_field detail)" \
-      "0:1:unplaced_mib=$(( TOO_HIGH_LEFT_MIB - KEPT_MIB )) left_mib=$KEPT_MIB left_path=$MEMORY_DIR/kept"
+      "0:1:unplaced_mib=$(rest_of_too_high_mib "$MEMORY_DIR/kept/file") left_mib=$KEPT_MIB left_path=$MEMORY_DIR/kept"
 
 left_root
 rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$LEAST_LEFT_MIB_IN_FILES")
 said_at_least_left="$rc:$(said_left):$(journal_field detail)"
-# Each run has a root of its own, so the first one's folder is noted here.
+# Each run has a root of its own, so the first one's folder and rest are noted here.
 least_left_dir="$MEMORY_DIR/kept"
+least_left_rest_mib=$(rest_of_too_high_mib "$least_left_dir/file")
 left_root
 rc=$(run_leaving 0 "$too_high_held_bytes" "$MEMORY_DIR/kept/file" "$UNDER_LEAST_LEFT_MIB_IN_FILES")
 check "of such a figure, files of 64 MiB are said, and of 63 MiB not" \
       "$said_at_least_left $rc:$(said_left):$(journal_field detail)" \
-      "0:1:unplaced_mib=$(( TOO_HIGH_LEFT_MIB - LEAST_LEFT_MIB_IN_FILES )) left_mib=$LEAST_LEFT_MIB_IN_FILES left_path=$least_left_dir 0:0:unplaced_mib=$TOO_HIGH_LEFT_MIB"
+      "0:1:unplaced_mib=$least_left_rest_mib left_mib=$LEAST_LEFT_MIB_IN_FILES left_path=$least_left_dir 0:0:unplaced_mib=$TOO_HIGH_LEFT_MIB"
 
 # A folder many runs share, as pytest's is, was there before: only what the run
 # wrote in it counts, and the folder named is the deepest that holds all of
@@ -3122,17 +3148,6 @@ left_folder_found() {
     find_left_folder "$left_bytes"
     printf '%s' "$LEFT_FOLDER"
 }
-# allocated_bytes FILE — prints what FILE takes on its filesystem, as find
-# counts it.
-allocated_bytes() {
-    local block_count
-    block_count=$(find "$1" -maxdepth 0 -printf '%b')
-    [[ $block_count =~ ^[0-9]+$ ]] || cannot_run "reading what $1 takes"
-    printf '%s' "$(( block_count * FIND_PRINTF_BLOCK_BYTES ))"
-}
-# find's %b counts blocks of this many bytes, written down here for the same
-# reason as the slice values.
-readonly FIND_PRINTF_BLOCK_BYTES=512
 # The function-level rows' files, small, and left sizes around them.
 readonly SPARSE_FILE_KIB=4096
 readonly REAL_FILE_KIB=3072
@@ -3459,7 +3474,6 @@ readonly SMALL_NEED_MIB=512
 # A peak above a holder's default need of 1536 MiB: with it counted, a second
 # default need passes the budget (5000 + 1536), and by need alone it would not.
 readonly GROWN_PEAK_MIB=5000
-readonly BYTES_IN_A_MIB=$(( 1024 * 1024 ))
 # With this much available a need of 512 MiB clears the floor (2560), and the
 # largest need (10240) does not.
 readonly PASSING_ROW_AVAILABLE_MIB=3000

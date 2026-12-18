@@ -81,6 +81,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Two rows of `scripts/test-checks.sh` no longer fail now and then on a fragmented disk.** "Of such a figure,
+  files of 64 MiB are said, and of 63 MiB not" and "of a figure more than twice what the run's files hold" expected
+  `unplaced_mib` to be the figure less the MiB the file was given. On ext4, where the table's stand-in for `/tmp`
+  lies, a file split into more than four extents takes a block more for their index, and the figure read 105 for
+  106, or 89 for 90. The rows now take what the file takes, as the gate counts it. The gate and its journal are
+  unchanged.
 - **A long hold or registry line no longer makes a waiting call late.** A waiting call quotes the hold's
   first line, or a registry line it cannot parse, at every check of the windows, with a stop's words given
   a hyphen. Each phrase found began the search again from the start of the text, so a line of 4,000
