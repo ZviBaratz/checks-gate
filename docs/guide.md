@@ -7,7 +7,7 @@ and how it is tested. The reasoning behind each choice is in [design.md](design.
 ## What it does
 
 `checks` is one gate for heavy check suites on a workstation where many shells and agents share
-the memory: test suites, `pre-commit run --all-files`, linters, builds. Each call:
+the memory: what [is heavy](#what-is-heavy) is below. Each call:
 
 1. takes a ticket in one queue, shared by every shell and project of the user;
 2. waits until no registered window or hold blocks it, it is next in the queue or may pass the
@@ -25,8 +25,7 @@ What it does not do:
 
 - **It enforces nothing.** A suite is gated only when its caller runs it through `checks`.
   Nothing rewrites commands, and CI or a server runs the same scripts without the gate.
-- **It is not meant for light work:** one test file, a linter on one file, a pre-commit hook
-  on staged files at commit time.
+- **It is not meant for light work:** what [is light](#what-is-heavy) is below.
 - **It never runs a command twice.** A call runs its command at most once: contained, or, when
   no scope could be made, once in place.
 - **It is not a job queue.** There is no daemon, no submit-and-poll, and no state that outlives
@@ -36,6 +35,16 @@ What it does not do:
 - **It runs at most two heavy commands at a time, for one user, on one machine.** The queue lives in the
   user's runtime directory and the slice in the user's own systemd manager, so another user's
   calls have a queue and a slice of their own.
+
+## What is heavy
+
+- **Heavy:** a test run, a build, a linter or type-check, or `pre-commit` on all files, that runs 30 s or more. A whole
+  suite, a build, a type-check of the tree and `pre-commit` on all files are wrapped from the first run, anything else once
+  the hook has named it.
+- **Light:** under 30 s, whatever its kind. What a session has seen end well under 30 s it runs directly.
+
+These are the skill's "Heavy" and "Light" lines, [skills/checks/SKILL.md](../skills/checks/SKILL.md), the
+list's one home. `scripts/test-skill.sh` fails when this guide or the README says them otherwise.
 
 ## Requirements
 
@@ -958,13 +967,15 @@ systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-syst
 **`scripts/test-install.sh`** (46 rows, hermetic) is the table for `install.sh`: a throwaway
 `HOME`, a stand-in `systemctl` and a cgroup mount of plain files.
 
-**`scripts/test-skill.sh`** (89 rows, hermetic) is the table for the skill an agent reads,
+**`scripts/test-skill.sh`** (108 rows, hermetic) is the table for the skill an agent reads,
 [skills/checks/SKILL.md](../skills/checks/SKILL.md). Every option and exit status the skill names is one the code has, and
 every one the code has for a caller is in the skill's tables. Each statement of a limit has a row of its own, in words the
 skill uses once, and holds its constant's value; a duration or an amount of memory with no row fails. Each message of the gate
 the skill quotes is in the code, and each journal column it names is in its place. The phrases it reads a stop of the gate
-from are said by the code's stops alone, and are the ones the code keeps out of labels and holds. Each rule is also run on copies of the
-skill and of the code with one thing changed, where it must fail. It compares names and numbers, never the advice beside them.
+from are said by the code's stops alone, and are the ones the code keeps out of labels and holds. Its "Heavy" line names the kinds of
+run that are heavy at 30 s or more and those wrapped from the first run, as [What is heavy](#what-is-heavy) has them; the description
+names the same kinds, this guide and the README hold its two lines as it has them, and none of the three says the earlier list. Each
+rule is also run on copies of the skill, of the code and of the two documents with one thing changed, where it must fail. It compares names and numbers, never the advice beside them.
 
 **`scripts/test-checks-format.sh`** (125 rows, hermetic) is the table for
 [what other programs read](#reading-the-gates-state): every documented key in files the gate and the
