@@ -152,9 +152,10 @@ window_file_reason() {
 # windows_blocking_reason — prints the first reason a registered hold or window
 # blocks and returns 0 when something blocks or cannot be told; prints nothing
 # and returns 1 when everything is clear (or the registry directory is gone).
-# Lanes are read in name order, lines in file order.
+# Lanes are read in name order, lines in file order. A line that cannot be
+# parsed is quoted with no stop's phrase left in it (text_without_stop_phrases).
 windows_blocking_reason() {
-    local lane_files lane_file lane_text line line_number parse_status
+    local lane_files lane_file lane_text line line_number parse_status shown_line
     lane_files=$(windows_lane_files)
     case $? in
         0) ;;
@@ -179,7 +180,10 @@ windows_blocking_reason() {
             case $parse_status in
                 1) continue ;;
                 2)
-                    printf '%s:%d: unparsable registry line: %s' "$lane_file" "$line_number" "$line"
+                    # Free text, as a hold's first line is; the file's path is
+                    # quoted as it is, for whoever opens it.
+                    text_without_stop_phrases shown_line "$line"
+                    printf '%s:%d: unparsable registry line: %s' "$lane_file" "$line_number" "$shown_line"
                     return 0
                     ;;
             esac

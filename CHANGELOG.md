@@ -47,6 +47,9 @@ All notable changes to this project are documented here. The format follows
 - **Nor does the first line of a hold, where a waiting line quotes it:** `do not run suites` is quoted as
   `do not-run suites`, in the waiting lines, `--status` and the journal alike. The hold's file and path
   stay as they are.
+- **Nor does an unparsable line of a registry file,** the one other free text a waiting line quotes:
+  `FILE:LINE: unparsable registry line: do not-run suites`, everywhere the hold's line is so. The
+  registry file, its path and the line's number stay as they are.
 - **A wait behind an `--exclusive` run is not counted toward giving up.** A call gives up with 75 once
   it has waited an hour not counting the polls in which an exclusive run had the machine, so a call
   behind a measurement keeps its place. Its wait line says `a measurement has the machine to itself:
