@@ -1,6 +1,6 @@
 ---
 name: checks
-description: Use when about to run a test suite, a build, a linter over a whole tree or `pre-commit run --all-files` on a machine where `checks` is on PATH, when a `checks` call waits or ends with status 75, 122, 124 or 137, or when measuring how fast something runs there.
+description: Use when about to start a test run, a build, a linter or type-check, or `pre-commit` on all files, which is heavy when it runs 30 s or more, on a machine where `checks` is on PATH, when a `checks` call waits or ends with status 75, 122, 124 or 137, or when measuring how fast something runs there.
 ---
 
 # Heavy runs through `checks`
@@ -12,8 +12,10 @@ command once inside a memory limit, and passes its output and exit status throug
 checks -- pytest -q > test.log 2>&1; echo "status $?"
 ```
 
-- **Heavy:** a whole suite, a build, a linter over the tree, `pre-commit run --all-files`. Wrap these.
-- **Light:** one test file, a linter on one file, the hooks of a commit. Run these directly.
+- **Heavy:** a test run, a build, a linter or type-check, or `pre-commit` on all files, that runs 30 s or more. A whole
+  suite, a build, a type-check of the tree and `pre-commit` on all files are wrapped from the first run, anything else once
+  the hook has named it.
+- **Light:** under 30 s, whatever its kind. What a session has seen end well under 30 s it runs directly.
 - **You wrap the command; a script never wraps itself.** A `checks` call inside a run starts at once, as part of it.
 
 ## The call

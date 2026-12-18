@@ -19,6 +19,15 @@
 #   `checks:` line of the code is read, and how many stops say each phrase is pinned. No other text
 #   of the code holds one, such as the reason a waiting line quotes from a variable.
 # - The code keeps the same phrases out of the labels and the holds its lines quote (STOP_PHRASES).
+# - What is heavy (decision 187 (a) of the workflow review, 2026-12-18) has one home, the skill's
+#   "Heavy" and "Light" lines. The Heavy line names the kinds of run that are heavy at 30 s or more, and
+#   the kinds wrapped from the first run; the Light line says the rest. The description names the same
+#   kinds, README.md and docs/guide.md hold the two lines as the skill has them, and none of the three
+#   says the earlier list. A script reads the kinds as heavy_kinds and first_run_kinds do: the Heavy
+#   bullet, its wrapped lines joined with one space (as bullet_line does), then its text after its
+#   marker and before ", that runs 30 s or more.", cut at each ", " with a
+#   leading "or " dropped; and the next sentence before " are wrapped from the first run", cut at each
+#   ", " and " and ", its first letter in lower case.
 # - Each of those rules is shown to fail: it is run on copies of the skill, and of the code, with one
 #   thing changed.
 #
@@ -99,6 +108,26 @@ NOT_LINE_TEXTS_WITH_STOP_PHRASE=(
 )
 # The words that open the skill's list of journal columns.
 JOURNAL_LEGEND_MARKER='Its columns:'
+# What is heavy: the skill's two lines that say it, which README.md and docs/guide.md hold as they are.
+DOCUMENTS_WITH_THE_LIST=(README.md docs/guide.md)
+HEAVY_LINE_MARKER='- **Heavy:** '
+LIGHT_LINE_MARKER='- **Light:** '
+# The time at which a run of a heavy kind is heavy, in the words of the three texts.
+HEAVY_THRESHOLD_WORDS='30 s'
+# What ends the Heavy line's list of heavy kinds, and the next sentence's list of kinds wrapped from the
+# first run.
+HEAVY_KINDS_END=", that runs $HEAVY_THRESHOLD_WORDS or more."
+FIRST_RUN_KINDS_END=' are wrapped from the first run'
+# The rest of the Heavy line, after the kinds wrapped from the first run.
+HEAVY_LINE_TAIL=', anything else once the hook has named it.'
+# The kinds of decision 187 (a), in its words: the names the hook and the rule carry.
+EXPECTED_HEAVY_KINDS='a test run;a build;a linter or type-check;`pre-commit` on all files;'
+EXPECTED_FIRST_RUN_KINDS='a whole suite;a build;a type-check of the tree;`pre-commit` on all files;'
+EXPECTED_LIGHT_LINE="${LIGHT_LINE_MARKER}under $HEAVY_THRESHOLD_WORDS, whatever its kind. What a session has seen end well under $HEAVY_THRESHOLD_WORDS it runs directly."
+# What the description says right after the Heavy line's kinds.
+DESCRIPTION_THRESHOLD_WORDS=", which is heavy when it runs $HEAVY_THRESHOLD_WORDS or more"
+# The list before decision 187 (a): a linter over the tree heavy at any length, one test file light.
+EARLIER_LIST_PHRASES=('a linter over the tree' 'a linter over a whole tree' 'one test file' 'a linter on one file')
 # A limit in words: an amount of memory, a duration, or a number of four digits or more.
 LIMIT_PHRASE_PATTERN='[0-9]+ ?(MiB|GiB)\b|\b(half an|an|one|two|three|four|five|six|ten|twenty|thirty|[0-9]+) (hours?|minutes?|seconds?)\b|\bthe hour\b|\b[0-9]{4,}\b'
 # Each statement of a limit in the skill: its constant, the constant's value, and the words, which
@@ -500,6 +529,87 @@ front_matter_problems() {
         printf 'the description is not plain YAML: %s\n' "$(grep -oE -- "$FRONT_MATTER_BREAK_PATTERN" <<< "$description" | head -n 1)"
 }
 
+# --- what is heavy ------------------------------------------------------------------
+
+# bullet_line FILE MARKER — prints each bullet of FILE, outside its fenced code, that opens with MARKER,
+# its continuation lines joined to it with one space.
+bullet_line() {
+    awk -v marker="$2" '
+        collecting {
+            if ($0 ~ /^  +[^ -]/) { continuation = $0; sub(/^ +/, "", continuation); text = text " " continuation; next }
+            print text; collecting = 0
+        }
+        /^ *```/ { fenced = !fenced; next }
+        !fenced && index($0, marker) == 1 { text = $0; collecting = 1 }
+        END { if (collecting) print text }' "$1"
+}
+
+# heavy_kinds_text FILE — prints the Heavy line's list of heavy kinds as written, or nothing when the
+# line does not say it.
+heavy_kinds_text() {
+    local heavy_line
+    heavy_line=$(bullet_line "$1" "$HEAVY_LINE_MARKER")
+    [[ $heavy_line == "$HEAVY_LINE_MARKER"*"$HEAVY_KINDS_END"* ]] || return 0
+    heavy_line=${heavy_line#"$HEAVY_LINE_MARKER"}
+    printf '%s\n' "${heavy_line%%"$HEAVY_KINDS_END"*}"
+}
+
+# heavy_kinds FILE — prints each heavy kind the Heavy line names, one a line.
+heavy_kinds() {
+    heavy_kinds_text "$1" | sed -E 's/, /\n/g' | sed -E 's/^or //'
+}
+
+# first_run_kinds FILE — prints each kind the Heavy line wraps from the first run, one a line, its
+# first letter in lower case.
+first_run_kinds() {
+    local heavy_line kind
+    heavy_line=$(bullet_line "$1" "$HEAVY_LINE_MARKER")
+    [[ $heavy_line == *"$HEAVY_KINDS_END "*"$FIRST_RUN_KINDS_END"* ]] || return 0
+    heavy_line=${heavy_line#*"$HEAVY_KINDS_END "}
+    heavy_line=${heavy_line%%"$FIRST_RUN_KINDS_END"*}
+    while IFS= read -r kind; do
+        printf '%s\n' "${kind,}"
+    done < <(sed -E 's/, | and /\n/g' <<< "$heavy_line")
+}
+
+# heavy_line_problems FILE — prints one line for each part of the Heavy and Light lines that is not
+# what decision 187 (a) says, besides the kinds.
+heavy_line_problems() {
+    [[ $(bullet_line "$1" "$HEAVY_LINE_MARKER") == *"$FIRST_RUN_KINDS_END$HEAVY_LINE_TAIL" ]] ||
+        printf 'the Heavy line does not end: %s\n' "$FIRST_RUN_KINDS_END$HEAVY_LINE_TAIL"
+    [[ $(bullet_line "$1" "$LIGHT_LINE_MARKER") == "$EXPECTED_LIGHT_LINE" ]] ||
+        printf 'the Light line is not: %s\n' "$EXPECTED_LIGHT_LINE"
+}
+
+# description_list_problems SKILL — prints a line when SKILL's description does not name the Heavy
+# line's kinds, as written there, and the time at which they are heavy.
+description_list_problems() {
+    local description kinds_text
+    description=$(sed -nE '2,/^---$/s/^description: (.+)$/\1/p' "$1")
+    kinds_text=$(heavy_kinds_text "$1")
+    [[ -n $kinds_text && $description == *"$kinds_text$DESCRIPTION_THRESHOLD_WORDS"* ]] ||
+        printf 'the description does not say: %s\n' "$kinds_text$DESCRIPTION_THRESHOLD_WORDS"
+}
+
+# list_copy_problems SKILL DOCUMENT — prints a line for each of the skill's Heavy and Light lines that
+# DOCUMENT does not hold as SKILL has it, once.
+list_copy_problems() {
+    local marker
+    for marker in "$HEAVY_LINE_MARKER" "$LIGHT_LINE_MARKER"; do
+        [[ $(bullet_line "$2" "$marker") == "$(bullet_line "$1" "$marker")" ]] ||
+            printf 'not as the skill has it: %s\n' "$marker"
+    done
+}
+
+# earlier_list_phrases FILE — prints each phrase of the list before decision 187 (a) that FILE holds.
+earlier_list_phrases() {
+    local phrase
+    for phrase in "${EARLIER_LIST_PHRASES[@]}"; do
+        grep -qiF -- "$phrase" "$1" && printf 'says the earlier list: %s\n' "$phrase"
+    done
+    return 0
+}
+
 # --- copies with one thing changed -----------------------------------------------------
 
 # changed_skill SED_EXPRESSION — prints the path of a copy of the skill changed by SED_EXPRESSION.
@@ -525,6 +635,17 @@ changed_tree() {
     printf '%s' "$T/tree"
 }
 
+# changed_document FILE SED_EXPRESSION — prints the path of a copy of the checkout's FILE changed by
+# SED_EXPRESSION.
+changed_document() {
+    sed -E "$2" "$REPOSITORY_DIR/$1" > "$T/document.md"
+    if cmp -s "$REPOSITORY_DIR/$1" "$T/document.md"; then
+        printf 'changed nothing: %s\n' "$2" >&2
+        return 1
+    fi
+    printf '%s' "$T/document.md"
+}
+
 # --- the rows ----------------------------------------------------------------------------
 
 echo "=== the skill as a skill ==="
@@ -535,7 +656,7 @@ check "its description says when to use it" "${DESCRIPTION:0:8}" "Use when"
 check "its description is within the format's limit" \
       "$(( ${#DESCRIPTION} <= MAX_DESCRIPTION_BYTES ))" "1"
 check "its description is plain YAML" "$(front_matter_problems "$SKILL_FILE")" ""
-SKILL=$(changed_skill 's/^(description: Use when about to run a test suite)/\1 #1/') || fatal "a copy could not be changed: see any failed row above"
+SKILL=$(changed_skill 's/^(description: Use when)/\1 #1/') || fatal "a copy could not be changed: see any failed row above"
 check "a description with a comment mark fails" "$(front_matter_problems "$SKILL")" "the description is not plain YAML:  #"
 
 echo
@@ -704,10 +825,54 @@ TREE=$(changed_tree lib/words.sh "/^ *readonly -a STOP_PHRASES=/s/ 'killed'//") 
 check "a phrase the code stops keeping out of labels fails" \
       "$(missing_from 'left in labels:' "$(code_stop_phrases "$TREE")" "$(stop_phrases "$SKILL_FILE")")" "left in labels: killed"
 
+echo
+echo "=== what is heavy ==="
+check "the Heavy line names the kinds of decision 187 (a)" \
+      "$(heavy_kinds "$SKILL_FILE" | tr '\n' ';')" "$EXPECTED_HEAVY_KINDS"
+check "the Heavy line names the kinds wrapped from the first run" \
+      "$(first_run_kinds "$SKILL_FILE" | tr '\n' ';')" "$EXPECTED_FIRST_RUN_KINDS"
+check "the Heavy and Light lines say the rest of decision 187 (a)" "$(heavy_line_problems "$SKILL_FILE")" ""
+check "the description names the Heavy line's kinds and their time" "$(description_list_problems "$SKILL_FILE")" ""
+for document in "${DOCUMENTS_WITH_THE_LIST[@]}"; do
+    check "$document holds the Heavy and Light lines as the skill has them" \
+          "$(list_copy_problems "$SKILL_FILE" "$REPOSITORY_DIR/$document")" ""
+done
+for text in skills/checks/SKILL.md "${DOCUMENTS_WITH_THE_LIST[@]}"; do
+    check "$text does not say the earlier list" "$(earlier_list_phrases "$REPOSITORY_DIR/$text")" ""
+done
+SKILL=$(changed_skill 's/^(- \*\*Heavy:\*\* a test run, a build), a linter or type-check/\1/') || fatal "a copy could not be changed: see any failed row above"
+check "a kind dropped from the Heavy line fails" \
+      "$(heavy_kinds "$SKILL" | tr '\n' ';')" "${EXPECTED_HEAVY_KINDS/a linter or type-check;/}"
+SKILL=$(changed_skill 's/^(- \*\*Heavy:\*\* .*), that runs 30 s or more\./\1, that runs 60 s or more./') || fatal "a copy could not be changed: see any failed row above"
+check "another time in the Heavy line fails" "$(heavy_kinds "$SKILL")" ""
+SKILL=$(changed_skill 's/^(  suite, a build, a type-check of the tree) and/\1, a linter over a tree and/') || fatal "a copy could not be changed: see any failed row above"
+check "a kind added to those wrapped from the first run fails" \
+      "$(first_run_kinds "$SKILL" | tr '\n' ';')" "${EXPECTED_FIRST_RUN_KINDS/the tree;/the tree;a linter over a tree;}"
+SKILL=$(changed_skill 's/^(  the hook has named it)\./\1 twice./') || fatal "a copy could not be changed: see any failed row above"
+check "another rule for the rest fails" "$(heavy_line_problems "$SKILL")" \
+      "the Heavy line does not end: $FIRST_RUN_KINDS_END$HEAVY_LINE_TAIL"
+SKILL=$(changed_skill 's/^(- \*\*Light:\*\* under 30 s), whatever its kind\./\1, if it is not a suite./') || fatal "a copy could not be changed: see any failed row above"
+check "a Light line with a condition fails" "$(heavy_line_problems "$SKILL")" "the Light line is not: $EXPECTED_LIGHT_LINE"
+SKILL=$(changed_skill 's/^(description: .*), a linter or type-check(, or `pre-commit`)/\1\2/') || fatal "a copy could not be changed: see any failed row above"
+check "a description that leaves a kind out fails" "$(description_list_problems "$SKILL")" \
+      "the description does not say: $(heavy_kinds_text "$SKILL_FILE")$DESCRIPTION_THRESHOLD_WORDS"
+DOCUMENT=$(changed_document README.md 's/^(- \*\*Light:\*\* under) 30 s,/\1 10 s,/') || fatal "a copy could not be changed: see any failed row above"
+check "a README with another time in its Light line fails" \
+      "$(list_copy_problems "$SKILL_FILE" "$DOCUMENT")" "not as the skill has it: $LIGHT_LINE_MARKER"
+DOCUMENT=$(changed_document docs/guide.md 's/^(  suite, a build), a type-check of the tree/\1/') || fatal "a copy could not be changed: see any failed row above"
+check "a guide whose Heavy line leaves a kind out fails" \
+      "$(list_copy_problems "$SKILL_FILE" "$DOCUMENT")" "not as the skill has it: $HEAVY_LINE_MARKER"
+DOCUMENT=$(changed_document docs/guide.md '/^- \*\*Light:\*\*/d') || fatal "a copy could not be changed: see any failed row above"
+check "a guide with no Light line fails" \
+      "$(list_copy_problems "$SKILL_FILE" "$DOCUMENT")" "not as the skill has it: $LIGHT_LINE_MARKER"
+DOCUMENT=$(changed_document docs/guide.md 's/^(- \*\*It is not meant for light work:\*\*) .*/\1 one test file./') || fatal "a copy could not be changed: see any failed row above"
+check "a guide that says the earlier list elsewhere fails" \
+      "$(earlier_list_phrases "$DOCUMENT")" "says the earlier list: one test file"
+
 # --- the row total -------------------------------------------------------------
 # The total catches a row that VANISHED (an early exit, an emptied list): every
 # row that still ran would pass in silence.
-EXPECTED_ROWS=89
+EXPECTED_ROWS=108
 echo
 if (( PASS + FAIL != EXPECTED_ROWS )); then
     printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \
