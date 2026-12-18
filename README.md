@@ -14,6 +14,19 @@ It is for a workstation where several shells, editors or coding agents start tes
 linters and builds at the same time, and memory is what runs out. The queue and the slice
 belong to one user: another user's calls have their own.
 
+## What is heavy
+
+- **Heavy:** a test run, a build, a linter or type-check, or `pre-commit` on all files, that runs 30 s or more. A whole
+  suite, a build, a type-check of the tree and `pre-commit` on all files are wrapped from the first run, anything else once
+  the hook has named it.
+- **Light:** under 30 s, whatever its kind. What a session has seen end well under 30 s it runs directly.
+
+"The hook" is a hook of the agent's harness that names a bare run of these kinds that ran 30 s or more;
+this repository ships none.
+
+The list's one home is the skill's "Heavy" and "Light" lines, [skills/checks/SKILL.md](skills/checks/SKILL.md);
+`scripts/test-skill.sh` fails when this README or the guide says them otherwise.
+
 ## What it promises
 
 - **Containment is proved, not assumed.** Every run is a transient scope in `checks.slice`
@@ -120,7 +133,7 @@ bash scripts/test-checks.sh      # hermetic: stubs systemd-run and systemctl
 bash scripts/test-checks-format.sh   # hermetic: the files other programs read, and the labels
 bash scripts/test-checks-link.sh     # hermetic: the link to another machine, with a stand-in for ssh
 bash scripts/test-install.sh     # hermetic
-bash scripts/test-skill.sh       # hermetic: the skill names the options, statuses, limits, messages and columns the code has
+bash scripts/test-skill.sh       # hermetic: the skill names the options, statuses, limits, messages and columns the code has, and the list of what is heavy
 # Against the real user manager. Run it directly, never through checks:
 systemd-run --user --scope --quiet -p CPUWeight=20 bash scripts/test-checks-systemd.sh
 ```
