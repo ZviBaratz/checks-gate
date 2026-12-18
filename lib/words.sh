@@ -106,13 +106,13 @@ fi
 # text is read again once per spelling, not once per phrase in it. A break adds
 # or takes the place of a character no phrase holds, so it never makes a new
 # phrase; and the loop looks again after each substitution, so two copies of a
-# phrase that share a letter (`not runot run`) are both broken.
+# phrase that share a letter (`not runot run`) are both broken. It sets
+# BASH_REMATCH: before bash 5.3 a local one is not what `=~` fills.
 text_without_stop_phrases() {
     # Bytes, so that a letter's lower case is as long as the letter.
     local LC_ALL=C
     local variable_name=$1 quoted_text=${2//[[:cntrl:]]/ }
     local phrase words_before_break break_start break_end any_case_pattern found_spelling broken_spelling
-    local -a BASH_REMATCH
     for phrase in "${STOP_PHRASES[@]}"; do
         if [[ $phrase == *' '* ]]; then
             words_before_break=${phrase%% *}
