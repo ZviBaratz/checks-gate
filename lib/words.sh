@@ -20,7 +20,8 @@ if [[ $(declare -p SUBCOMMAND_PATTERN 2>/dev/null) != 'declare -r'* ]]; then
     # stop of the gate from the command's own status by these phrases
     # (skills/checks/SKILL.md, held to this list by scripts/test-skill.sh). In
     # lower case; text_without_stop_phrases keeps them out of the free text a
-    # line quotes: labels, and the first line of a hold's file (windows.sh).
+    # line quotes: labels, the first line of a hold's file and an unparsable
+    # registry line (windows.sh).
     readonly -a STOP_PHRASES=('not run' 'stopped at the run limit' 'stopped: starved' 'killed')
     # How much of a one-word phrase stands after the hyphen: `kill-ed`.
     readonly ONE_WORD_PHRASE_ENDING_LENGTH=2
