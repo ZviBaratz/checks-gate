@@ -44,8 +44,9 @@ All notable changes to this project are documented here. The format follows
   `pre-commit` on all files are wrapped from the first run, anything else once the hook has named it, and what a session
   has seen end well under 30 s it runs directly. Before, the skill called a linter over the tree heavy at any length and
   one test file light at any length. The list's one home is the skill's "Heavy" and "Light" lines; the README and the
-  guide hold them as the skill has them, and `scripts/test-skill.sh` fails when one of the three, or the skill's
-  description, says another list.
+  guide hold them as the skill has them. `scripts/test-skill.sh` fails when the skill's lines or its description name
+  other kinds, when the README's or the guide's two lines differ from the skill's, or when one of the three says the
+  earlier list.
 
 - **A label never says what a stop says.** A caller reads a stop of the gate from `not run`, `stopped at
   the run limit`, `stopped: starved` or `killed` on a `checks:` line, and a waiting line quotes other

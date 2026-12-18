@@ -43,6 +43,9 @@ What it does not do:
   the hook has named it.
 - **Light:** under 30 s, whatever its kind. What a session has seen end well under 30 s it runs directly.
 
+"The hook" is a hook of the agent's harness that names a bare run of these kinds that ran 30 s or more;
+this repository ships none.
+
 These are the skill's "Heavy" and "Light" lines, [skills/checks/SKILL.md](../skills/checks/SKILL.md), the
 list's one home. `scripts/test-skill.sh` fails when this guide or the README says them otherwise.
 

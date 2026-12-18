@@ -21,6 +21,9 @@ belong to one user: another user's calls have their own.
   the hook has named it.
 - **Light:** under 30 s, whatever its kind. What a session has seen end well under 30 s it runs directly.
 
+"The hook" is a hook of the agent's harness that names a bare run of these kinds that ran 30 s or more;
+this repository ships none.
+
 The list's one home is the skill's "Heavy" and "Light" lines, [skills/checks/SKILL.md](skills/checks/SKILL.md);
 `scripts/test-skill.sh` fails when this README or the guide says them otherwise.
 

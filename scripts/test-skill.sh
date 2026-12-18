@@ -24,7 +24,8 @@
 #   the kinds wrapped from the first run; the Light line says the rest. The description names the same
 #   kinds, README.md and docs/guide.md hold the two lines as the skill has them, and none of the three
 #   says the earlier list. A script reads the kinds as heavy_kinds and first_run_kinds do: the Heavy
-#   line's text after its marker and before ", that runs 30 s or more.", cut at each ", " with a
+#   bullet, its wrapped lines joined with one space (as bullet_line does), then its text after its
+#   marker and before ", that runs 30 s or more.", cut at each ", " with a
 #   leading "or " dropped; and the next sentence before " are wrapped from the first run", cut at each
 #   ", " and " and ", its first letter in lower case.
 # - Each of those rules is shown to fail: it is run on copies of the skill, and of the code, with one
