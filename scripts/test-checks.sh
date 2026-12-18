@@ -3888,6 +3888,16 @@ check "two copies of a phrase that share a letter are both broken" \
 check "a stop's phrase short of its last letter stays as it was given" \
       "$(shown_label 'kille, KILLE, not ru, stopped: starve, stopped at the run limi')" \
       "kille, KILLE, not ru, stopped: starve, stopped at the run limi"
+# pattern_matches PHRASE TEXT — prints `yes` when the pattern of PHRASE in any
+# letter case matches the whole of TEXT, else `no`.
+pattern_matches() {
+    local any_case_pattern
+    phrase_in_any_case_pattern any_case_pattern "$1"
+    if [[ $2 =~ ^${any_case_pattern}$ ]]; then printf yes; else printf no; fi
+}
+check "the pattern of a phrase matches its other characters as they are, and its letters in any case" \
+      "$(pattern_matches 'stopped (starved)' 'STOPPED (Starved)'):$(pattern_matches 'stopped (starved)' 'stopped starved'):$(pattern_matches 'out of memory.' 'out of memory!'):$(pattern_matches '^a\[b]*' '^A\[B]*'):$(pattern_matches '^a\[b]*' 'a[bbb')" \
+      "yes:no:no:yes:no"
 
 check "each stop's phrase in a label is broken by a hyphen, wherever and however often it stands" \
       "$(shown_label 'not run|stopped at the run limit|stopped: starved|killed|NOT RUN, Killed, killedkilled')" \
@@ -5076,7 +5086,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=343
+EXPECTED_ROWS=344
 
 # ==============================================================================
 section "the count this table is documented as running"

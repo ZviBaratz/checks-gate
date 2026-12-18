@@ -133,18 +133,23 @@ text_without_stop_phrases() {
 }
 
 # phrase_in_any_case_pattern VARIABLE PHRASE — sets VARIABLE to an extended
-# regular expression that matches PHRASE, lower case letters, spaces and colons
-# as STOP_PHRASES are, in any letter case: `not run` gives `[nN][oO][tT] [rR][uU][nN]`.
+# regular expression that matches PHRASE in any letter case, and every other
+# character of it as it is: `not run` gives `[nN][oO][tT][ ][rR][uU][nN]`, and
+# `out of memory.` matches no `out of memory!`. Each character other than a
+# letter stands alone in brackets, where it means itself, but for `^` and `\`,
+# which mean themselves after a backslash.
 phrase_in_any_case_pattern() {
+    # Bytes, so that each character is one letter of the ASCII alphabet or none.
+    local LC_ALL=C
     local variable_name=$1 phrase=$2
     local phrase_pattern='' phrase_character character_index
     for (( character_index = 0; character_index < ${#phrase}; character_index++ )); do
         phrase_character=${phrase:character_index:1}
-        if [[ $phrase_character == [a-z] ]]; then
-            phrase_pattern+="[$phrase_character${phrase_character^}]"
-        else
-            phrase_pattern+=$phrase_character
-        fi
+        case $phrase_character in
+            [a-zA-Z]) phrase_pattern+="[${phrase_character,}${phrase_character^}]" ;;
+            '^' | \\) phrase_pattern+="\\$phrase_character" ;;
+            *) phrase_pattern+="[$phrase_character]" ;;
+        esac
     done
     printf -v "$variable_name" '%s' "$phrase_pattern"
 }
