@@ -72,6 +72,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A long hold or registry line no longer makes a waiting call late.** A waiting call quotes the hold's
+  first line, or a registry line it cannot parse, at every check of the windows, with a stop's words given
+  a hyphen. Each phrase found began the search again from the start of the text, so a line of 4,000
+  `killed` (28,000 bytes) took 9.5 s to quote, and a call capped at 1 s gave up after 38. Now each
+  spelling of a phrase is broken everywhere at once: that line takes about 30 ms. What a quote says is the
+  same as before, for labels too.
 - **A run is told it left memory only when files account for it.** The line said `in files checks could
   not place; until they are deleted …` also when there was nothing to delete: the kernel's figure was
   late and still counted files the run had deleted itself, or held shared memory the run did not write.
