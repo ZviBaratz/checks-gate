@@ -3885,6 +3885,9 @@ check "a call behind that registry line gives up at most ${CALL_QUOTE_BUDGET_MS}
 
 check "two copies of a phrase that share a letter are both broken" \
       "$(shown_label 'not runot run, KILLEDkilled')" "not-runot-run, KILL-EDkill-ed"
+check "a stop's phrase short of its last letter stays as it was given" \
+      "$(shown_label 'kille, KILLE, not ru, stopped: starve, stopped at the run limi')" \
+      "kille, KILLE, not ru, stopped: starve, stopped at the run limi"
 
 check "each stop's phrase in a label is broken by a hyphen, wherever and however often it stands" \
       "$(shown_label 'not run|stopped at the run limit|stopped: starved|killed|NOT RUN, Killed, killedkilled')" \
@@ -5073,7 +5076,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=342
+EXPECTED_ROWS=343
 
 # ==============================================================================
 section "the count this table is documented as running"
