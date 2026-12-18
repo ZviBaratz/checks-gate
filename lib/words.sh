@@ -100,27 +100,58 @@ fi
 # Each is free text, and a waiting line quotes the labels of other calls, the
 # hold in force and a registry line it cannot parse, so a phrase left in one
 # would make a line that only waits read as a stop.
+# A waiting call quotes the hold and the registry line at every check of the
+# windows, so one long text must cost little. Each spelling of a phrase found
+# (`Killed`, `KILLED`) is broken everywhere at once, by one substitution: the
+# text is read again once per spelling, not once per phrase in it. A break adds
+# or takes the place of a character no phrase holds, so it never makes a new
+# phrase; and the loop looks again after each substitution, so two copies of a
+# phrase that share a letter (`not runot run`) are both broken. It sets
+# BASH_REMATCH: before bash 5.3 a local one is not what `=~` fills.
 text_without_stop_phrases() {
     # Bytes, so that a letter's lower case is as long as the letter.
     local LC_ALL=C
     local variable_name=$1 quoted_text=${2//[[:cntrl:]]/ }
-    local phrase text_before_phrase words_before_break break_start break_end
+    local phrase words_before_break break_start break_end any_case_pattern found_spelling broken_spelling
     for phrase in "${STOP_PHRASES[@]}"; do
-        while [[ ${quoted_text,,} == *"$phrase"* ]]; do
-            text_before_phrase=${quoted_text,,}
-            text_before_phrase=${text_before_phrase%%"$phrase"*}
-            if [[ $phrase == *' '* ]]; then
-                words_before_break=${phrase%% *}
-                break_start=$(( ${#text_before_phrase} + ${#words_before_break} ))
-                break_end=$(( break_start + 1 ))
-            else
-                break_start=$(( ${#text_before_phrase} + ${#phrase} - ONE_WORD_PHRASE_ENDING_LENGTH ))
-                break_end=$break_start
-            fi
-            quoted_text="${quoted_text:0:break_start}-${quoted_text:break_end}"
+        if [[ $phrase == *' '* ]]; then
+            words_before_break=${phrase%% *}
+            break_start=${#words_before_break}
+            break_end=$(( break_start + 1 ))
+        else
+            break_start=$(( ${#phrase} - ONE_WORD_PHRASE_ENDING_LENGTH ))
+            break_end=$break_start
+        fi
+        phrase_in_any_case_pattern any_case_pattern "$phrase"
+        while [[ $quoted_text =~ $any_case_pattern ]]; do
+            found_spelling=${BASH_REMATCH[0]}
+            broken_spelling="${found_spelling:0:break_start}-${found_spelling:break_end}"
+            quoted_text=${quoted_text//"$found_spelling"/"$broken_spelling"}
         done
     done
     printf -v "$variable_name" '%s' "$quoted_text"
+}
+
+# phrase_in_any_case_pattern VARIABLE PHRASE — sets VARIABLE to an extended
+# regular expression that matches PHRASE in any letter case, and every other
+# character of it as it is: `not run` gives `[nN][oO][tT][ ][rR][uU][nN]`, and
+# `out of memory.` matches no `out of memory!`. Each character other than a
+# letter stands alone in brackets, where it means itself, but for `^` and `\`,
+# which mean themselves after a backslash.
+phrase_in_any_case_pattern() {
+    # Bytes, so that each character is one letter of the ASCII alphabet or none.
+    local LC_ALL=C
+    local variable_name=$1 phrase=$2
+    local phrase_pattern='' phrase_character character_index
+    for (( character_index = 0; character_index < ${#phrase}; character_index++ )); do
+        phrase_character=${phrase:character_index:1}
+        case $phrase_character in
+            [a-zA-Z]) phrase_pattern+="[${phrase_character,}${phrase_character^}]" ;;
+            '^' | \\) phrase_pattern+="\\$phrase_character" ;;
+            *) phrase_pattern+="[$phrase_character]" ;;
+        esac
+    done
+    printf -v "$variable_name" '%s' "$phrase_pattern"
 }
 
 # path_basename VARIABLE PATH — sets VARIABLE to PATH's last component, with

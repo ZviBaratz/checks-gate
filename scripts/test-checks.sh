@@ -3783,6 +3783,122 @@ check "a waiting line that quotes an unparsable registry line with a stop's phra
       "$rc:$(ran_marker):$(out_has "waiting: $WINDOWS_DIR/example:1: unparsable registry line: do not-run suites: the last one was kill-ed"):$(lines_read_as_stops):$(journal_field reason)" \
       "75:not-run:1:1:$WINDOWS_DIR/example:1: unparsable registry line: do not-run suites: the last one was kill-ed"
 
+# A free text can be long: a hold's first line or a registry line can hold
+# thousands of a stop's phrases. A waiting call quotes it at every check of the
+# windows, so its cost is paid on every poll. QUOTE_LIMIT_MS leaves room above
+# what quoting this text took on 2026-12-18, on an 8-core laptop at a load of 17:
+# 31 ms, and 9.5 s while each phrase found began the search again from the start
+# of the text.
+readonly LONG_FREE_TEXT_PHRASE_COUNT=4000
+readonly QUOTE_LIMIT_MS=1000
+readonly MICROSECONDS_PER_MILLISECOND=1000
+readonly MILLISECONDS_PER_SECOND=1000
+# A call behind the long text polls this often, and is timed beside a call
+# behind a short text in the same row: most of a call's time is its start and
+# its forks, which a loaded machine slows for both alike. The long one may take
+# at most CALL_QUOTE_BUDGET_MS more. On 2026-12-18 it took about 0.1 s more, and
+# 25 to 36 s more while each phrase found began the search again.
+readonly GIVE_UP_ROW_POLL_S=1
+readonly CALL_QUOTE_BUDGET_MS=3000
+printf -v LONG_FREE_TEXT '%*s' "$LONG_FREE_TEXT_PHRASE_COUNT" ''
+LONG_FREE_TEXT=${LONG_FREE_TEXT// /killed }
+readonly LONG_FREE_TEXT
+readonly LONG_FREE_TEXT_QUOTED=${LONG_FREE_TEXT//killed/kill-ed}
+# elapsed_ms_of COMMAND... — runs COMMAND with its stdout and stderr to $T/out,
+# and prints how many milliseconds it took.
+elapsed_ms_of() {
+    local start_us=${EPOCHREALTIME/[.,]/}
+    "$@" >"$T/out" 2>&1
+    printf '%d' $(( (${EPOCHREALTIME/[.,]/} - start_us) / MICROSECONDS_PER_MILLISECOND ))
+}
+# time_within LIMIT_MS COMMAND... — runs COMMAND as elapsed_ms_of does. Prints
+# `within` when it took less than LIMIT_MS, else `slow:<ms>ms`.
+time_within() {
+    local limit_ms=$1 elapsed_ms
+    shift
+    elapsed_ms=$(elapsed_ms_of "$@")
+    if (( elapsed_ms < limit_ms )); then
+        printf within
+    else
+        printf 'slow:%dms' "$elapsed_ms"
+    fi
+}
+# out_is TEXT — prints `same` when $T/out is TEXT exactly, else `differs`: the
+# long texts are too long to show in a failed row.
+out_is() {
+    if [[ $(<"$T/out") == "$1" ]]; then printf same; else printf differs; fi
+}
+# run_checks_keeping_status ARGS... — runs `checks ARGS...` as run_checks does,
+# its lines to stdout and stderr, and writes its exit status to $T/status.
+run_checks_keeping_status() {
+    env -u CHECKS_ADMITTED "$CHECKS_COMMAND" "$@"
+    printf '%s' "$?" >"$T/status"
+}
+# give_up_row_wait — makes every later call of the row give up after
+# SHORT_MAX_WAIT_S, checking the windows every GIVE_UP_ROW_POLL_S.
+give_up_row_wait() {
+    short_wait
+    export CHECKS_TEST_POLL_S=$GIVE_UP_ROW_POLL_S
+}
+# Set by the call behind a short text, which the long one is timed beside.
+short_text_call_ms=0
+short_text_call_status=''
+# time_call_behind_short_text — times a call that gives up behind the text in
+# force, into short_text_call_ms and short_text_call_status.
+time_call_behind_short_text() {
+    short_text_call_ms=$(elapsed_ms_of run_checks_keeping_status -- "${MARK_RAN[@]}")
+    short_text_call_status=$(<"$T/status")
+}
+
+check "a label of $LONG_FREE_TEXT_PHRASE_COUNT phrases is quoted with each broken, within ${QUOTE_LIMIT_MS} ms" \
+      "$(time_within "$QUOTE_LIMIT_MS" shown_label "$LONG_FREE_TEXT"):$(out_is "$LONG_FREE_TEXT_QUOTED")" \
+      "within:same"
+
+scope_root
+LONG_HOLD_FILE="$ROOT/lane/HOLD"
+mkdir -p "$ROOT/lane" || cannot_run "making $ROOT/lane"
+printf '%s\n' "$LONG_FREE_TEXT" >"$LONG_HOLD_FILE" || cannot_run "writing $LONG_HOLD_FILE"
+register_lane example "hold $LONG_HOLD_FILE"
+check "a hold whose first line is $LONG_FREE_TEXT_PHRASE_COUNT phrases is quoted with each broken, within ${QUOTE_LIMIT_MS} ms" \
+      "$(time_within "$QUOTE_LIMIT_MS" windows_blocking_reason):$(out_is "hold $LONG_HOLD_FILE in force: $LONG_FREE_TEXT_QUOTED")" \
+      "within:same"
+give_up_row_wait
+printf '%s\n' 'a short hold' >"$LONG_HOLD_FILE" || cannot_run "writing $LONG_HOLD_FILE"
+time_call_behind_short_text
+printf '%s\n' "$LONG_FREE_TEXT" >"$LONG_HOLD_FILE" || cannot_run "writing $LONG_HOLD_FILE"
+check "a call behind that hold gives up at most ${CALL_QUOTE_BUDGET_MS} ms later than one behind a short hold" \
+      "$short_text_call_status:$(time_within $(( short_text_call_ms + CALL_QUOTE_BUDGET_MS )) run_checks_keeping_status -- "${MARK_RAN[@]}"):$(<"$T/status"):$(ran_marker):$(lines_read_as_stops)" \
+      "75:within:75:not-run:1"
+
+scope_root
+register_lane example "$LONG_FREE_TEXT"
+check "an unparsable registry line of $LONG_FREE_TEXT_PHRASE_COUNT phrases is quoted with each broken, within ${QUOTE_LIMIT_MS} ms" \
+      "$(time_within "$QUOTE_LIMIT_MS" windows_blocking_reason):$(out_is "$WINDOWS_DIR/example:1: unparsable registry line: $LONG_FREE_TEXT_QUOTED")" \
+      "within:same"
+give_up_row_wait
+register_lane example 'a short unparsable line'
+time_call_behind_short_text
+register_lane example "$LONG_FREE_TEXT"
+check "a call behind that registry line gives up at most ${CALL_QUOTE_BUDGET_MS} ms later than one behind a short one" \
+      "$short_text_call_status:$(time_within $(( short_text_call_ms + CALL_QUOTE_BUDGET_MS )) run_checks_keeping_status -- "${MARK_RAN[@]}"):$(<"$T/status"):$(ran_marker):$(lines_read_as_stops)" \
+      "75:within:75:not-run:1"
+
+check "two copies of a phrase that share a letter are both broken" \
+      "$(shown_label 'not runot run, KILLEDkilled')" "not-runot-run, KILL-EDkill-ed"
+check "a stop's phrase short of its last letter stays as it was given" \
+      "$(shown_label 'kille, KILLE, not ru, stopped: starve, stopped at the run limi')" \
+      "kille, KILLE, not ru, stopped: starve, stopped at the run limi"
+# pattern_matches PHRASE TEXT — prints `yes` when the pattern of PHRASE in any
+# letter case matches the whole of TEXT, else `no`.
+pattern_matches() {
+    local any_case_pattern
+    phrase_in_any_case_pattern any_case_pattern "$1"
+    if [[ $2 =~ ^${any_case_pattern}$ ]]; then printf yes; else printf no; fi
+}
+check "the pattern of a phrase matches its other characters as they are, and its letters in any case" \
+      "$(pattern_matches 'stopped (starved)' 'STOPPED (Starved)'):$(pattern_matches 'stopped (starved)' 'stopped starved'):$(pattern_matches 'out of memory.' 'out of memory!'):$(pattern_matches '^a\[b]*' '^A\[B]*'):$(pattern_matches '^a\[b]*' 'a[bbb')" \
+      "yes:no:no:yes:no"
+
 check "each stop's phrase in a label is broken by a hyphen, wherever and however often it stands" \
       "$(shown_label 'not run|stopped at the run limit|stopped: starved|killed|NOT RUN, Killed, killedkilled')" \
       "not-run|stopped-at the run limit|stopped:-starved|kill-ed|NOT-RUN, Kill-ed, kill-edkill-ed"
@@ -4970,7 +5086,7 @@ check "a CHECKS_TEST_ seam without CHECKS_TEST_ROOT is ignored, and honoured wit
 # unset variable under `set -u`): every row that still ran would pass in silence
 # and the suite would print a green total. Set here, before its last section,
 # which quotes it.
-EXPECTED_ROWS=336
+EXPECTED_ROWS=344
 
 # ==============================================================================
 section "the count this table is documented as running"
