@@ -36,6 +36,10 @@ All notable changes to this project are documented here. The format follows
   missing: `breaks_memory=N`, `breaks_swap=N` and `breaks_stall=N`, and `breaks_unread=N` when a file
   could not be read or a limit of the slice was `max`. Two runs crawled for 25 minutes on 2026-12-14 without a stretch over 350 s, and
   the journal could not say why. When a run is stopped does not change.
+- **The guide names a gap: a kill from outside the gate** (#9). earlyoom and its kind send SIGTERM to one process,
+  and the run ends with the command's own status, no `checks:` line, and `ended` in the journal, with nothing that
+  names a kill. The gate names a kill only when the run ended with 137 and its inner stage went with it. "Limits and
+  known gaps" says so. The gate is unchanged.
 
 ### Changed
 
