@@ -38,7 +38,7 @@ All notable changes to this project are documented here. The format follows
   the journal could not say why. When a run is stopped does not change.
 - **The guide names a gap: a kill from outside the gate** (#9). earlyoom and its kind signal one process: SIGTERM,
   or SIGKILL once memory is lower still. The run ends with the command's own status, no `checks:` line that names a
-  kill (when the command left processes running, only the line that says it stopped them), and `ended` in the
+  kill (when the command left processes running, the line that says it stopped them names no kill), and `ended` in the
   journal, with nothing that names a kill. The gate names a kill only when the run ended with 137 and its inner stage
   went with it. "Limits and known gaps" says so. The gate is unchanged.
 
