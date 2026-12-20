@@ -1,6 +1,6 @@
 ---
 name: checks
-description: Use when about to start a test run, a build, a linter or type-check, or `pre-commit` on all files, which is heavy when it runs 30 s or more, on a machine where `checks` is on PATH, when a `checks` call waits or ends with status 75, 122, 124 or 137, or when measuring how fast something runs there.
+description: Use when about to start a test run, a build, a linter or type-check, or `pre-commit` on all files, which is heavy when it runs 30 s or more, on a machine where `checks` is on PATH, when a `checks` call waits or ends with status 75, 122, 124, 137, 143, 130 or 129, or when measuring how fast something runs there.
 ---
 
 # Heavy runs through `checks`

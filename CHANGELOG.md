@@ -86,6 +86,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **The skill's description names 143, 130 and 129:** a call that ends with one now sends a session to the skill,
+  whose `128 + N` row says what to do. The description named only 75, 122, 124 and 137, so the row was read only where
+  the skill was already loaded. `scripts/test-skill.sh` fails when the description leaves out a status of the code
+  but 2 and 64.
 - **The exit tables no longer read every 128 + N as the call interrupted** (#9). The `128 + N` rows of the skill,
   the README and the guide said `checks` itself was interrupted. 143, 130 or 129 is also the command's own when a
   signal from outside the gate, such as earlyoom's SIGTERM, ended the command or a process whose status it passes on,
