@@ -70,7 +70,7 @@ keeps its place.
 | 122 | stopped after ten minutes starved of memory, at the slice's limits | not a test failure; do what its `checks:` line says (usually fewer parallel jobs), then run it again |
 | 137, with a `checks:` line that says `killed` | the run was killed by SIGKILL | report a kill, not a test failure; the line says whether the slice counted an OOM kill. If it says another run was live beside it, run it again once through `checks` |
 | 64 | usage error | fix the call |
-| 128 + N | `checks` itself was interrupted by SIGTERM, SIGINT or SIGHUP | as for any interrupted command |
+| 128 + N | ended by SIGTERM, SIGINT or SIGHUP: `checks` itself interrupted, journaled `interrupted`; or the command's own, a signal from outside the gate (earlyoom's SIGTERM, say) to the command or to a process whose status it passes on, journaled `ended`. No `checks:` line names either | `interrupted`: as for any interrupted command. `ended`: read it as the command's; report a signal from outside the gate, not a test failure |
 
 ## Requirements
 

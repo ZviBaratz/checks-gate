@@ -51,7 +51,7 @@ the command's own**, or a `timeout`'s around it. A `waiting:` line does not chan
 | **124** | stopped at the run limit of two hours | Not a test failure, but the command may have hung: look at its last output. Report it; if it was working, split it into several calls |
 | **137** | killed; the line says whether at the 8 GiB ceiling | Not a test failure. If the line says another run was live beside it, the cause may be that run: run it again once, as it is. Alone, or killed twice: half as many parallel jobs |
 | **64** | a usage error | Fix the call |
-| **128 + N** | interrupted by signal N: 143 is SIGTERM, 130 SIGINT, 129 SIGHUP | Something stopped the call, often your own tool's time limit. Its `interrupted` line in the journal with no `run_s` never ran. Start it again in your tool's background mode |
+| **128 + N** | ended by signal N: 143 is SIGTERM, 130 SIGINT, 129 SIGHUP. Either `checks` itself was interrupted, or the status is the command's own: a signal from outside the gate, such as earlyoom's SIGTERM, to the command or to a process whose status it passes on. No `checks:` line names either | Your own tool says when its time limit stopped the call. Otherwise the journal tells the two apart ("The journal"): the call's line is the last `ended` or `interrupted` with its label (column 4) and checkout (column 5). `interrupted`: something stopped the call; with no `run_s` it never ran. Start it again in your tool's background mode. `ended`: the command's own. Report a signal from outside the gate, not a test failure, and run it again once, as it is |
 
 Lines that are not failures:
 

@@ -86,6 +86,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **The exit tables no longer read every 128 + N as the call interrupted** (#9). The `128 + N` rows of the skill,
+  the README and the guide said `checks` itself was interrupted. 143, 130 or 129 is also the command's own when a
+  signal from outside the gate, such as earlyoom's SIGTERM, ended the command or a process whose status it passes on,
+  and no `checks:` line names either: the journal tells the two apart, `ended` for the command's own status,
+  `interrupted` for the gate's. The rows now say so; the skill says how to find the call's journal line, and what to
+  do on each.
 - **Two rows of `scripts/test-checks.sh` no longer fail now and then on a fragmented disk.** "Of such a figure,
   files of 64 MiB are said, and of 63 MiB not" and "of a figure more than twice what the run's files hold" expected
   `unplaced_mib` to be the figure less the MiB the file was given. On ext4, where the table's stand-in for `/tmp`

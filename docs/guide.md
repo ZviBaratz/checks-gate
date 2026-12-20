@@ -266,7 +266,7 @@ checks: cargo test — waiting: live run: heavy 'pre-commit run', pid 41210, for
 | 122 | the run was starved of memory for ten minutes and was stopped; a `checks:` line says so | not a test failure. Do what the line says before running it again: usually, give it less to do at once, such as fewer parallel jobs (`cargo test -j1`) |
 | 64 | a usage error | fix the call |
 | 137 with a `checks:` line that says `killed` | the run was killed by SIGKILL; the line says whether the slice counted an OOM kill | report a kill, not a test failure. If the line says another run was live beside it, run it again once through `checks` |
-| 128 + N | interrupted by SIGTERM, SIGINT or SIGHUP (N = 15, 2 or 1) | as for any interrupted command |
+| 128 + N | ended by SIGTERM, SIGINT or SIGHUP (N = 15, 2 or 1): `checks` itself interrupted, journaled `interrupted`; or the command's own, a signal from outside the gate to the command or to a process whose status it passes on, journaled `ended` ("A kill from outside the gate is not named"). No `checks:` line names either | `interrupted`: as for any interrupted command. `ended`: read it as the command's; report a signal from outside the gate, not a test failure |
 
 **75 is given for any of these**, and every give-up line ends `not run; report it, and do not
 rerun the command without checks`:
