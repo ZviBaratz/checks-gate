@@ -14,6 +14,8 @@
 # - Every message of the gate the skill quotes is in the code, and every journal column it names is in
 #   its place in JOURNAL_COLUMNS.
 # - Its front matter stays plain: no `: ` or ` #` in the description.
+# - Its description names every exit status of the code but 2 and 64, so a session whose call ends
+#   with one is sent to the skill.
 # - The phrases the skill reads a stop of the gate from are said by the code's stops alone: each opens
 #   what follows the dash of a `checks:` line, and no other `checks:` line holds one. Every
 #   `checks:` line of the code is read, and how many stops say each phrase is pinned. No other text
@@ -66,6 +68,8 @@ OTHER_PROGRAMS_OPTIONS=(--all-files)
 # Constants that hold what another program, or a builtin of bash, returned. No caller of `checks`
 # gets them.
 OTHER_PROGRAMS_STATUS_CONSTANTS=(FLOCK_CONFLICT_STATUS SYSTEMCTL_NOT_LOADED_STATUS WAIT_NO_SUCH_JOB_STATUS)
+# The statuses of the code the description need not name: --status's 2, and 64, a call written wrong.
+STATUSES_THE_DESCRIPTION_LEAVES_OUT=(2 64)
 # In the skill, a whole number in this range is an exit status, and nothing else is written as one.
 LOWEST_STATUS_IN_PROSE=64
 HIGHEST_STATUS=255
@@ -591,6 +595,18 @@ description_list_problems() {
         printf 'the description does not say: %s\n' "$kinds_text$DESCRIPTION_THRESHOLD_WORDS"
 }
 
+# description_status_problems SKILL TREE — prints each status of TREE's code that SKILL's description
+# does not name, but those of STATUSES_THE_DESCRIPTION_LEAVES_OUT: a session whose call ends with one
+# is sent to the skill by its description alone.
+description_status_problems() {
+    local description status
+    description=$(sed -nE '2,/^---$/s/^description: (.+)$/\1/p' "$1")
+    while IFS= read -r status; do
+        is_listed "$status" "${STATUSES_THE_DESCRIPTION_LEAVES_OUT[@]}" && continue
+        [[ $description =~ (^|[^0-9])$status([^0-9]|$) ]] || printf 'the description does not name: %s\n' "$status"
+    done < <(code_statuses "$2" | sort -un)
+}
+
 # list_copy_problems SKILL DOCUMENT — prints a line for each of the skill's Heavy and Light lines that
 # DOCUMENT does not hold as SKILL has it, once.
 list_copy_problems() {
@@ -724,6 +740,13 @@ TREE=$(changed_tree lib/config.sh 's/^( +)readonly EX_USAGE=64$/&\n\1readonly EX
 check "a new status of the code fails" "$(status_problems "$SKILL_FILE" "$TREE")" "not in the skill: 69"
 TREE=$(changed_tree lib/run.sh "s/^    trap 'interrupt_call HUP' HUP\$/&\n    trap 'interrupt_call QUIT' QUIT/") || fatal "a copy could not be changed: see any failed row above"
 check "a signal the code starts to trap fails" "$(status_problems "$SKILL_FILE" "$TREE")" "not in the skill: 131"
+check "the description names every status of the code but 2 and 64" \
+      "$(description_status_problems "$SKILL_FILE" "$REPOSITORY_DIR")" ""
+SKILL=$(changed_skill 's/^(description: .* 137), 143,/\1,/') || fatal "a copy could not be changed: see any failed row above"
+check "a description without 143 fails" \
+      "$(description_status_problems "$SKILL" "$REPOSITORY_DIR")" "the description does not name: 143"
+check "a signal the code starts to trap, not in the description, fails" \
+      "$(description_status_problems "$SKILL_FILE" "$TREE")" "the description does not name: 131"
 
 echo
 echo "=== limits ==="
@@ -872,7 +895,7 @@ check "a guide that says the earlier list elsewhere fails" \
 # --- the row total -------------------------------------------------------------
 # The total catches a row that VANISHED (an early exit, an emptied list): every
 # row that still ran would pass in silence.
-EXPECTED_ROWS=108
+EXPECTED_ROWS=111
 echo
 if (( PASS + FAIL != EXPECTED_ROWS )); then
     printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \
