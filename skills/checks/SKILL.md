@@ -51,7 +51,7 @@ the command's own**, or a `timeout`'s around it. A `waiting:` line does not chan
 | **124** | stopped at the run limit of two hours | Not a test failure, but the command may have hung: look at its last output. Report it; if it was working, split it into several calls |
 | **137** | killed; the line says whether at the 8 GiB ceiling | Not a test failure. If the line says another run was live beside it, the cause may be that run: run it again once, as it is. Alone, or killed twice: half as many parallel jobs |
 | **64** | a usage error | Fix the call |
-| **128 + N** | interrupted by signal N: 143 is SIGTERM, 130 SIGINT, 129 SIGHUP | Something stopped the call, often your own tool's time limit. Its `interrupted` line in the journal with no `run_s` never ran. Start it again in your tool's background mode |
+| **128 + N** | interrupted by signal N: 143 is SIGTERM, 130 SIGINT, 129 SIGHUP. 143 with no `checks:` line that names a kill is also the command's own: a SIGTERM to the command itself, from earlyoom, say | The journal tells the two apart: `ended` for the command's own status, `interrupted` for the gate's. `interrupted`: something stopped the call, often your own tool's time limit; with no `run_s` it never ran. Start it again in your tool's background mode. `ended`: a signal from outside the gate ended the command, and nothing names it |
 
 Lines that are not failures:
 
