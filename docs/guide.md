@@ -856,6 +856,20 @@ exec checks [options] -- "$@"
   then waits for those runs too.
 - **Two live runs share the slice's OOM kill count.** A run that ends with 137 for another reason
   while the other is OOM-killed is journaled `oom-kill` too.
+- **A kill from outside the gate is not named.** earlyoom and its kind signal one process: SIGTERM,
+  or SIGKILL once memory is lower still. The command then ends with the status it gives when that
+  process dies: 143 when the process was the command itself (137 after a SIGKILL), else whatever the
+  suite makes of a child that died. `checks` passes that status on, prints no `checks:` line that names
+  a kill (when the command left processes running, the line that says it stopped them names no kill),
+  and journals `ended`, with nothing in `detail` that names a kill. It reads as a test failure.
+  - **The gate names a kill only when the run ended with 137 and its inner stage went with it,**
+    before it could write the command's status: as when an OOM kill at the slice's ceiling, or
+    systemd-oomd, takes the whole scope. Then a `checks:` line says `killed`, and an OOM kill the slice
+    counted is journaled `oom-kill`. A SIGKILL to one process that leaves the inner stage alive is not
+    named either: the command's own status, 137 when the process was the command itself, journaled
+    `ended`. Nor is any kill of a run in place.
+  - **143 with no `checks:` line that names a kill is also `checks` itself stopped by SIGTERM.** The
+    journal tells the two apart: `ended` for the command's own status, `interrupted` for the gate's.
 - **What a run left in memory goes unsaid when another heavy run's end was journaled while it
   ran,** since what was left may be either's, and beside a run whose scope cannot be read. A run
   whose `checks` was killed journals no end: what it left is then counted as left by the run
